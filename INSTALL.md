@@ -6,8 +6,11 @@ For local checkout validation, use the flow under
 [Local Guard development](#local-guard-development).
 
 If an agent is doing the installation for you, give it
-[`INSTALL_FOR_AGENTS.md`](INSTALL_FOR_AGENTS.md). That guide separates commands
-the agent can run from the Hook review that you must complete yourself.
+[`INSTALL_FOR_AGENTS.md`](INSTALL_FOR_AGENTS.md#choose-hosts-and-features).
+The agent offers the full setup for the apps you name. If you name none, it
+offers all supported apps it finds installed. You can customize the features
+for each app and add another app later.
+You review Hook trust prompts in the host.
 
 ## Claude Code: Skill + Guard
 
