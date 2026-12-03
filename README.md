@@ -317,6 +317,22 @@ Runtime 事件不保存代码或对话正文；会话状态另存显式路径、
 
 见[宿主升级步骤](INSTALL.md#upgrade)、[更新检查](INSTALL.md#check-for-updates)、[停用与卸载](INSTALL.md#disable-or-uninstall)、[本地开发](INSTALL.md#local-guard-development)和[更新记录](CHANGELOG.md)。
 
+**非编程任务（比如用 Remotion 做视频、写文档、整理文件）有效吗？**
+
+看任务有没有经过 Agent 的文件读写和工具调用。像 Remotion 这类视频制作，最终交付虽然是视频，但过程依然在改 React/TS 代码、装 npm 依赖、跑渲染脚本，Skill 和 Guard 都有效：能拦住改一个场景时顺手重构整个模板、乱装动画库（`deps` 默认询问）、渲染完顺手算没人用的校验和，或者在没有新变化时反复重跑全量渲染。纯文档整理、Markdown 和配置修改，只要跑在支持的 Agent 宿主里，`review` / `answer` 防越界改文件、`files=` 锁范围同样管用。它的边界也很明确：只管任务范围、依赖和多余工程，不管画面审美和剪辑节奏。
+
+**可以用于学术研究吗？（科研实验、数据分析、论文写作、LaTeX）**
+
+可以，但按任务类型拆开用更合适。做科研实验脚本、数据分析或 LaTeX 工程时，用完整 STS（Skill + Guard）：能防止 Agent 跑分析时误改原始数据目录或无关的 baseline 脚本（`files=`），拦住为想象中的边界硬加的清洗兜底和重复重跑，也能在只让它读论文、查代码（`review` / `answer`）时不手贱改文件。做论文写作、文献综述、审稿回复或图注润色时，用 STSS（Stop That Shit Slop）更对口：它删的是空洞的免责套话，会保留真正影响结论的学术前提、样本范围和限定条件。
+
+**我平时不写代码，只做研究或写作，也需要装整套 Hook 吗？**
+
+不需要。只想去掉 AI 输出里的防御性废话和论文套话，单独安装 STSS 就够了（`npx skills add ./skills/stss --global`），不依赖 Hook。只想在 Agent 里用任务边界判断、不想配执行拦截，也可以只装 `stop-that-shit` Skill。
+
+**非编程或学术研究场景下，什么情况容易误伤？**
+
+两类情况别锁太死。一是前期开放式文献调研、脑暴或还没摸清要动哪些文件时，别急着加 `files=`，先看清范围再锁。二是科研数据处理确实需要做数据指纹校验，或 Remotion / 数据分析确实要装新包时，直接用 `hash=allow`、`deps=allow` 放行——STS 拦的是没授权的多余动作，不是把必要工作一刀切。
+
 ## 把反例发过来
 
 Agent 又造史了？[提交 Bad Case](https://github.com/lennney/stop-that-shit/issues/new?template=bad-case.yml)。
