@@ -86,6 +86,6 @@
   },
   "dependencies": {
     "@opencode/schema": "2.4.4",
-    "effect": "4.0.0-rc.112"
+    "effect": "4.2.0"
   }
 }
