@@ -134,9 +134,15 @@ test('builds respond only to shipped dependencies, shared policy and the version
     fs.writeFileSync(path.join(base, file), read(file).replace(version, '99.8.7'));
   }
   for (const [i, plan] of snapshot().entries()) {
-    const identity = plan.find(item => item.file === (hosts[i] === 'hermes' ? 'runtime/stop-that-shit.cjs' : 'package.json'));
-    assert.ok(identity.bytes.includes('99.8.7'), hosts[i]);
-    assert(!identity.bytes.includes(version), hosts[i]);
+    if (hosts[i] === 'hermes') {
+      const runtime = plan.find(item => item.file === 'runtime/stop-that-shit.cjs').bytes;
+      assert.ok(runtime.includes(JSON.stringify({ version: '99.8.7' })));
+      assert(!runtime.includes(JSON.stringify({ version })));
+      continue;
+    }
+    // The DSH engine constraint can contain the STS version as a substring.
+    const manifest = entries => JSON.parse(entries.find(item => item.file === 'package.json').bytes);
+    assert.deepEqual(manifest(plan), { ...manifest(before[i]), version: '99.8.7' }, hosts[i]);
   }
 });
 
