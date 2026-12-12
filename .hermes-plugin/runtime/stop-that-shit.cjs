@@ -1413,7 +1413,15 @@ function parsePrompt(event, state) {
   return parsed;
 }
 
+function staleOpenCodePrompt(event) {
+  return event.host?.family === 'opencode' && event.host.ignoreStale === true
+    && !event.agent && isUserMessage(event);
+}
+
 function handlePromptStorageFailure(event, options, error) {
+  if (staleOpenCodePrompt(event)) {
+    return promptNotice(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): an older message was ignored but its receipt could not be saved. The current task is unchanged.`);
+  }
   let state;
   try {
     state = scopedState.read(event, options);
@@ -1489,10 +1497,20 @@ function handleRuntimeCommand(command, event, options) {
 
 function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
+  if (staleOpenCodePrompt(event)) {
+    // Fetch may finish after a newer root directive has committed. A plugin
+    // restart must not turn an ignored delivery into fresh authority.
+    const key = deliveryKey(event);
+    if (!state.switchReceipts?.[key] && !state.promptReceipts?.includes(key)) {
+      (state.promptReceipts ??= []).push(key);
+    }
+    return none();
+  }
   const parsed = parsePrompt(event, state);
   // Codex can deliver the answer to a registered question within the turn
   // that asked it. Such answers have their own binding and one-time checks.
-  if (isUserMessage(event) && !approvalReply(state.actionApproval, event.prompt)) {
+  const answer = event.host?.family === 'codex' && approvalReply(state.actionApproval, event.prompt);
+  if (isUserMessage(event) && !answer) {
     const key = deliveryKey(event);
     // An earlier "fix" may have been a no-op under change, yet widen a later
     // review. Remember even those submissions in the same write as the policy.
