@@ -247,10 +247,11 @@ function bindingForRecord(sessionId, record, ticket = record?.ticket) {
   const binding = { sessionId, agentId: record.scopeAgentId || null, policyDigest: record.policyDigest || null,
     eventId: record.eventId, ticket, actionDigest: record.digest,
     argv: record.argv, targetCwd: record.targetCwd, manager: record.manager };
-  // A legacy v1 ticket has no decision digest. New tickets bind the exact
-  // approved facts and deadline, independent of unrelated policy changes.
+  // Preserve both legacy bindings. Task-scoped handoffs also bind the
+  // issuing task, even when a later task has identical settings.
   if (record.handoff ? record.handoff.bindsDecision : record.approvedAction) {
     const facts = canonical([record.approvedAction, record.requestedCwd, record.expires]);
+    if (record.taskId !== undefined) facts.push(record.taskId);
     binding.decisionDigest = crypto.createHash('sha256').update(JSON.stringify(facts)).digest('hex');
   }
   return binding;

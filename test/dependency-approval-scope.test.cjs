@@ -66,6 +66,44 @@ test('current core requires isolated child state and contract narrowing APIs', (
   assertScopedState('parent', 'child', os.tmpdir());
 });
 
+for (const agentId of [undefined, 'worker']) {
+  test(`a stale ${agentId ? 'child' : 'root'} proposal cannot be reused or block a fresh card`, t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-task-proposal-'));
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const sessionId = 'task-proposal';
+    const root = stateStore.freshState();
+    root.schemaVersion = 5;
+    const current = '22222222-2222-4222-8222-222222222222';
+    root.contract = { ...root.contract, mode: 'change', level: 'guard', taskId: current };
+    stateStore.writeState(sessionId, root, dataDir);
+    const base = { session_id: sessionId, agent_id: agentId, hook_event_name: 'PreToolUse', cwd: process.cwd() };
+    const propose = id => handleHook({ ...base, tool_use_id: id, tool_name: 'Bash',
+      tool_input: { command: 'pnpm install --offline --ignore-scripts' } }, { dataDir }).hookSpecificOutput;
+    const load = () => scopedState.read({ sessionId, agent: agentId ? { agentId } : null }, { dataDir });
+    const message = propose('first').permissionDecisionReason;
+    const first = load().actionApproval;
+    assert.equal(first.status, 'pending');
+    assert.equal(first.taskId, current);
+    assert.ok(message.includes(first.eventId));
+    assert.ok(!message.includes(current));
+    const file = stateStore.statePath(sessionId, dataDir, { agentId });
+    const saved = JSON.parse(fs.readFileSync(file));
+    for (const wrong of ['11111111-1111-4111-8111-111111111111', undefined, null, '', [current]]) {
+      saved.actionApproval.taskId = wrong;
+      fs.writeFileSync(file, JSON.stringify(saved));
+      const stale = load();
+      assert.equal(stale.actionApproval, null);
+      assert.equal(stale.expiredApprovalEventId, first.eventId);
+      const denied = propose('retry');
+      assert.equal(denied.permissionDecision, 'deny');
+      assert.match(denied.permissionDecisionReason, /Approval question:/);
+      assert.notEqual(load().actionApproval.eventId, first.eventId);
+      assert.equal(load().actionApproval.taskId, current);
+    }
+    assert.doesNotMatch(JSON.stringify(readRuntime({ sessionId }, { dataDir })), /taskId|22222222-2222/);
+  });
+}
+
 test('approval policy digest binds only decision-relevant effective contract fields', () => {
   const contract = { mode: 'change', level: 'guard', hashPolicy: 'deny', dependencyPolicy: 'ask',
     allowedPaths: ['src', 'test'], agentBudget: 5, updatedAt: 'one', usageCount: 1 };

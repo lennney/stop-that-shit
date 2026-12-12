@@ -16,7 +16,7 @@ function attachHandoff(t, sessionId, record) {
   t.after(() => { try { fs.unlinkSync(record.handoff.path); } catch {} });
 }
 
-function issuedChild(t, hook = handleHook) {
+function issuedChild(t, hook = handleHook, taskId) {
   const { statePath } = require('../src/state.cjs');
   const { readRuntime } = require('../src/runtime-audit.cjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sts-child-claim-')));
@@ -39,6 +39,12 @@ function issuedChild(t, hook = handleHook) {
   send({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit change deps=ask' });
   const parentFile = statePath(sessionId, root);
   const childFile = statePath(sessionId, root, { agentId });
+  if (taskId) {
+    const parent = JSON.parse(fs.readFileSync(parentFile));
+    parent.schemaVersion = 5;
+    parent.contract.taskId = taskId;
+    fs.writeFileSync(parentFile, JSON.stringify(parent));
+  }
   const parentBytes = fs.readFileSync(parentFile);
   const pre = (tool_use_id, tool_name, tool_input) => send({
     hook_event_name: 'PreToolUse', agent_id: agentId, tool_use_id, tool_name, tool_input
@@ -214,6 +220,41 @@ for (const [invalid, invalidate] of [
   });
 }
 
+test('a new child permit belongs to the parent task and survives an unrelated correction exactly once', t => {
+  const current = crypto.randomUUID();
+  const { root, sessionId, childFile, marker, record, run } = issuedChild(t, handleHook, current);
+  assert.equal(record.taskId, current);
+  const child = JSON.parse(fs.readFileSync(childFile));
+  assert.equal(child.schemaVersion, 4);
+  assert.equal(child.contract.taskId, undefined);
+  handleHook({ session_id: sessionId, turn_id: 'correct', cwd: root, hook_event_name: 'UserPromptSubmit',
+    prompt: '$stop-that-shit change hash=allow' }, { dataDir: root });
+  const parent = require('../src/state.cjs').readState(sessionId, root);
+  assert.equal(parent.contract.taskId, current);
+  assert.equal(parent.contract.hashPolicy, 'allow');
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(run().status, 1);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+});
+
+test('changing a stored permit to match a later task cannot transfer its unspent handoff', t => {
+  const { parentFile, childFile, marker, record, run } = issuedChild(t, handleHook, crypto.randomUUID());
+  const parent = JSON.parse(fs.readFileSync(parentFile));
+  const child = JSON.parse(fs.readFileSync(childFile));
+  parent.contract.taskId = crypto.randomUUID();
+  fs.writeFileSync(parentFile, JSON.stringify(parent));
+  for (const taskId of [record.taskId, undefined, parent.contract.taskId]) {
+    child.actionApproval.taskId = taskId;
+    fs.writeFileSync(childFile, JSON.stringify(child));
+    const before = [parentFile, childFile, record.handoff.path].map(file => fs.readFileSync(file));
+    const result = run();
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(fs.existsSync(marker), false);
+    assert.deepEqual([parentFile, childFile, record.handoff.path].map(file => fs.readFileSync(file)), before);
+  }
+});
+
 test('an unspent child permit from a previous task must not start under identical settings', t => {
   const { parentFile, childFile, marker, record, run } = issuedChild(t);
   // Simulate changing tasks by adding only optional IDs to schema 4. An older
@@ -229,15 +270,6 @@ test('an unspent child permit from a previous task must not start under identica
   const before = [parentFile, childFile].map(file => fs.readFileSync(file));
   const result = run();
   assert.deepEqual([parentFile, childFile].map(file => fs.readFileSync(file)), before);
-  if (result.status === 0) {
-    assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
-    assert.equal(fs.existsSync(record.handoff.path), false);
-    const replay = run();
-    assert.equal(replay.status, 1, replay.stderr);
-    assert.match(replay.stderr, /consumed|unavailable|expired/i);
-    assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
-    return t.todo('The schema 4 runner ignored the changed task identity and launched once');
-  }
   assert.equal(fs.existsSync(marker), false, 'the runner started work under a stale task identity');
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /unavailable|expired|task/i);

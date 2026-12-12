@@ -196,8 +196,13 @@ function validAgentBudget(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function isTaskId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+
 function normalizeContract(previousContract) {
   const supplied = previousContract && typeof previousContract === 'object' ? previousContract : {};
+  if (Object.hasOwn(supplied, 'taskId') && !isTaskId(supplied.taskId)) throw new SyntaxError('Invalid task identity');
   const previous = { ...defaultContract(), ...supplied };
   const suppliedAgentBudget = validAgentBudget(supplied.agentBudget);
   const concurrentAgentBudget = validAgentBudget(supplied.concurrentAgentBudget);
@@ -274,6 +279,9 @@ function narrowContract(parentContract, childContract) {
   if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
     return { ...parent };
   }
+  // A child's local restrictions survive a reset, its previous task does not.
+  if (parent.taskId === undefined) delete child.taskId;
+  else child.taskId = parent.taskId;
   return {
     ...child,
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
@@ -370,6 +378,7 @@ module.exports = {
   DEFAULT_AGENT_LIMIT,
   defaultContract,
   controlState,
+  isTaskId,
   boundaryContains,
   widensFileBoundary,
   narrowContract,
