@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { allowsHostPromotion, directiveErrorText, resolveDataDir } from './runtime.mjs';
+import { directiveErrorText, resolveDataDir, shouldCheckEditPermission } from './runtime.mjs';
 import * as Effect from 'effect/Effect';
 
 const require = createRequire(import.meta.url);
@@ -14,7 +14,7 @@ const {
 } = require('../src/adapters/opencode-hooks.cjs');
 const { contractContext } = require('../src/control-format.cjs');
 const { handleControlEvent } = require('../src/controller.cjs');
-const { readState, updateSession } = require('../src/state.cjs');
+const { readState } = require('../src/state.cjs');
 
 const CONTEXT_PREFIX = 'Stop That Shit context:';
 const MAX_TRACKED_MESSAGES = 1024;
@@ -101,11 +101,13 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     if (roots.has(sessionID)) return roots.get(sessionID);
     const visited = [];
     let current = sessionID;
-    for (let depth = 0; depth < 32; depth += 1) {
+    while (true) {
+      if (visited.length >= 32 || visited.includes(current)) throw new Error('Unresolved OpenCode session ancestry');
       visited.push(current);
       const response = await client.session.get({ path: { id: current } });
       const info = response && response.data;
-      if (!info || !info.parentID) break;
+      if (!info || info.id !== current) throw new Error('OpenCode session identity unavailable');
+      if (!info.parentID) break;
       if (roots.has(info.parentID)) {
         current = roots.get(info.parentID);
         break;
@@ -216,24 +218,6 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     return capabilities.get(agentName);
   }
 
-  // An explicit host mode switch is authorization: when a root-session user
-  // message that is not a $stop-that-shit directive arrives under an
-  // edit-capable agent while the contract is review, advance the contract to
-  // change so the host's build mode and the guard no longer deadlock.
-  async function advanceReviewOnEditableAgent(controlSessionID, info, text) {
-    const current = readState(controlSessionID, dataDir);
-    if (current.directiveError || current.contract.mode !== 'review'
-        || !allowsHostPromotion(text, current.contract)) return false;
-    const agentName = info && info.agent;
-    if (!agentName || !(await agentAllowsEdits(agentName))) return false;
-    return updateSession(controlSessionID, dataDir, (state) => {
-      if (state.directiveError || state.contract.mode !== 'review'
-          || !allowsHostPromotion(text, state.contract)) return false;
-      state.contract = { ...state.contract, mode: 'change', source: 'host' };
-      return true;
-    });
-  }
-
   async function processUserText(sessionID, info, text, sequence) {
     const resolved = await resolveRoot(sessionID, 'session resolution');
     const controlSessionID = resolved.sessionID;
@@ -250,10 +234,9 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
         messageID: info && info.id
       };
       const output = { message: info || {}, parts: [{ type: 'text', text }] };
-      result = handleOpenCodeMessage(input, output, { controlSessionID, directory }, { dataDir });
-      if (await advanceReviewOnEditableAgent(controlSessionID, info, text)) {
-        result = null;
-      }
+      const promoteReview = input.agent && shouldCheckEditPermission(controlSessionID, text, dataDir)
+        && await agentAllowsEdits(input.agent);
+      result = handleOpenCodeMessage(input, output, { controlSessionID, directory, promoteReview }, { dataDir });
       lastAppliedMessage.set(controlSessionID, sequence);
     }
     const state = readState(controlSessionID, dataDir);

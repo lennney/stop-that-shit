@@ -28,13 +28,17 @@ function hostMetadata(input) {
 }
 
 function toPromptEvent(input, output, context = {}) {
+  const sessionId = String(context.controlSessionID || input && input.sessionID || '');
+  const prompt = promptText(output && output.parts);
+  const host = hostMetadata(input);
+  if (context.promoteReview === true && host.agent && input.sessionID === sessionId && prompt.trim()) {
+    host.promoteReview = true;
+  }
   return {
     protocolVersion: PROTOCOL_VERSION,
     lifecycleVersion: 2,
     kind: 'prompt.submit',
-    sessionId: String(context.controlSessionID || input && input.sessionID || ''),
-    prompt: promptText(output && output.parts),
-    host: hostMetadata(input)
+    sessionId, prompt, host
   };
 }
 

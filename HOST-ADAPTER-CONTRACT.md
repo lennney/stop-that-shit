@@ -259,6 +259,12 @@ runtime dependencies. V1 loads the V2 implementation lazily. The named V1
 The root `server.mjs` also exposes the combined default for V2 local-directory
 discovery, which probes physical entry files rather than package exports.
 
+Both versions resolve edit permission before submitting a promotion candidate.
+The controller rechecks review mode, directive errors and corrections under the
+session locks. A qualifying promotion shares the prompt's single state write.
+Only a committed mode change goes to the metadata log. If logging fails, the
+new mode remains active and the root context includes `MODE_AUDIT_UNAVAILABLE`.
+
 ### V1
 
 The V1 plugin uses the documented plugin surface only: the `event` hook
@@ -316,8 +322,9 @@ reservation. The plugin does not parse child
 prompts as new user authority. Under a finite limit, Guard denies `task_id`
 continuations because a reused child session ID does not identify its run.
 Use a new task call instead. Without a finite limit, continuations are unchanged.
-If ancestry cannot be resolved, it fails open
-without treating the uncertain child prompt as user authority.
+If ancestry cannot be resolved, it fails open without treating the uncertain
+prompt as user authority. Missing or mismatched session data and ancestry
+cycles leave the message eligible for retry.
 
 ### V2
 
@@ -337,8 +344,9 @@ including session permission overrides. Message IDs are tracked as identities,
 never interpreted as delivery order; compaction does not reset that record.
 Synchronization is serialized per root so unrelated sessions can proceed.
 Session metadata is refreshed after acquiring the permit. Pending runtime
-query replies survive other hooks and plugin reloads until the root context
-consumes them; child context cannot consume those replies.
+query replies and commit or audit notices stay in delivery order across other
+hooks and plugin reloads until the root context consumes them. Child context
+cannot consume those replies.
 
 The adapter normalizes `shell` to shell analysis, `patch.patchText` to patch
 analysis, and `write/edit.path` to the shared file classifier. File paths use

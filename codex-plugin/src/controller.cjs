@@ -65,7 +65,19 @@ function temporaryStateDenial(event, options, error, state = null) {
 }
 
 function contractUpdateFailure(error) {
-  return context(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): the requested contract change was not applied because session state could not be saved. Retry the directive and check $stop-that-shit status before continuing.`);
+  return promptNotice(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): the requested contract change was not applied because session state could not be saved. Retry the directive and check $stop-that-shit status before continuing.`);
+}
+
+function parsePrompt(event, state) {
+  const parsed = parseContractPrompt(event.prompt, state.scope?.child ? state.childContract : state.contract);
+  // OpenCode resolves the agent asynchronously. Recheck the current contract
+  // inside the prompt update, and preserve every restriction except the mode.
+  if (event.host?.family === 'opencode' && event.host.promoteReview === true
+      && !state.scope?.child && !state.directiveError && state.contract.mode === 'review'
+      && !parsed.directive && !parsed.correction) {
+    return { ...parsed, changed: true, contract: { ...parsed.contract, mode: 'change', source: 'host' } };
+  }
+  return parsed;
 }
 
 function handlePromptStorageFailure(event, options, error) {
@@ -74,14 +86,14 @@ function handlePromptStorageFailure(event, options, error) {
     state = scopedState.read(event, options);
   } catch (readError) {
     if (!isStateStorageError(readError)) throw readError;
-    return context(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
+    return promptNotice(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
   }
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
-  const parsed = parseContractPrompt(event.prompt, state.contract);
+  const parsed = parsePrompt(event, state);
   if (parsed.error) return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
   if (parsed.changed) return contractUpdateFailure(error);
   if (parsed.directive || parsed.correction) {
-    return context(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): the requested contract could not be confirmed as saved. Check $stop-that-shit status before continuing.`);
+    return promptNotice(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): the requested contract could not be confirmed as saved. Check $stop-that-shit status before continuing.`);
   }
   // An ordinary prompt did not request a contract change. Preserve its normal
   // response based on the last persisted contract instead of claiming failure.
@@ -101,6 +113,12 @@ function targetIsActive(state, agentId) {
 
 function context(text) {
   return { kind: 'context', text };
+}
+
+// Hosts that rebuild the active context at delivery time need the notice
+// separately so they don't repeat a stale contract alongside the latest one.
+function promptNotice(notice, response) {
+  return { ...context(response?.kind === 'context' ? `${response.text}\n${notice}` : notice), notice };
 }
 
 // Older runtimes without child storage share the root delegation budget.
@@ -126,8 +144,7 @@ function handleRuntimeCommand(command, event, state, options) {
 
 function handlePrompt(event, state) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
-  const previousContract = state.scope?.child ? state.childContract : state.contract;
-  const parsed = parseContractPrompt(event.prompt, previousContract);
+  const parsed = parsePrompt(event, state);
   if (parsed.error) {
     state.directiveError = parsed.error;
     state.directiveWarning = null;
@@ -135,7 +152,7 @@ function handlePrompt(event, state) {
     return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
   }
   if (state.scope?.child && widensFileBoundary(state.contract.allowedPaths, parsed.contract.allowedPaths)
-      && parsed.contract.allowedPaths !== previousContract.allowedPaths) {
+      && parsed.contract.allowedPaths !== state.childContract.allowedPaths) {
     state.directiveError = { code: 'FILE_BOUNDARY_WIDEN',
       message: 'A subagent can narrow its inherited files= boundary, but cannot widen it.' };
     state.directiveWarning = null;
@@ -193,8 +210,7 @@ function updatePromptAndAudit(event, options) {
   if (modeChange) {
     try { recordModeChange(event, modeChange.previousMode, modeChange.contract, options); }
     catch {
-      const warning = 'MODE_AUDIT_UNAVAILABLE: mode transition metadata could not be recorded.';
-      return context(response.kind === 'context' ? `${response.text}\n${warning}` : warning);
+      return promptNotice('MODE_AUDIT_UNAVAILABLE: mode transition metadata could not be recorded.', response);
     }
   }
   return response;

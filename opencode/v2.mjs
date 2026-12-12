@@ -1,14 +1,14 @@
 import { createRequire } from 'node:module';
 import { Effect, Semaphore, Stream } from 'effect';
 import { Tool } from '@opencode/schema/tool';
-import { allowsHostPromotion, directiveErrorText, resolveDataDir } from './runtime.mjs';
+import { directiveErrorText, resolveDataDir, shouldCheckEditPermission } from './runtime.mjs';
 
 const require = createRequire(import.meta.url);
 const { handleOpenCodeMessage, handleOpenCodeSessionEnd, toSubagentStopEvent } = require('../src/adapters/opencode-hooks.cjs');
 const { toV2ActionEvent, toV2ActionAfterEvent } = require('../src/adapters/opencode-v2-hooks.cjs');
 const { contractContext, runtimeCommand } = require('../src/control-format.cjs');
 const { handleControlEvent } = require('../src/controller.cjs');
-const { readState, updateSession } = require('../src/state.cjs');
+const { readState } = require('../src/state.cjs');
 
 export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
   const dataDir = resolveDataDir(ctx.options);
@@ -46,29 +46,23 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
       // after newer IDs, including after compaction removes earlier context.
       const fresh = users.filter((message) => !handled.has(message.id));
       for (const message of fresh) {
+        let promoteReview = false;
+        if (message === users.at(-1) && root.agent && shouldCheckEditPermission(root.id, message.text, dataDir)) {
+          const agent = yield* ctx.agent.get({ agentID: root.agent, location: { directory: root.location.directory } });
+          const permissions = [...agent.data.permissions, ...(root.permissions ?? [])];
+          const edit = permissions.filter((rule) => ['*', 'edit'].includes(rule.action) && rule.resource === '*').at(-1);
+          promoteReview = Boolean(edit && edit.effect !== 'deny');
+        }
         const response = handleOpenCodeMessage(
           { sessionID: root.id, messageID: message.id, agent: root.agent,
             model: root.model && { providerID: root.model.providerID, modelID: root.model.id } },
           { parts: [{ type: 'text', text: message.text }] },
-          { directory: root.location.directory }, { dataDir },
+          { directory: root.location.directory, promoteReview }, { dataDir },
         );
-        if (runtimeCommand(message.text) && response?.kind === 'context') {
-          yield* ctx.storage.set(`reply:${root.id}`, response.text);
-        }
-        const state = readState(root.id, dataDir);
-        if (message === users.at(-1) && root.agent && allowsHostPromotion(message.text, state.contract)
-            && state.contract.mode === 'review' && !state.directiveError) {
-          const agent = yield* ctx.agent.get({ agentID: root.agent, location: { directory: root.location.directory } });
-          const permissions = [...agent.data.permissions, ...(root.permissions ?? [])];
-          const edit = permissions.filter((rule) => ['*', 'edit'].includes(rule.action) && rule.resource === '*').at(-1);
-          if (edit && edit.effect !== 'deny') {
-            updateSession(root.id, dataDir, (latest) => {
-              if (latest.contract.mode === 'review' && !latest.directiveError
-                  && allowsHostPromotion(message.text, latest.contract)) {
-                latest.contract = { ...latest.contract, mode: 'change', source: 'host' };
-              }
-            });
-          }
+        const reply = runtimeCommand(message.text) ? response?.text : response?.notice;
+        if (reply) {
+          const pending = yield* ctx.storage.get(`reply:${root.id}`);
+          yield* ctx.storage.set(`reply:${root.id}`, pending ? `${pending}\n${reply}` : reply);
         }
         handled.add(message.id);
         yield* ctx.storage.set(key, [...handled]);

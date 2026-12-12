@@ -5,7 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { Effect, Exit, PubSub, Scope, Stream } from 'effect';
 import * as entry from '../opencode/stop-that-shit.mjs';
-import { acquireSessionLock, readState, statePath } from '../src/state.cjs';
+import { acquireSessionLock, readState, sessionKey, statePath } from '../src/state.cjs';
+import { readJsonl } from '../src/runtime-storage.cjs';
 
 async function host(t) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-opencode-v2-'));
@@ -151,6 +152,13 @@ test('V2 follows an editable host agent for a new plain root prompt but not a qu
   assert.equal((await before())._tag, 'Failure');
   h.messages.get('root').push(user('msg_003', 'Now implement the fix.'));
   assert.equal((await before())._tag, 'Success');
+  await h.run(entry.default.effect(h.ctx));
+  assert.equal((await before())._tag, 'Success');
+  const audit = readJsonl(path.join(h.dataDir, 'runtime', 'mode-changes', `${sessionKey('root')}.jsonl`));
+  assert.deepEqual(audit.records.map(r => [r.previousMode, r.nextMode, r.source, r.hostFamily]), [
+    ['unconfirmed', 'review', 'directive', 'opencode'],
+    ['review', 'change', 'host', 'opencode']
+  ]);
 });
 
 for (const instruction of ['review only; do not edit anything', '只审查，不要修改任何文件']) {
@@ -167,6 +175,58 @@ for (const instruction of ['review only; do not edit anything', '只审查，不
     assert.equal((await before())._tag, 'Success');
   });
 }
+
+test('V2 delivers audit warnings once to the root without losing a runtime reply or rolling back', async t => {
+  const h = await host(t);
+  fs.mkdirSync(path.join(h.dataDir, 'runtime'));
+  fs.writeFileSync(path.join(h.dataDir, 'runtime', 'mode-changes'), 'not a directory');
+  const context = async (sessionID = 'root') => {
+    const event = { sessionID, system: [] };
+    await h.run(h.hooks.session.context(event));
+    return event.system[0].text;
+  };
+  h.messages.get('root').push(user('review', '$stop-that-shit review'));
+  assert.match(await context(), /MODE_AUDIT_UNAVAILABLE/);
+  assert.equal(readState('root', h.dataDir).contract.mode, 'review');
+  h.messages.get('root').push(user('query', '$stop-that-shit runtime'), user('build', 'Now update the file.'));
+  await h.run(h.hooks.tool['execute.before'](write()));
+  assert.equal(readState('root', h.dataDir).contract.source, 'host');
+  h.sessions.set('child', { id: 'child', parentID: 'root', location: { directory: '/repo' } });
+  assert.doesNotMatch(await context('child'), /MODE_AUDIT_UNAVAILABLE|Checked actions:/);
+  await h.run(entry.default.effect(h.ctx));
+  const reply = await context();
+  assert.match(reply, /Checked actions:[\s\S]*MODE_AUDIT_UNAVAILABLE/);
+  assert.match(reply, /mode=change/);
+  assert.doesNotMatch(await context(), /MODE_AUDIT_UNAVAILABLE|Checked actions:/);
+});
+
+test('V2 reports a failed promotion commit and audits only a later successful request', async t => {
+  const h = await host(t);
+  h.messages.get('root').push(user('review', '$stop-that-shit review'));
+  await h.run(h.hooks.session.context({ sessionID: 'root', system: [] }));
+  const file = statePath('root', h.dataDir);
+  const audit = path.join(h.dataDir, 'runtime', 'mode-changes', `${sessionKey('root')}.jsonl`);
+  const previous = fs.readFileSync(file, 'utf8');
+  const originalAudit = fs.readFileSync(audit, 'utf8');
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('simulated commit failure'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  const event = { sessionID: 'root', system: [] };
+  try {
+    h.messages.get('root').push(user('build', 'Now update the file.'));
+    await h.run(h.hooks.session.context(event));
+  } finally { fs.renameSync = rename; }
+  assert.equal(fs.readFileSync(file, 'utf8'), previous);
+  assert.equal(fs.readFileSync(audit, 'utf8'), originalAudit);
+  assert.match(event.system[0].text, /CONTRACT_UPDATE_FAILED \(EIO\)[\s\S]*mode=review/);
+  const denied = await h.run(Effect.result(h.hooks.tool['execute.before'](write('still-blocked'))));
+  assert.match(denied.failure.message, /MODE_FORBIDS_MUTATION/);
+  h.messages.get('root').push(user('retry', 'Now update the file.'));
+  await h.run(h.hooks.tool['execute.before'](write('allowed')));
+  assert.deepEqual(readJsonl(audit).records.map(r => r.nextMode), ['review', 'change']);
+});
 
 test('V2 follows session permission overrides when inferring editable host mode', async (t) => {
   const h = await host(t);

@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const test = require('node:test');
-const { readState } = require('../src/state.cjs');
+const { readState, sessionKey } = require('../src/state.cjs');
+const { readJsonl } = require('../src/runtime-storage.cjs');
 
 const root = path.join(__dirname, '..');
 const pluginUrl = pathToFileURL(path.join(root, 'opencode', 'stop-that-shit.mjs')).href;
@@ -561,6 +562,74 @@ test('uncertain session ancestry cannot parse a child prompt as user authority',
   assert.ok(client.logs.length >= 1);
 });
 
+test('V1 waits for confirmed root identity before accepting an editable-agent prompt', async t => {
+  const sessions = { root: { id: 'root' } };
+  const messages = {
+    review: message('root', 'review', '$stop-that-shit review'),
+    build: message('root', 'build', 'Now update the file.')
+  };
+  const initial = await plugin(t, sessions, messages);
+  await sendPartEvent(initial.hooks, messages.review.parts[0]);
+  const { client, dataDir, hooks } = await plugin(t, sessions, messages, { dataDir: initial.dataDir });
+  const get = client.session.get;
+  for (const response of [
+    { error: 'session unavailable' }, { data: { id: 'other' } }, { data: { id: 'root', parentID: 'root' } }
+  ]) {
+    client.session.get = async () => response;
+    await sendPartEvent(hooks, messages.build.parts[0]);
+    assert.equal(readState('root', dataDir).contract.mode, 'review');
+  }
+  client.session.get = get;
+  await sendPartEvent(hooks, messages.build.parts[0]);
+  assert.equal(readState('root', dataDir).contract.source, 'host');
+});
+
+test('V1 rechecks the current contract when another writer tightens it during agent lookup', async t => {
+  const sessions = { root: { id: 'root' } };
+  const messages = {
+    review: message('root', 'review', '$stop-that-shit review'),
+    build: message('root', 'build', 'Now update the file.'),
+    answer: message('root', 'answer', '$stop-that-shit answer files=src/a.cjs deps=deny')
+  };
+  const { client, dataDir, hooks } = await plugin(t, sessions, messages);
+  const other = await plugin(t, sessions, messages, { dataDir });
+  await sendPartEvent(hooks, messages.review.parts[0]);
+  client.app.agents = async () => {
+    await sendPartEvent(other.hooks, messages.answer.parts[0]);
+    return { data: DEFAULT_AGENTS };
+  };
+  await sendPartEvent(hooks, messages.build.parts[0]);
+  assert.match(client.prompts.at(-1).parts[0].text, /mode=answer.*deps=deny.*files=src\/a.cjs/);
+  assert.equal(readState('root', dataDir).contract.mode, 'answer');
+  const audit = readJsonl(path.join(dataDir, 'runtime', 'mode-changes', `${sessionKey('root')}.jsonl`));
+  assert.deepEqual(audit.records.map(r => r.nextMode), ['review', 'answer']);
+  await assert.rejects(hooks['tool.execute.before'](
+    { tool: 'write', sessionID: 'root', callID: 'blocked' },
+    { args: { filePath: '/repo/src/a.cjs', content: 'changed' } }
+  ), /MODE_FORBIDS_MUTATION/);
+});
+
+test('V1 injects a failed audit warning with the committed host mode and keeps file bounds', async t => {
+  const messages = {
+    review: message('root', 'review', '$stop-that-shit review files=src/** deps=deny agents=1'),
+    build: message('root', 'build', 'Now update the file.')
+  };
+  const { client, dataDir, hooks } = await plugin(t, { root: { id: 'root' } }, messages);
+  fs.mkdirSync(path.join(dataDir, 'runtime'));
+  fs.writeFileSync(path.join(dataDir, 'runtime', 'mode-changes'), 'not a directory');
+  await sendPartEvent(hooks, messages.review.parts[0]);
+  const previous = readState('root', dataDir).contract;
+  await sendPartEvent(hooks, messages.build.parts[0]);
+  assert.deepEqual(readState('root', dataDir).contract, { ...previous, mode: 'change', source: 'host' });
+  assert.match(client.prompts.at(-1).parts[0].text, /mode=change[\s\S]*MODE_AUDIT_UNAVAILABLE/);
+  const write = file => hooks['tool.execute.before'](
+    { tool: 'write', sessionID: 'root', callID: file },
+    { args: { filePath: file, content: 'changed' } }
+  );
+  await assert.rejects(write('/repo/other.cjs'), /PATH/);
+  await write('/repo/src/a.cjs');
+});
+
 test('an edit-capable agent message advances a review contract to change', async (t) => {
   const sessions = { root: { id: 'root' } };
   const messages = {
@@ -587,6 +656,12 @@ test('an edit-capable agent message advances a review contract to change', async
 
   const injection = client.prompts[client.prompts.length - 1];
   assert.match(injection.parts[0].text, /mode=change/);
+  const audit = readJsonl(path.join(dataDir, 'runtime', 'mode-changes', `${sessionKey('root')}.jsonl`));
+  assert.deepEqual(audit.records.map(r => [r.previousMode, r.nextMode, r.source, r.hostFamily]), [
+    ['unconfirmed', 'review', 'directive', 'opencode'],
+    ['review', 'change', 'host', 'opencode']
+  ]);
+  assert.doesNotMatch(JSON.stringify(audit.records), /Execute the changes|msg-build/);
 });
 
 for (const instruction of ['review only; do not edit anything', '只审查，不要修改任何文件']) {
