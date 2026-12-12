@@ -2650,6 +2650,10 @@ function isRuntimeEvent(event) {
     && typeof event.decision.responseOutcome === 'string';
 }
 
+function byInstant(left, right) {
+  return Date.parse(left.occurredAt) - Date.parse(right.occurredAt);
+}
+
 function readRuntime(query = {}, options = {}) {
   let events = [];
   let damagedRecords = 0;
@@ -2667,8 +2671,9 @@ function readRuntime(query = {}, options = {}) {
     });
     damagedRecords += parsed.damaged;
   }
-  // V8's stable sort preserves append order for equal timestamps within a log.
-  events.sort((left, right) => left.occurredAt.localeCompare(right.occurredAt));
+  // Compare instants before applying the limit. Equivalent UTC offsets tie
+  // and stable sorting preserves append order within each log.
+  events.sort(byInstant);
   if (Number.isInteger(query.limit) && query.limit >= 0) events = events.slice(-query.limit);
 
   const eventIds = new Set(events.map((event) => event.eventId));
