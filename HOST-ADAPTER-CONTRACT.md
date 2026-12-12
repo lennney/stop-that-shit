@@ -121,6 +121,12 @@ dialog. A later corrected directive can supply the missing task authority.
 
 ## Codex mapping
 
+The [native prompt hook](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
+supplies `turn_id` for the current submission. The candidate uses it to
+recognize a redelivery of `new <mode>` within this session. The active task
+can change only at the root. Child history stays scoped to that child.
+Missing identity leaves the task in place and cannot expose its history.
+
 The shared parser accepts one directive at the start of the first non-empty
 line, outside quotes and code blocks. Formal directive parsing does not scan
 later text for fields.
@@ -203,6 +209,11 @@ delegated work completed. An explicit `allDelegationsStopped` fact still follows
 the existing locked update path.
 
 ## Claude Code mapping
+
+Claude Code's [prompt identifier](https://code.claude.com/docs/en/hooks#common-input-fields)
+links the direct input and any slash expansion. A deliberate repeat gets
+a fresh `prompt_id`. A subagent has its own `agent_id`. A named main
+agent can have `agent_type` alone. Only the root can start a new task.
 
 `src/adapters/claude-hooks.cjs` maps:
 

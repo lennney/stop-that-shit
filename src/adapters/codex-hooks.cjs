@@ -5,6 +5,7 @@ const { handleControlEvent } = require('../controller.cjs');
 const approvalGate = require('./codex-approval.cjs');
 const { analyzeCodexTool, canonicalCodexToolName } = require('./codex-tool-classifier.cjs');
 const { optionalIdentifier } = require('./lifecycle-fields.cjs');
+const { verifiedPromptId } = require('./hook-submission.cjs');
 
 const EVENT_KIND = {
   SessionStart: 'session.start',
@@ -58,7 +59,12 @@ function toControlEvent(input) {
   };
   if (agent) event.agent = agent;
 
-  if (kind === 'prompt.submit') event.prompt = String(input.prompt || '');
+  if (kind === 'prompt.submit') {
+    event.prompt = String(input.prompt || '');
+    // Codex identifies the submission by turn, never by a tool call id.
+    const submission = verifiedPromptId(input, input.turn_id, input.prompt);
+    if (submission && (agent || !input.agent_type)) event.userMessageId = submission;
+  }
   if (kind === 'action.after') {
     // Delegation results and an exact registered native approval answer can
     // change state. Ordinary tool output must not acquire a writer lock.

@@ -8,6 +8,7 @@ const {
   isUnboundedDelegation
 } = require('./claude-tool-classifier.cjs');
 const { optionalIdentifier } = require('./lifecycle-fields.cjs');
+const { verifiedPromptId } = require('./hook-submission.cjs');
 
 const EVENT_KIND = {
   SessionStart: 'session.start',
@@ -69,6 +70,13 @@ function toControlEvent(input) {
   };
 
   if (kind === 'prompt.submit') {
+    // Slash submit and expansion can arrive in separate processes with the
+    // same native prompt_id. A fresh, identical submission has another id.
+    const child = optionalIdentifier(input.agent_id, input.agentId);
+    if (child) event.agent = { agentId: child };
+    const text = input.hook_event_name === 'UserPromptExpansion' ? input.command_args : input.prompt;
+    const submission = verifiedPromptId(input, input.prompt_id, text);
+    if (submission) event.userMessageId = submission;
     event.prompt = input.hook_event_name === 'UserPromptExpansion'
       ? expansionDirective(input)
       // Hosts without the UserPromptExpansion event still route a direct
