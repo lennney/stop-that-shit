@@ -431,8 +431,13 @@ prereleases, and repeat both platform checks before distributing a new archive.
 | `tools/pre-execute`, `tools/post-execute` | `action.before`, `action.after` |
 | `subagent/start`, `subagent/end` | `subagent.start`, `subagent.stop` |
 
-- Only verified user messages in a root session can set its contract. The
-  bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
+- Only verified user messages in a root session can set its contract. Web
+  Standard supplies a message ID and `source.rpcId` on native user prompts.
+  The bridge handles each submission in order. It uses the RPC identity
+  for `new`, `timeline` and `explain latest`, preserves separate replies and
+  ignores retries from synthetic sources. A refused switch keeps the current
+  permissions and returns a notice to the model.
+- The bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
   session forks have their own contracts. A delegated tool call with no
   verified live root is refused. Direct host calls without an Agent have no
   session contract.

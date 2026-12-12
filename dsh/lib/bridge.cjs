@@ -64,16 +64,15 @@ function plugin(ctx, config = {}) {
   /**
    * Context sink for the pre-step waterfall.
    *
-   * `context` (acknowledgment text the contract parser produced) becomes an
-   * additional user-role message appended after the downstream batch, so the
-   * model sees what the contract absorbed. A downstream rejection survives:
+   * Each acknowledgment or query answer becomes its own user-role context
+   * after the downstream batch, in submission order. A downstream rejection survives:
    * the replacement is withheld and the rejection stands.
    *
    * `reason` (why a step was rejected) is surfaced through the console here;
    * a replacement after a rejection would re-enter the step, so none is
    * returned and the decision stays `{ kind: 'reject' }`.
    */
-  function preStepSink({ kind, text, downstream }) {
+  function preStepSink({ kind, text, texts = [text], downstream }) {
     if (kind === 'reason') {
       console.warn('[stop-that-shit] step rejected:', String(text));
       return undefined;
@@ -81,8 +80,7 @@ function plugin(ctx, config = {}) {
     if (!downstream || downstream.kind === 'reject' || !Array.isArray(downstream.messages)) {
       return undefined;
     }
-    const extra = contextMessage(text);
-    return Object.assign({}, downstream, { messages: downstream.messages.concat(extra) });
+    return { ...downstream, messages: downstream.messages.concat(texts.map(contextMessage)) };
   }
 
   // ---- listeners ----
