@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased candidate
+
+- Start a separate task with `new <mode>`. The current task keeps its
+  permissions when delegated work prevents the switch. Old one-time
+  approvals expire on a successful switch.
+- Inspect scoped changes with `timeline` and the last Guard intervention
+  with `explain latest`. Both commands are read-only.
+- Diagnose installations by host, report an intervention by event ID and
+  check the writing cases shipped with the CLI.
+- Target the latest verified DeepSeek Harness Web Standard package for
+  the standalone Guard. See the [candidate requirements](INSTALL.md#deepseek-harness-source-build).
+
+The three shared commands are pending joint installed-host verification.
+
 ## 0.2.6 — Task boundaries and DeepSeek Harness / 任务边界与 DeepSeek Harness
 
 - **Codex 子代理。** 父任务确认过的限制继续约束子代理，子代理可以进一步收窄范围。用

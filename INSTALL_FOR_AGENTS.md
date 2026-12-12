@@ -6,6 +6,12 @@ configuration, copy authentication files, or bypass Hook review.
 
 ## Choose hosts and features
 
+The [new task and history commands](INSTALL.md#task-commands-in-the-unreleased-candidate)
+are for isolated candidate verification. Keep normal installations on the
+published instructions. For candidate checks, verify the exact revision and
+package contents before testing. Confirm file effects in the host after each
+check. If a switch was refused, the previous permissions still apply.
+
 Default to all STS features supported by each host the user names. If they name
 no hosts, offer the full setup for every supported coding app you find installed.
 Honor any narrower choice the user has already made.

@@ -163,6 +163,55 @@ error context and pause tool calls until a corrected instruction clears the
 error. A valid watch/off directive also clears that pause. This input rejection
 does not change the previous contract or the shared watch/off policy.
 
+## Task commands in the unreleased candidate
+
+Use the main user's own input in an isolated candidate installation. The
+published release keeps its existing commands. Confirm the installed source
+revision before using these examples. Its version number alone cannot
+distinguish a local candidate from a release.
+
+```text
+$stop-that-shit new review -- Inspect the migration.
+$stop-that-shit timeline
+$stop-that-shit explain latest
+```
+
+- `new <mode>` starts with the defaults for the new task. Add any limits
+  that should apply to it, such as `files=src/**`. Even a switch to the same
+  settings ends the previous task's one-time approvals. A regular correction
+  within the task preserves limits that it leaves unspecified.
+- If delegated work is active or its completion is uncertain, the old task
+  keeps its permissions. It **may still allow writes**. After confirming
+  completion, submit a fresh request. Restoring an old delivery cannot
+  start a task.
+- `timeline` shows the last 30 contract changes and Guard interventions
+  in scope. `explain latest` includes watch feedback and can refer to the
+  previous task in the same session. A returned decision does not establish
+  whether the host executed an action.
+
+Use `/stop-that-shit:stop-that-shit` for the Claude Code slash form,
+`/skill:stop-that-shit` for the Pi Skill and `/sts` for Oh My Pi RPC.
+Submit commands while idle. The DSH Web Standard integration supplies the
+Guard separately.
+
+With the candidate CLI, run `sts doctor --host all` to check installation
+paths. Then point the history commands at the data directory for one host.
+Use the 24-character lowercase hexadecimal session key in its session filename.
+
+```text
+sts timeline --session-key <key> --data-dir <path>
+sts explain latest --session-key <key> --data-dir <path>
+sts case report <eventId> --data-dir <path>
+sts writing list
+sts writing show <case>
+sts writing check <case> <file>
+```
+
+Pass `--agent-key <key>` to limit a history query to one child. For a source
+checkout, replace `sts` with `npm run sts --`. Keep the v5 session file
+intact on downgrade. Older software can reject even child reads. Start a
+fresh session or use a matching task-aware plugin and runner.
+
 ## Upgrade
 
 Update the plugin or standalone Skill through its host installation flow, then

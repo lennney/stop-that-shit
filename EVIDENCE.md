@@ -1,5 +1,21 @@
 # Evidence
 
+## Unreleased task and history commands
+
+The candidate keeps the existing version fields during development.
+Identify a test run by its Git revision, lockfile and installed bytes.
+Each of the seven integrations needs its own installed user-input check.
+OpenCode V1 and V2 are separate runs, as are Windows and Linux x86_64 for
+DeepSeek Harness Web Standard. A missing result keeps all three commands
+out of a release.
+
+A local model endpoint can demonstrate context delivery. Check denials
+against unchanged files, follow them with a successful read, then verify
+the exact bytes of an authorized write. CLI output provides a separate
+comparison of the same history. These checks do not measure model quality,
+elapsed work or avoided retries. The published observations below cover
+their original versions.
+
 ## Personal field observation
 
 As of 2026-08-14, after using Stop That Shit locally, the maintainer has not
