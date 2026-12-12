@@ -7,9 +7,10 @@ const { inspectDelegation } = require('./delegation-state.cjs');
 const defaults = defaultContract();
 
 function runtimeCommand(prompt) {
-  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|runtime(?:[ \t]+all)?|explain[ \t]+(evt_[0-9a-f-]+)|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
+  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|timeline|runtime(?:[ \t]+all)?|explain[ \t]+(?:latest|(evt_[0-9a-f-]+))|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
   if (!match) return null;
   const words = match[1].toLowerCase().split(/\s+/);
+  if (words[1] === 'latest') return { name: 'explain', latest: true };
   return { name: words[0], all: words[1] === 'all', eventId: match[2] || match[3] || null, label: match[4] || null };
 }
 
@@ -106,6 +107,58 @@ function runtimeSummaryText(runtime) {
   return lines.join('\n');
 }
 
+function damageLines(result) {
+  return result.damagedRecords ? [`Damaged records ignored: ${result.damagedRecords}`] : [];
+}
+
+function displayLimit(value) {
+  return value === defaults.agentBudget ? 'unlimited' : value ?? 'unrecorded';
+}
+
+function timelineText(timeline) {
+  const lines = timeline.entries.map(entry => {
+    const scope = entry.agentKey ? ` / child ${entry.agentKey}` : '';
+    const prefix = `${entry.occurredAt}${scope} |`;
+    if (entry.kind === 'intervention') {
+      const { decision, eventId, label } = entry.event;
+      return `${prefix} ${decision.reasonCode} · ${decision.responseOutcome} · ${eventId}${label ? ' / ' + label : ''}`;
+    }
+    const changes = Object.entries(entry.changes).map(([key, { from, to }]) => (
+      key === 'files' && from === to ? `files: ${to} rule(s) after edit` : `${key}: ${displayLimit(from)} → ${displayLimit(to)}`
+    ));
+    return `${prefix} ${entry.newTask ? 'New task' : 'Contract changed'} (${entry.source})${changes.length ? ' · ' + changes.join(', ') : ''}`;
+  });
+  return [
+    'Stop That Shit timeline (latest 30 entries, host effect remains unobserved)',
+    ...(lines.length ? lines : ['No contract changes or Guard interventions recorded.']),
+    ...damageLines(timeline)
+  ].join('\n');
+}
+
+function latestText(latest) {
+  if (!latest.event) return [latest.message, ...damageLines(latest)].join('\n');
+  const { eventId, controlState: state, action, contract, decision, label, occurredAt } = latest.event;
+  const { level, mode, hashPolicy, dependencyPolicy, allowedPathCount, agentBudget, reservedUpperBound } = contract;
+  const response = decision.responseOutcome === 'context_returned' ? 'The Guard returned context without denying the action.'
+    : decision.responseOutcome === 'execution_denial_returned' ? 'The Guard returned a pre-execution denial.'
+      : 'The Guard denied permission.';
+  return [
+    `Stop That Shit event ${eventId} (latest Guard intervention, ${occurredAt})`,
+    `State: ${state.toUpperCase()} / ${mode}`,
+    ...(level && hashPolicy && dependencyPolicy ? [
+      `Boundary at the time: level=${level}, hash=${hashPolicy}, deps=${dependencyPolicy}, file rules=${allowedPathCount ?? 'unrecorded'}, agents reserved=${reservedUpperBound ?? '?'}/${displayLimit(agentBudget)}`
+    ] : []),
+    `Why: ${decision.why}`,
+    `Action: ${action.mutability}, paths=${action.pathCount ?? 'unrecorded'}`,
+    ...(isShellAnalysisReason(action.analysisReason) ? [`Analysis: ${SHELL_ANALYSIS_REASONS[action.analysisReason]}`] : []),
+    `Decision: ${decision.policyOutcome} / ${decision.reasonCode}`,
+    `Response: ${decision.responseOutcome}. ${response}`,
+    'Host effect: unobserved',
+    `Label: ${label || 'unlabeled'}`,
+    ...damageLines(latest)
+  ].join('\n');
+}
+
 function runtimeResultText(command, runtime, annotation) {
   if (command.name === 'runtime') return runtimeSummaryText(runtime);
   if (runtime.events.length === 0) return `Stop That Shit runtime event not found: ${command.eventId}`;
@@ -128,4 +181,4 @@ function runtimeResultText(command, runtime, annotation) {
   ].join('\n');
 }
 
-module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText };
+module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };

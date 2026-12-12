@@ -2,12 +2,12 @@
 
 const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
 const { isUserMessage, switchTask } = require('./task-switch.cjs');
-const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = require('./control-format.cjs');
+const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = require('./decision.cjs');
-const { contractTransition, readRuntime, recordDecision, recordTransition } = require('./runtime-audit.cjs');
+const { contractTransition, readRuntime, readTimeline, readLatest, recordDecision, recordTransition } = require('./runtime-audit.cjs');
 const { recordAnnotation } = require('./runtime-annotations.cjs');
 const { recoveryState } = require('./state.cjs');
 const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = require('./approval-reply.cjs');
@@ -126,13 +126,22 @@ function ordinaryScope(event, options) {
   return scopedState.resolve(event, options).available ? event : { sessionId: event.sessionId };
 }
 
-function handleRuntimeCommand(command, event, state, options) {
-  if (command.name === 'status') return context(statusText(state, event.agent));
+function handleRuntimeCommand(command, event, options) {
+  if (command.name === 'status') return context(statusText(scopedState.read(ordinaryScope(event, options), options), event.agent));
+  const history = command.name === 'timeline' ? 'timeline' : command.latest ? 'explain latest' : null;
+  if (history && !isUserMessage(event)) return none();
+  if (event.agent && !scopedState.resolve(event, options).available) {
+    return { ...context('Stop That Shit child history is unavailable.'), ...(history ? { query: history } : {}) };
+  }
   const query = {};
   if (command.eventId) query.eventId = command.eventId;
-  else if (!command.all) {
+  if (event.agent || (!command.eventId && !command.all)) {
     query.sessionId = event.sessionId;
     if (event.agent) query.agentId = event.agent.agentId;
+  }
+  if (history) {
+    const text = command.latest ? latestText(readLatest(query, options)) : timelineText(readTimeline(query, options));
+    return { ...context(text), query: history };
   }
   const runtime = readRuntime(query, options);
   const annotation = command.name === 'label' && runtime.events.length
@@ -408,10 +417,7 @@ function handleControlEvent(rawEvent, options = {}) {
         return promptNotice('Only an identified user message in the main session can start a new task. The current task is unchanged.');
       }
       const command = runtimeCommand(event.prompt);
-      if (command) {
-        const state = scopedState.read(ordinaryScope(event, options), options);
-        return handleRuntimeCommand(command, event, state, options);
-      }
+      if (command) return handleRuntimeCommand(command, event, options);
       try {
         return event.agent
           ? handleScopedPrompt(event, options)
