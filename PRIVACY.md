@@ -25,10 +25,10 @@ locally and prints the bundled text checks and results without echoing the
 candidate.
 
 The Hermes Telegram adapter compares a message digest, original indentation,
-the first code or quote position and routing identifiers in memory across
-Gateway callbacks. It keeps at most
-128 pending matches. Each expires after five minutes at its current step and
-is discarded on use, eviction or process exit. The adapter does not write
+code or quote positions and routing identifiers in memory across Gateway
+callbacks. It keeps at most 128 pending matches. Each expires after five
+minutes at its current step and is discarded on use, eviction or process
+exit. The adapter does not write
 this matching data to disk or copy the chat history into the Guard.
 
 The plugin stores contract state and append-only runtime evidence in a

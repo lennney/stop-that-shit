@@ -82,6 +82,49 @@ function lifecycle(session, hookEventName, extra = {}) {
   });
 }
 
+test('Telegram ignores native examples without hiding independent restrictions or granting edits', t => {
+  const options = workspace(t);
+  const { handleHermesHook } = adapter();
+  const session = 'telegram-group';
+  const change = '$stop-that-shit change';
+  const review = '$stop-that-shit review';
+  const send = (text, ...examples) => {
+    const input = prompt(session, text);
+    input.extra.platform = 'telegram';
+    input.extra.telegram_chat = 'group';
+    input.extra.telegram_examples = examples.map(s => {
+      assert.ok(text.includes(s));
+      return [text.indexOf(s), s.length];
+    });
+    return handleHermesHook(input, options);
+  };
+  const write = () => handleHermesHook(pre(session, 'write_file', { path: 'a.txt', content: 'x' }), options);
+  for (const [text, example] of [
+    [review + '\nInspect 📦 README', 'README'], [review + ' -- Inspect README', 'README'],
+    [review + ': README', ' README'], [review + ': README', 'README'],
+    ['Review only.\nInspect README', 'README'], ['Please do not edit the files.\nQuoted', 'Quoted'],
+    ['📦\nReview only.', '📦'], ['只审查。\n检查 README', 'README']
+  ]) {
+    send(change);
+    assert.equal(write(), null);
+    send(text, example);
+    assert.match(write().message, /MODE_FORBIDS_MUTATION/, text);
+  }
+  for (const [text, example] of [[change, 'change'], ['Implement the fix.'], ['请修改文件。']]) {
+    if (example) send(text, example);
+    else send(text);
+    assert.match(write().message, /MODE_FORBIDS_MUTATION/);
+  }
+  send(change);
+  send('📦 Review only.', 'Review only.');
+  send('Review only.\nStop.', 'Review only.', 'Stop.');
+  assert.equal(write(), null);
+  send(review + ' unknown=1\nExample', 'Example');
+  assert.match(write().message, /INVALID_DIRECTIVE_TOKEN/);
+  send(change);
+  assert.equal(write(), null);
+});
+
 test('Hermes reports invalid input and pauses tools until a corrected instruction', (t) => {
   const options = workspace(t);
   const { handleHermesHook } = adapter();

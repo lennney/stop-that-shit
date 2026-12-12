@@ -152,25 +152,9 @@ def command(n, text, **raw):
     return prompt(turn)
 
 
-for n, text in enumerate(["Review only.", "Please do not edit the files.", "只审查。"], 110):
-    command(n + 10, change)
-    assert not blocked()
-    command(n, text)
-    assert blocked(), text
-
-# Entity offsets are UTF-16 code units. Examples after a directive head
-# do not suppress a valid restriction or hide an invalid field.
-for n, sep in enumerate(["\n", " -- ", ": "], 130):
-    command(n + 10, change)
-    head = review + sep + "Inspect 📦 "
-    entity = Obj(type="code", offset=len(head.encode("utf-16-le")) // 2, length=6)
-    command(n, head + "foo.py", entities=(entity,))
-    assert blocked(), sep
-command(150, change, entities=(Obj(type="pre", offset=16, length=5),))
-assert blocked()
-command(151, change)
-bad = review + " unusual=1\n"
-command(152, bad + "Example", entities=(Obj(type="blockquote", offset=len(bad), length=7),))
-assert blocked()
-command(153, change)
+# The SDK measures native entity offsets in UTF-16, even after an emoji.
+command(110, change)
+command(111, "📦 Review only.", entities=(Obj(type="code", offset=3, length=12),))
 assert not blocked()
+command(112, "Review only.\nInspect README", entities=(Obj(type="code", offset=21, length=6),))
+assert blocked()

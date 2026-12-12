@@ -40,20 +40,33 @@ function delegationResult(id, result) {
 }
 
 function telegramPrompt(text, extra) {
-  if (!['group', 'dm'].includes(extra.telegram_chat)) return false;
-  // Telegram and JS both count UTF-16 code units. A formatted example
-  // can follow a directive head, but must never supply any part of it.
-  if (extra.example_offset != null) {
-    const prefix = text.slice(0, extra.example_offset).trimStart();
-    if (!/(?:--|:(?=\s)|\n)/.test(prefix)) return false;
+  if (!['group', 'dm'].includes(extra.telegram_chat)) return null;
+  const examples = extra.telegram_examples || [];
+  if (extra.telegram_chat === 'dm' && !examples.length) return text;
+  // Telegram offsets and JS string indices both count UTF-16 code units.
+  // Leave separators in place so an example cannot create a new instruction.
+  let prose = text;
+  if (examples.length) {
+    const units = text.split('');
+    for (const [start, size] of examples) units.fill('\uFFFC', start, start + size);
+    prose = units.join('');
   }
-  if (extra.telegram_chat === 'dm' && extra.example_offset == null) return true;
   // A shared chat can tighten an existing contract with ordinary prose.
   // Only a formal directive can widen it. Classify without prior authority
   // so an imperative like "Implement ..." cannot promote a review.
-  const parsed = parseContractPrompt(text);
-  return parsed.directive || (extra.example_offset == null && parsed.correction
-    && ['review', 'answer', 'monitor'].includes(parsed.contract.mode));
+  const parsed = parseContractPrompt(prose);
+  if (!parsed.directive) {
+    return parsed.correction && ['review', 'answer', 'monitor'].includes(parsed.contract.mode) ? prose : null;
+  }
+  // Formatting may start in the task text, including the space after a colon.
+  // Check the separator in the original message before trusting the head.
+  if (examples.length) {
+    const first = text.trimStart();
+    const separator = /--|:(?=\s|$)|\n/.exec(first);
+    const end = separator ? text.length - first.length + separator.index + separator[0].length : text.length;
+    if (examples.some(([start]) => start < end)) return null;
+  }
+  return text;
 }
 
 function toControlEvent(input) {
@@ -79,7 +92,10 @@ function toControlEvent(input) {
 
   if (kind === 'prompt.submit') {
     event.prompt = String(extra.user_message || '');
-    if (extra.platform === 'telegram' && !telegramPrompt(event.prompt, extra)) return null;
+    if (extra.platform === 'telegram') {
+      event.prompt = telegramPrompt(event.prompt, extra);
+      if (event.prompt === null) return null;
+    }
     // Hermes supplies a fresh turn ID to the main CLI callback. A parent
     // fallback, delegated prompt or tool callback cannot identify that user.
     if (extra.platform === 'cli' && !extra.is_subagent && !extra.synthetic

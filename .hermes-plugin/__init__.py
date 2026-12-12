@@ -61,7 +61,7 @@ class _TelegramReceipt(NamedTuple):
     update_id: int
     digest: bytes
     prefix: str
-    example_offset: int | None
+    examples: tuple[tuple[int, int], ...]
 
 
 def _remember(key, receipt):
@@ -106,8 +106,8 @@ def _telegram_dispatch(event, **kwargs):
         return
     # Native quotes and code can look like bare text. A reply's quoted message
     # is separate and is never inspected.
-    example = min((entity.offset for entity in raw.entities
-                   if entity.type in ("blockquote", "expandable_blockquote", "pre", "code")), default=None)
+    examples = tuple((entity.offset, entity.length) for entity in raw.entities
+                     if entity.type in ("blockquote", "expandable_blockquote", "pre", "code"))
     # Plain replies may carry an anchor, while a forum's General topic is 1.
     forum = bool(raw.chat.is_forum)
     thread = (raw.message_thread_id or (1 if forum else "")) if forum or raw.is_topic_message else ""
@@ -119,7 +119,7 @@ def _telegram_dispatch(event, **kwargs):
     if raw.text != event.text and raw.text.strip() != event.text:
         return
     prefix = raw.text[:len(raw.text) - len(raw.text.lstrip())] if raw.text != event.text else ""
-    receipt = _TelegramReceipt(event.platform_update_id, sha256(event.text.encode()).digest(), prefix, example)
+    receipt = _TelegramReceipt(event.platform_update_id, sha256(event.text.encode()).digest(), prefix, examples)
     _remember(_route(source.to_dict()), receipt)
 
 
@@ -161,7 +161,7 @@ def _prompt_input(kwargs, indirect):
     if (receipt and receipt.update_id == event.platform_update_id
             and receipt.digest == sha256(event.text.encode()).digest()):
         return {"user_message": receipt.prefix + event.text,
-                "telegram_chat": event.source.chat_type, "example_offset": receipt.example_offset}
+                "telegram_chat": event.source.chat_type, "telegram_examples": receipt.examples}
     return None
 
 
