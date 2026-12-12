@@ -3041,7 +3041,8 @@ function resolve(event, options = {}) {
   const agentId = agentIdFor(event);
   if (!agentId) return { child: true, available: false, agentId: null };
   const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
-  return { child: true, available: Boolean(childPath), agentId, childPath };
+  return { child: true, available: Boolean(childPath), agentId, childPath,
+    sharedDelegation: event.agent.delegationScope === 'session' };
 }
 
 function effectiveChildContract(parentContract, childContract) {
@@ -3069,6 +3070,7 @@ function view(scope, state, parent) {
   try {
     return currentTask({
       ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      delegation: scope.sharedDelegation ? parent.delegation : state.delegation,
       contract: effectiveChildContract(parent.contract, state.contract)
     });
   } catch {
@@ -3088,6 +3090,19 @@ function update(event, options, callback) {
   const scope = resolve(event, options);
   if (!scope.available) throw new ScopedStateUnavailableError();
   return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
+    // A shared reservation belongs to the session even when the caller has
+    // narrower authority. Only its ledger changes in the root transaction.
+    if (scope.sharedDelegation && event.kind !== 'prompt.submit') {
+      const child = stateStore.readState(event.sessionId, options.dataDir, scope);
+      return stateStore.updateSession(event.sessionId, options.dataDir, parent => {
+        const current = view(scope, child, parent);
+        if (current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+        current.directiveError ||= parent.directiveError;
+        const result = callback(current);
+        parent.delegation = current.delegation;
+        return result;
+      });
+    }
     const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
     if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
     return stateStore.updateSession(event.sessionId, options.dataDir, state => {
@@ -3102,6 +3117,7 @@ function update(event, options, callback) {
       // The returned view keeps the effective contract. Only the raw target
       // state is serialized, never the parent's policy or scope metadata.
       for (const key of Object.keys(state)) {
+        if (scope.sharedDelegation && key === 'delegation') continue;
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
       // New receipts can appear on the first identified delivery. Only the

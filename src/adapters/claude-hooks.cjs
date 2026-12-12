@@ -69,11 +69,17 @@ function toControlEvent(input) {
     }
   };
 
+  // Top-level agent_id selects the worker's policy, including on resume.
+  // Only tool hooks identify a caller whose call and result share an ID.
+  const agentId = optionalIdentifier(input.agent_id, input.agentId);
+  if (agentId && ['prompt.submit', 'action.before', 'action.after', 'subagent.start'].includes(kind)) {
+    event.agent = { agentId, delegationScope: 'session' };
+    if (kind === 'action.before' || kind === 'action.after') event.sourceSessionId = agentId;
+  }
+
   if (kind === 'prompt.submit') {
     // Slash submit and expansion can arrive in separate processes with the
     // same native prompt_id. A fresh, identical submission has another id.
-    const child = optionalIdentifier(input.agent_id, input.agentId);
-    if (child) event.agent = { agentId: child };
     const text = input.hook_event_name === 'UserPromptExpansion' ? input.command_args : input.prompt;
     const submission = verifiedPromptId(input, input.prompt_id, text);
     if (submission) event.userMessageId = submission;
@@ -86,6 +92,8 @@ function toControlEvent(input) {
   }
 
   if (kind === 'action.after') {
+    // An invalid or conflicting caller is not a root completion.
+    if ([input.agent_id, input.agentId].some(value => value != null && value !== agentId)) return null;
     // Only delegation and agent wakeups can have an outstanding reservation.
     if (input.tool_name !== 'SendMessage'
         && classifyClaudeTool(input.tool_name, input.tool_input) !== 'delegate') return null;
@@ -94,8 +102,8 @@ function toControlEvent(input) {
     event.action = {
       id: actionId
     };
-    const agentId = claudeResponseAgentId(input);
-    if (agentId) event.action.agentId = agentId;
+    const launched = claudeResponseAgentId(input);
+    if (launched) event.action.agentId = launched;
     const status = input.tool_response && input.tool_response.status;
     event.action.lifecycle = input.hook_event_name === 'PermissionDenied' ? 'not_started'
       : input.hook_event_name === 'PostToolUseFailure' ? 'unknown'
@@ -119,11 +127,9 @@ function toControlEvent(input) {
     if (input.tool_name === 'SendMessage') event.action.delegationLifecycleUnproven = true;
   }
 
-  // Stop hooks run before other hooks may request continuation, so they do
-  // not prove quiescence. Background calls remain reserved without joined evidence.
-  if (kind === 'subagent.start') {
-    event.agentId = optionalIdentifier(input.agent_id, input.agentId);
-  }
+  // Start has no originating call ID. Only the Agent result can bind it.
+  // Stop is a continuation point and does not establish completion.
+  if (kind === 'subagent.start') event.agentId = agentId;
 
   return event;
 }
