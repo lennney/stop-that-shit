@@ -108,6 +108,16 @@ test('Pi delivers both scoped queries in submission order without replaying them
   submit('timeline');
   submit('status');
   assert.match(deliver(), /Stop That Shit timeline/);
+  require('../src/state.cjs').updateSession('pi-history', dataDir, s => {
+    s.delegation.unresolved.work = 'uncertain';
+  });
+  submit('new change');
+  submit('explain latest');
+  const reply = deliver();
+  assert.match(reply, /Could not start a new task/);
+  assert.match(reply, /mode=review/);
+  assert.match(reply, /latest Guard intervention/);
+  assert.equal(deliver(), undefined);
 });
 
 test('Pi Extension registers the documented tool and session lifecycle surface', () => {

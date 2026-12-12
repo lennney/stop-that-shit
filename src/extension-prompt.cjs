@@ -18,17 +18,22 @@ function submissionId(dispatch) {
 function promptContexts() {
   const pending = new Map();
   function save(id, result) {
-    const answers = pending.get(id)?.answers ?? [];
-    if (result?.query) answers.push(result.text);
-    const context = result?.kind === 'context' && !result.query ? result.text : null;
-    if (answers.length || context) pending.set(id, { answers, context });
+    const entry = pending.get(id) ?? { answers: [], current: null };
+    if (result?.query) entry.answers.push(result.text);
+    else {
+      // Retain the notice when a later input supersedes the active policy.
+      // A read-only query does not supersede that policy or its notice.
+      if (entry.current?.notice) entry.answers.push(entry.current.notice);
+      entry.current = result?.kind === 'context' ? result : null;
+    }
+    if (entry.answers.length || entry.current) pending.set(id, entry);
     else pending.delete(id);
   }
   function take(id) {
     const entry = pending.get(id);
     if (!entry) return;
     pending.delete(id);
-    return [...entry.answers, entry.context].filter(Boolean).join('\n');
+    return [...entry.answers, entry.current?.text].filter(Boolean).join('\n');
   }
   return { save, take };
 }
