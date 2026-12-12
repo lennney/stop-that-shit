@@ -14,6 +14,11 @@ function isUserMessage(event) {
     && (!event.sourceSessionId || event.sourceSessionId === event.sessionId);
 }
 
+function unsettled(delegation) {
+  const activity = inspectDelegation(delegation);
+  return activity.reservedUpperBound > 0 || activity.unknownResults > 0 || activity.unresolvedReasons.length > 0;
+}
+
 function switchTask(event, state, next) {
   if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
   const delivery = createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
@@ -25,10 +30,16 @@ function switchTask(event, state, next) {
       ? 'This switch was previously refused because of delegated work. Send a new request to try again.'
       : 'This request already started a task. The current task is unchanged.';
   }
-  const activity = inspectDelegation(state.delegation);
-  if (activity.reservedUpperBound > 0 || activity.unknownResults || activity.unresolvedReasons.length) {
+  if (unsettled(state.delegation)) {
     receipts[delivery] = 'refused';
     return 'Could not start a new task while delegated work is active or unresolved. The existing permissions remain in effect. Retry once it has finished.';
+  }
+  for (const child of state.childStates) {
+    if (!child.storageError && !unsettled(child.delegation)) continue;
+    receipts[delivery] = 'refused';
+    return child.storageError
+      ? 'Could not verify delegated work because a child session could not be read. The existing permissions remain in effect. Restore the child state before retrying.'
+      : 'Could not start a new task while a child session has active or unresolved delegated work. The existing permissions remain in effect. Retry once it has finished.';
   }
   receipts[delivery] = 'started';
   state.schemaVersion = TASK_VERSION;

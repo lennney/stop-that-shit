@@ -86,6 +86,11 @@ function update(event, options, callback) {
     return stateStore.updateSession(event.sessionId, options.dataDir, state => {
       const current = view(scope, state, parent);
       if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+      // Only a fresh root switch consumes this iterator. The coordination
+      // lock keeps descendants from changing until the root commit finishes.
+      if (!scope.child && event.kind === 'prompt.submit') {
+        current.childStates = stateStore.childStates(event.sessionId, options.dataDir);
+      }
       const result = callback(current);
       // The returned view keeps the effective contract. Only the raw target
       // state is serialized, never the parent's policy or scope metadata.
