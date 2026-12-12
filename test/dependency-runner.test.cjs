@@ -276,6 +276,98 @@ test('an unspent child permit from a previous task must not start under identica
   assert.equal(fs.existsSync(record.handoff.path), true);
 });
 
+function switchFromAnotherProcess(root, sessionId) {
+  const reset = spawnSync(process.execPath, ['-e', `
+    const { handleControlEvent } = require(process.argv[1]);
+    const response = handleControlEvent({
+      protocolVersion: 2, kind: 'prompt.submit', sessionId: process.argv[2],
+      host: { family: 'codex' }, userMessageId: 'distinct-reset',
+      prompt: '$stop-that-shit new change deps=ask'
+    }, { dataDir: process.cwd() });
+    process.stdout.write(JSON.stringify(response));
+  `, require.resolve('../src/controller.cjs'), sessionId], { cwd: root, encoding: 'utf8', timeout: 15000, windowsHide: true });
+  assert.equal(reset.status, 0, reset.stderr);
+  return JSON.parse(reset.stdout);
+}
+
+for (const order of ['switch first', 'claim first', 'claim then failed launch']) {
+  test('a task switch and a separate runner obey the claim boundary: ' + order, async t => {
+    const { root, sessionId, agentId, childFile, record, marker, run } = issuedChild(t);
+    const original = fs.readFileSync(childFile);
+    // Pause the actual runner immediately on one side of its atomic claim.
+    // Neither the claim, the launch nor the interprocess lock is simulated.
+    const script = `
+      const fs = require('node:fs');
+      const [execution, runner, before, ...args] = process.argv.slice(1);
+      const api = require(execution);
+      const claim = api.claimOperation;
+      function pause() {
+        fs.writeFileSync('arrived', '1');
+        const end = Date.now() + 15000;
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        while (!fs.existsSync('resume')) {
+          if (Date.now() > end) throw Error('timeout waiting for switch');
+          Atomics.wait(gate, 0, 0, 20);
+        }
+      }
+      api.claimOperation = (...input) => {
+        if (before === 'yes') pause();
+        const result = claim(...input);
+        if (before !== 'yes') pause();
+        return result;
+      };
+      require(runner).run(...args);
+    `;
+    const proc = require('node:child_process').spawn(process.execPath, ['-e', script,
+      require.resolve('../src/dependency-execution.cjs'), require.resolve('../src/dependency-runner.cjs'),
+      order === 'switch first' ? 'yes' : 'no', sessionId, root, record.ticket, agentId
+    ], { cwd: root, windowsHide: true, timeout: 25000, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    proc.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+    const closed = require('node:events').once(proc, 'close');
+    try {
+      const deadline = Date.now() + 15000;
+      while (!fs.existsSync(path.join(root, 'arrived'))) {
+        assert.ok(proc.exitCode === null && Date.now() < deadline, stderr || 'runner did not reach claim');
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(fs.existsSync(record.handoff.path), order === 'switch first');
+      assert.equal(switchFromAnotherProcess(root, sessionId).kind, 'context');
+      const state = require('../src/state.cjs').readState(sessionId, root);
+      assert.equal(state.schemaVersion, 5);
+      assert.ok(state.contract.taskId);
+      assert.deepEqual(fs.readFileSync(childFile), original);
+      if (order === 'claim then failed launch') fs.renameSync(record.manager.entry.path, record.manager.entry.path + '.moved');
+    } finally {
+      fs.writeFileSync(path.join(root, 'resume'), '1');
+      await closed;
+    }
+    assert.equal(proc.exitCode, order === 'claim first' ? 0 : 1, stderr);
+    assert.equal(run().status, 1);
+    if (order === 'claim first') assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+    else assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(record.handoff.path), order === 'switch first');
+  });
+}
+
+test('a refused switch preserves an issued child operation until its single claim', t => {
+  const { root, sessionId, parentFile, childFile, marker, run } = issuedChild(t);
+  const { updateSession } = require('../src/state.cjs');
+  updateSession(sessionId, root, state => { state.delegation.unresolved.work = 'uncertain'; });
+  const before = JSON.parse(fs.readFileSync(parentFile));
+  const child = fs.readFileSync(childFile);
+  const response = switchFromAnotherProcess(root, sessionId);
+  assert.match(response.notice, /delegated work/i);
+  const current = JSON.parse(fs.readFileSync(parentFile));
+  assert.equal(current.schemaVersion, 4);
+  assert.deepEqual(current.contract, before.contract);
+  assert.deepEqual(current.delegation, before.delegation);
+  assert.deepEqual(fs.readFileSync(childFile), child);
+  assert.equal(run().status, 0);
+  assert.equal(run().status, 1);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+});
+
 test('controlled runner pins approved directory, argv and consumes ticket once', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-runner-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

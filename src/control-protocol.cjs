@@ -11,15 +11,34 @@ const EVENT_KINDS = new Set([
   'session.end'
 ]);
 const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']);
-// Only codes produced by the Guard are safe to include in a shareable draft.
-const REASONS = Object.freeze(Object.fromEntries([
-  'SESSION_STATE_UNAVAILABLE', 'APPROVED_LAUNCHER_UNAVAILABLE', 'APPROVAL_QUESTION_INVALID',
-  'STS_LOCK_DAMAGED', 'RECOVERY_READ_ONLY', 'STATE_DAMAGED', 'CONTROL_INACTIVE', 'INVALID_DIRECTIVE',
-  'LIFECYCLE_PROTOCOL_REQUIRED', 'MODE_FORBIDS_MUTATION', 'MUTABILITY_UNPROVEN', 'HASH_NOT_AUTHORIZED',
-  'HYPOTHETICAL_UNREACHABLE', 'WRITE_PATH_UNPROVEN', 'PATH_OUTSIDE_CONTRACT', 'DEPENDENCY_NOT_AUTHORIZED',
-  'UNBOUNDED_DELEGATION', 'DUPLICATE_ACTION_ID', 'DELEGATION_STATE_UNPROVEN', 'DELEGATION_LIFECYCLE_UNPROVEN',
-  'AGENT_BUDGET_EXHAUSTED', 'UNAPPROVED_SCOPE_EXPANSION', 'WITHIN_CONTRACT'
-].map(code => [code, code])));
+// The live decision can mention private paths or a command. History uses
+// only these descriptions, derived from the code retained in the log.
+const DECISION_REASONS = Object.freeze({
+  SESSION_STATE_UNAVAILABLE: 'The Guard could not confirm or save the session state.',
+  APPROVED_LAUNCHER_UNAVAILABLE: 'The Guard could not verify the launcher for the approved operation.',
+  APPROVAL_QUESTION_INVALID: 'The approval question could not be matched to a pending operation.',
+  STS_LOCK_DAMAGED: 'The session lock was damaged.',
+  RECOVERY_READ_ONLY: 'The Guard allowed a read during recovery.',
+  STATE_DAMAGED: 'The saved contract was damaged and recovery allowed only reads.',
+  CONTROL_INACTIVE: 'The session had no active enforcing contract.',
+  INVALID_DIRECTIVE: 'The active directive needed correction before delegation.',
+  LIFECYCLE_PROTOCOL_REQUIRED: 'The host could not establish whether the action respects the agent limit.',
+  MODE_FORBIDS_MUTATION: 'The task mode allowed only read-only work.',
+  MUTABILITY_UNPROVEN: 'The Guard could not confirm that the action was read-only.',
+  HASH_NOT_AUTHORIZED: 'The contract did not authorize hashing.',
+  HYPOTHETICAL_UNREACHABLE: 'The proposed hardening had no supported reachable input.',
+  WRITE_PATH_UNPROVEN: 'The Guard could not confirm that all targets were within the allowed files.',
+  PATH_OUTSIDE_CONTRACT: 'At least one target was outside the allowed files.',
+  DEPENDENCY_NOT_AUTHORIZED: 'The contract did not authorize the dependency change.',
+  UNBOUNDED_DELEGATION: 'The number of delegated tasks had no proven bound.',
+  DUPLICATE_ACTION_ID: 'The host reused an accepted action identifier.',
+  DELEGATION_STATE_UNPROVEN: 'Earlier delegated work had no confirmed bound.',
+  DELEGATION_LIFECYCLE_UNPROVEN: 'The host could restart a worker without identifying its completion.',
+  AGENT_BUDGET_EXHAUSTED: 'The requested work would exceed the remaining agent capacity.',
+  UNAPPROVED_SCOPE_EXPANSION: 'The proposed expansion lacked authorization.',
+  WITHIN_CONTRACT: 'The action was within the active contract.'
+});
+const REASONS = Object.freeze(Object.fromEntries(Object.keys(DECISION_REASONS).map(code => [code, code])));
 
 function isDecisionReason(value) {
   return typeof value === 'string' && Object.hasOwn(REASONS, value);
@@ -151,6 +170,7 @@ function assertControlEvent(event) {
 }
 
 module.exports = {
+  DECISION_REASONS,
   REASONS,
   isDecisionReason,
   SHELL_ANALYSIS_REASONS,

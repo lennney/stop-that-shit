@@ -92,6 +92,8 @@ function update(event, options, callback) {
       for (const key of Object.keys(state)) {
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
+      // A first switch (even a refused one on v4) adds only a root receipt.
+      if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
       return result;
     }, { agentId: scope.agentId });
   });

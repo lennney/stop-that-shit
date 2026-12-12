@@ -274,3 +274,25 @@ test('off decisions are not recorded and audit write errors fail open', (t) => {
   assert.doesNotThrow(() => recordDecision(facts(), { dataDir: blocker }));
   assert.equal(recordDecision(facts(), { dataDir: blocker }), null);
 });
+
+test('a limit keeps the latest instant across UTC offsets and respects append order for ties', t => {
+  const options = { dataDir: dataDir(t) };
+  const sessionId = facts().sessionId;
+  const file = path.join(options.dataDir, 'runtime', sessionKey(sessionId) + '.jsonl');
+  const event = recordDecision(facts(), options);
+  const rows = Array.from({ length: 31 }, (_, second) => ({ ...event,
+    eventId: 'evt_' + String(second).padStart(3, '0'),
+    occurredAt: new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString() }));
+  const latest = limit => readRuntime({ sessionId, limit }, options).events.map(row => row.eventId);
+  const save = () => fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n'));
+  save();
+  assert.equal(latest(30).at(-1), 'evt_030');
+  rows[30].occurredAt = '2025-12-31T19:00:30-05:00';
+  save();
+  assert.equal(latest(30).at(-1), 'evt_030');
+  assert.deepEqual(latest(1), ['evt_030']);
+  rows.push({ ...event, eventId: 'evt_a', occurredAt: '2026-01-01T08:00:30+08:00' });
+  rows.push({ ...event, eventId: 'evt_b', occurredAt: '2026-01-01T00:00:30Z' });
+  save();
+  assert.deepEqual(latest(3), ['evt_030', 'evt_a', 'evt_b']);
+});
