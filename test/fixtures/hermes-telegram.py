@@ -26,6 +26,7 @@ change = "$stop-that-shit change"
 
 
 def incoming(number, text=change, topic="7", **raw):
+    bound.clear()
     source = dict(platform="telegram", chat_type="group", chat_id="-10", thread_id=topic,
                   user_id="5", message_id=str(number), profile="work")
     telegram = Obj(text=text, message_id=number, chat=Obj(id=-10, is_forum=bool(topic)),
@@ -37,7 +38,7 @@ def incoming(number, text=change, topic="7", **raw):
                 raw_message=telegram, text=text.strip(), user_id="5", message_type=Obj(value="text"),
                 message_id=str(number), platform_update_id=number + 1000,
                 internal=False, allow_gateway_control=True, edit_revision=None,
-                inherit_channel_pin=False, turn_origin=lambda: None)
+                inherit_channel_pin=False, turn_origin=lambda: bound.get("ORIGIN"))
     assert hooks["pre_gateway_dispatch"](event=event) is None
     events[str(number)] = event
     return dict(platform="telegram", session_key="route-" + topic, source=source,
@@ -101,10 +102,11 @@ for n, wrong in enumerate([{"ID": "other"}, {"KEY": "other"}, {"PLATFORM": "cli"
     admit(turn)
     prompt(turn, wrong, user_message=change)
     assert saved() == previous, wrong
-for n, options in enumerate([{"sender_id": "6"}, {"parent_session_id": "parent"}, {"synthetic": True}], 20):
+for n, options in enumerate([{"sender_id": "6"}, {"parent_session_id": "parent"}, {"synthetic": True},
+                             {"platform": ""}, {"platform": "cli"}, {"platform": None}], 20):
     turn = incoming(n)
     admit(turn)
-    prompt(turn, **options)
+    prompt(turn, user_message=change, **options)
     assert saved() == previous, options
 for n, options in enumerate([{"forward_origin": object()}, {"sender_chat": object()}, {"via_bot": object()},
                              {"from_user": Obj(id=5, is_bot=True)}, {"message_thread_id": 8},
@@ -115,6 +117,7 @@ for n, options in enumerate([{"forward_origin": object()}, {"sender_chat": objec
     prompt(turn, user_message=change)
     assert saved() == previous, options
 for n, text in enumerate(["See below\n" + change, "[Tester] " + change, "> " + change, "    " + change,
+                          "Implement the fix.", "Please apply the patch.", "修复文件。",
                           "```\n" + change + "\n```", "Inspect", "$stop-that-shit new change"], 40):
     turn = incoming(n, text)
     admit(turn)
@@ -141,3 +144,33 @@ assert not blocked()
 assert "mode=review" in prompt(readonly)["context"]
 prompt(writable, user_message=change)
 assert blocked()
+
+
+def command(n, text, **raw):
+    turn = incoming(n, text, **raw)
+    admit(turn)
+    return prompt(turn)
+
+
+for n, text in enumerate(["Review only.", "Please do not edit the files.", "只审查。"], 110):
+    command(n + 10, change)
+    assert not blocked()
+    command(n, text)
+    assert blocked(), text
+
+# Entity offsets are UTF-16 code units. Examples after a directive head
+# do not suppress a valid restriction or hide an invalid field.
+for n, sep in enumerate(["\n", " -- ", ": "], 130):
+    command(n + 10, change)
+    head = review + sep + "Inspect 📦 "
+    entity = Obj(type="code", offset=len(head.encode("utf-16-le")) // 2, length=6)
+    command(n, head + "foo.py", entities=(entity,))
+    assert blocked(), sep
+command(150, change, entities=(Obj(type="pre", offset=16, length=5),))
+assert blocked()
+command(151, change)
+bad = review + " unusual=1\n"
+command(152, bad + "Example", entities=(Obj(type="blockquote", offset=len(bad), length=7),))
+assert blocked()
+command(153, change)
+assert not blocked()

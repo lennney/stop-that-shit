@@ -56,15 +56,18 @@ location; it must not depend on `../src` or the development checkout.
 - `pre_tool_call` may return `{ "action": "block", "message": "..." }` before a tool executes.
 - On Hermes 0.23.5, a Telegram group or topic can use a plain first-line
   directive such as `$stop-that-shit review`. Send it in your own message.
-  A reply can include a command in the new text. Forwarded messages,
-  native quotes and code examples carry no authority.
+  A reply can include a command in the new text. A quoted or code-formatted
+  command does not apply. Formatting in task text following a directive
+  does not cancel it. Shared chats can still tighten permissions with
+  ordinary requests such as `Review only.` Use a directive to allow edits.
 - The Gateway must admit the sender under its own access rules. Check those
   rules before using a shared session. Changes apply to that session.
   The CLI remains the supported surface for `new`, `timeline` and
   `explain latest`.
 - If the current Telegram event cannot be verified, the plugin leaves
-  the contract unchanged. This includes older Gateways without the
-  necessary callbacks and queued messages restored after a process restart.
+  the contract unchanged, including in direct messages. This includes
+  forwards, edits, older Gateways without the necessary callbacks and
+  queued messages restored after a process restart.
 - Missing Node, timeout, invalid JSON, runtime failure, or empty output fails open
   as no plugin result.
 - Other Hermes surfaces are not claimed by this plugin.

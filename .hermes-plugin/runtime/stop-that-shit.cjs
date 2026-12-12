@@ -12,6 +12,7 @@ module.exports = {"version":"0.2.6"};
 const { PROTOCOL_VERSION } = __require("src/control-protocol.cjs");
 const { handleControlEvent } = __require("src/controller.cjs");
 const { readState } = __require("src/state.cjs");
+const { parseContractPrompt } = __require("src/contracts.cjs");
 const {
   analyzeHermesTool,
   countHermesDelegation
@@ -47,6 +48,23 @@ function delegationResult(id, result) {
   return { id, lifecycle: joined ? 'joined' : 'unknown' };
 }
 
+function telegramPrompt(text, extra) {
+  if (!['group', 'dm'].includes(extra.telegram_chat)) return false;
+  // Telegram and JS both count UTF-16 code units. A formatted example
+  // can follow a directive head, but must never supply any part of it.
+  if (extra.example_offset != null) {
+    const prefix = text.slice(0, extra.example_offset).trimStart();
+    if (!/(?:--|:(?=\s)|\n)/.test(prefix)) return false;
+  }
+  if (extra.telegram_chat === 'dm' && extra.example_offset == null) return true;
+  // A shared chat can tighten an existing contract with ordinary prose.
+  // Only a formal directive can widen it. Classify without prior authority
+  // so an imperative like "Implement ..." cannot promote a review.
+  const parsed = parseContractPrompt(text);
+  return parsed.directive || (extra.example_offset == null && parsed.correction
+    && ['review', 'answer', 'monitor'].includes(parsed.contract.mode));
+}
+
 function toControlEvent(input) {
   if (!input || typeof input !== 'object') return null;
   const kind = EVENT_KIND[input.hook_event_name];
@@ -70,6 +88,7 @@ function toControlEvent(input) {
 
   if (kind === 'prompt.submit') {
     event.prompt = String(extra.user_message || '');
+    if (extra.platform === 'telegram' && !telegramPrompt(event.prompt, extra)) return null;
     // Hermes supplies a fresh turn ID to the main CLI callback. A parent
     // fallback, delegated prompt or tool callback cannot identify that user.
     if (extra.platform === 'cli' && !extra.is_subagent && !extra.synthetic

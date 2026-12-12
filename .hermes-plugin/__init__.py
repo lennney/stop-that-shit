@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from collections import OrderedDict
 from hashlib import sha256
 from pathlib import Path
@@ -60,19 +61,21 @@ class _TelegramReceipt(NamedTuple):
     update_id: int
     digest: bytes
     prefix: str
+    example_offset: int | None
 
 
-def _exchange(key, value=None):
+def _remember(key, receipt):
     with _pending_lock:
-        now = monotonic()
-        while _pending and next(iter(_pending.values()))[0] <= now:
+        _pending[key] = (monotonic() + 300, receipt)
+        _pending.move_to_end(key)
+        if len(_pending) > 128:
             _pending.popitem(last=False)
-        previous = _pending.pop(key, None)
-        if value is not None:
-            _pending[key] = (now + 300, value)
-            if len(_pending) > 128:
-                _pending.popitem(last=False)
-        return previous[1] if previous else None
+
+
+def _take(key):
+    with _pending_lock:
+        match = _pending.pop(key, None)
+        return match[1] if match and match[0] > monotonic() else None
 
 
 def _route(source):
@@ -98,16 +101,13 @@ def _telegram_dispatch(event, **kwargs):
             or not raw.message_id or not isinstance(raw.text, str) or not event.text):
         return
     source = event.source
-    if source.chat_type == "group" and not event.text.lstrip().lower().startswith("$stop-that-shit"):
-        return
     if any(getattr(raw, field, None) for field in
            ("sender_chat", "via_bot", "forward_origin", "forward_date", "edit_date")):
         return
     # Native quotes and code can look like bare text. A reply's quoted message
     # is separate and is never inspected.
-    if any(entity.type in ("blockquote", "expandable_blockquote", "pre", "code")
-           for entity in raw.entities):
-        return
+    example = min((entity.offset for entity in raw.entities
+                   if entity.type in ("blockquote", "expandable_blockquote", "pre", "code")), default=None)
     # Plain replies may carry an anchor, while a forum's General topic is 1.
     forum = bool(raw.chat.is_forum)
     thread = (raw.message_thread_id or (1 if forum else "")) if forum or raw.is_topic_message else ""
@@ -119,8 +119,8 @@ def _telegram_dispatch(event, **kwargs):
     if raw.text != event.text and raw.text.strip() != event.text:
         return
     prefix = raw.text[:len(raw.text) - len(raw.text.lstrip())] if raw.text != event.text else ""
-    receipt = _TelegramReceipt(event.platform_update_id, sha256(event.text.encode()).digest(), prefix)
-    _exchange(_route(source.to_dict()), receipt)
+    receipt = _TelegramReceipt(event.platform_update_id, sha256(event.text.encode()).digest(), prefix, example)
+    _remember(_route(source.to_dict()), receipt)
 
 
 def _telegram_admitted(platform, session_key, source, message_id, text, **kwargs):
@@ -128,24 +128,28 @@ def _telegram_admitted(platform, session_key, source, message_id, text, **kwargs
             or not message_id or message_id != source.get("message_id") or not isinstance(text, str)):
         return
     route = _route(source)
-    receipt = _exchange(route)
+    receipt = _take(route)
     if receipt and receipt.digest == sha256(text.encode()).digest():
-        _exchange((session_key, route), receipt)
+        _remember((session_key, route), receipt)
 
 
-def _telegram_text(kwargs):
+def _prompt_input(kwargs, indirect):
     # Hermes 0.23.5 binds the actual executing event in this ContextVar. If
     # unavailable, never substitute process environment or a rendered prompt.
-    try:
-        from gateway.session_context import _SESSION_TURN_EVENT, bound_session_env, bound_turn_origin
-    except ImportError:
-        return None
+    context = sys.modules.get("gateway.session_context")
+    bound = getattr(context, "bound_session_env", None)
+    event_var = getattr(context, "_SESSION_TURN_EVENT", None)
+    event = event_var.get() if event_var else None
 
     def current(key):
-        return bound_session_env("HERMES_SESSION_" + key.upper())
+        return bound("HERMES_SESSION_" + key.upper()) if bound else ""
 
-    event = _SESSION_TURN_EVENT.get()
-    if (not _telegram_event(event) or bound_turn_origin() or current("platform") != "telegram"
+    if kwargs.get("platform") != "telegram":
+        source = getattr(event, "source", None)
+        if current("platform") == "telegram" or getattr(getattr(source, "platform", None), "value", None) == "telegram":
+            return None
+        return {"user_message": kwargs.get("user_message", "")}
+    if (indirect or not _telegram_event(event) or current("platform") != "telegram"
             or not current("id") or current("id") != kwargs.get("session_id")
             or not current("key") or not kwargs.get("turn_id") or not current("user_id")
             or current("user_id") != kwargs.get("sender_id") or current("actor_id") != current("user_id")):
@@ -153,10 +157,11 @@ def _telegram_text(kwargs):
     route = _route(event.source.to_dict())
     if route != tuple(current(field) for field in _ROUTE_FIELDS):
         return None
-    receipt = _exchange((current("key"), route))
+    receipt = _take((current("key"), route))
     if (receipt and receipt.update_id == event.platform_update_id
             and receipt.digest == sha256(event.text.encode()).digest()):
-        return receipt.prefix + event.text
+        return {"user_message": receipt.prefix + event.text,
+                "telegram_chat": event.source.chat_type, "example_offset": receipt.example_offset}
     return None
 
 
@@ -165,17 +170,15 @@ def _prompt(**kwargs: Any) -> dict[str, Any] | None:
         "parent_session_id", "parent_turn_id", "parent_subagent_id", "subagent_id", "is_subagent"
     ))
     synthetic = bool(kwargs.get("synthetic") or kwargs.get("is_synthetic"))
-    text = kwargs.get("user_message", "")
-    if kwargs.get("platform") == "telegram":
-        text = None if is_subagent or synthetic else _telegram_text(kwargs)
-        if text is None:
-            return None
+    prompt = _prompt_input(kwargs, is_subagent or synthetic)
+    if prompt is None:
+        return None
     result = _invoke({
         "hook_event_name": "pre_llm_call",
         "session_id": kwargs.get("session_id", ""),
         "model": kwargs.get("model"),
         "extra": {
-            "user_message": text,
+            **prompt,
             "turn_id": kwargs.get("turn_id"),
             "platform": kwargs.get("platform"),
             "is_subagent": is_subagent,
@@ -285,10 +288,7 @@ def register(ctx) -> None:
     ctx.register_hook("subagent_start", _subagent_start)
     ctx.register_hook("subagent_stop", _subagent_stop)
     ctx.register_hook("on_session_end", _session_end)
-    try:
-        from hermes_cli.plugins import VALID_HOOKS
-    except ImportError:
-        return
-    if {"pre_gateway_dispatch", "post_gateway_admission"}.issubset(VALID_HOOKS):
+    supported = getattr(sys.modules.get("hermes_cli.plugins"), "VALID_HOOKS", ())
+    if {"pre_gateway_dispatch", "post_gateway_admission"}.issubset(supported):
         ctx.register_hook("pre_gateway_dispatch", _telegram_dispatch)
         ctx.register_hook("post_gateway_admission", _telegram_admitted)
