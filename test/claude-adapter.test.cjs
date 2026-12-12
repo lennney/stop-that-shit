@@ -18,6 +18,22 @@ function workspace(t) {
   return { dataDir };
 }
 
+function hookProcess(t) {
+  const { dataDir } = workspace(t);
+  const entrypoint = path.join(root, 'hooks', 'stop-that-shit-claude.cjs');
+  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: dataDir, STS_RUNTIME_DATA: dataDir };
+  delete env.PLUGIN_DATA;
+  return (input, agentId) => {
+    const response = spawnSync(process.execPath, [entrypoint], {
+      cwd: dataDir, env, encoding: 'utf8', windowsHide: true, timeout: 5000,
+      input: JSON.stringify({ ...input, cwd: dataDir, agent_id: agentId, agent_type: agentId ? 'Explore' : 'custom-main' })
+    });
+    assert.equal(response.status, 0, response.stderr);
+    assert.equal(response.stderr, '');
+    return response.stdout.trim() ? JSON.parse(response.stdout).hookSpecificOutput : null;
+  };
+}
+
 function prompt(session, text, cwd = root) {
   return { session_id: session, hook_event_name: 'UserPromptSubmit', prompt: text, cwd, permission_mode: 'default' };
 }
@@ -321,6 +337,75 @@ test('review contract blocks Claude Write', (t) => {
   assert.match(output.hookSpecificOutput.permissionDecisionReason, /I\/MODE_FORBIDS_MUTATION/);
 });
 
+test('Claude child tool checks and history follow the caller and the latest parent restrictions', t => {
+  const run = hookProcess(t);
+  const session = 'claude-child-checks';
+  const submit = (prompt_id, command, caller) => run({
+    ...prompt(session, '/stop-that-shit:stop-that-shit ' + command), prompt_id
+  }, caller)?.additionalContext;
+  const write = (id, caller) => run(pre(session, 'Write', { file_path: 'sample.txt', content: 'ok' }, root, id), caller);
+
+  assert.match(submit('main', 'new change'), /Started a new task/);
+  assert.match(submit('narrow', 'review', 'worker'), /mode=review/);
+  const resumed = run({ session_id: session, hook_event_name: 'SubagentStart' }, 'worker');
+  assert.match(resumed.additionalContext, /mode=review/);
+  const denied = write('own-write', 'worker');
+  assert.equal(denied?.permissionDecision, 'deny');
+  assert.match(denied.permissionDecisionReason, /MODE_FORBIDS_MUTATION/);
+  const eventId = /evt_[a-f0-9-]{36}/.exec(denied.permissionDecisionReason)[0];
+  assert.ok(submit('why', 'explain latest', 'worker').includes(eventId));
+  assert.ok(submit('history', 'timeline').includes(eventId));
+  assert.ok(!submit('isolated', 'timeline', 'sibling').includes(eventId));
+  assert.equal(run(pre(session, 'Read', { file_path: 'sample.txt' }), 'worker'), null);
+  assert.equal(write('main-write'), null);
+  assert.equal(write('sibling-write', 'sibling'), null);
+
+  submit('parent-tightens', 'review');
+  assert.match(submit('cannot-promote', 'change', 'sibling'), /mode=review/);
+  assert.equal(write('inherited', 'sibling')?.permissionDecision, 'deny');
+  submit('parent-relaxes', 'change');
+  assert.equal(write('permitted', 'sibling'), null);
+  assert.equal(write('still-narrow', 'worker')?.permissionDecision, 'deny');
+});
+
+test('Claude child delegations respect both the child limit and the shared session capacity', t => {
+  const run = hookProcess(t);
+  const session = 'claude-shared-capacity';
+  const submit = (prompt_id, command, caller) => run({
+    ...prompt(session, '$stop-that-shit ' + command), prompt_id
+  }, caller)?.additionalContext;
+  const launch = (id, caller) => run(pre(session, 'Agent', { prompt: 'inspect' }, root, id), caller);
+  const complete = (caller, agentId) => run({
+    session_id: session, hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'call',
+    tool_response: { status: 'completed', agentId }
+  }, caller);
+
+  submit('limit', 'change agents=2');
+  assert.equal(launch('call'), null);
+  // SubagentStart identifies the worker, but has no tool_use_id. It must
+  // never claim a slot based on which callback arrived first.
+  const start = { session_id: session, hook_event_name: 'SubagentStart' };
+  assert.match(run(start, 'worker').additionalContext, /agents=1\/2/);
+  submit('no-fanout', 'change agents=0', 'worker');
+  const denied = launch('blocked', 'worker');
+  assert.match(denied?.permissionDecisionReason, /AGENT_BUDGET_EXHAUSTED/);
+  assert.match(submit('why', 'explain latest', 'worker'), /AGENT_BUDGET_EXHAUSTED/);
+  submit('can-delegate', 'change agents=2', 'worker');
+  assert.equal(launch('call', 'worker'), null);
+  assert.match(submit('full', 'status'), /agents=2\/2/);
+  assert.match(launch('third')?.permissionDecisionReason, /AGENT_BUDGET_EXHAUSTED/);
+
+  run(start, 'nested');
+  complete('sibling', 'nested');
+  complete(' ', 'nested');
+  assert.match(submit('still-full', 'status', 'worker'), /agents=2\/2/);
+  complete(undefined, 'worker');
+  assert.match(submit('pending', 'status'), /agents=1\/2/);
+  assert.match(submit('blocked', 'new review'), /delegated work/);
+  complete('worker', 'nested');
+  assert.match(submit('done', 'new review'), /Started a new task/);
+});
+
 test('direct plugin slash invocation arms the same review contract before expansion', (t) => {
   const options = workspace(t);
   const context = handleClaudeHook(expansion('slash-review', 'review -- inspect only'), options);
@@ -506,26 +591,11 @@ test('SessionStart and SubagentStart inject current contract context', (t) => {
 });
 
 test('Claude hook entrypoint runs from CLAUDE_PLUGIN_ROOT and persists in CLAUDE_PLUGIN_DATA', (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-claude-entry-'));
-  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const entrypoint = path.join(root, 'hooks', 'stop-that-shit-claude.cjs');
-  const first = spawnSync(process.execPath, [entrypoint], {
-    cwd: root,
-    env: { ...process.env, CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: dataDir },
-    input: JSON.stringify(expansion('entry-session', 'review -- inspect only')),
-    encoding: 'utf8', timeout: 5000
-  });
-  assert.equal(first.status, 0, first.stderr);
-  assert.match(JSON.parse(first.stdout).hookSpecificOutput.additionalContext, /mode=review/);
-
-  const second = spawnSync(process.execPath, [entrypoint], {
-    cwd: root,
-    env: { ...process.env, CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: dataDir },
-    input: JSON.stringify(pre('entry-session', 'Write', { file_path: path.join(root, 'x.txt'), content: 'x' })),
-    encoding: 'utf8', timeout: 5000
-  });
-  assert.equal(second.status, 0, second.stderr);
-  assert.equal(JSON.parse(second.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  const run = hookProcess(t);
+  const first = run(expansion('entry-session', 'review -- inspect only'));
+  assert.match(first.additionalContext, /mode=review/);
+  const second = run(pre('entry-session', 'Write', { file_path: path.join(root, 'x.txt'), content: 'x' }));
+  assert.equal(second.permissionDecision, 'deny');
 });
 
 test('Claude tool classification covers native read, write, control, delegation, and unknown tools', () => {

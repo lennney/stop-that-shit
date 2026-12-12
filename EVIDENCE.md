@@ -1,5 +1,57 @@
 # Evidence
 
+## Task switching and Guard history
+
+Version: 0.3.0 Task switching and Guard history
+Release target: https://github.com/lennney/stop-that-shit/releases/tag/0.3.0
+
+The defensible 0.3.0 claim is: on the installed paths below, a main-session
+user can start a separate task, inspect recent changes and ask why Guard
+last intervened. A successful switch expires the old one-time grants.
+If delegation prevents a switch, the old permissions remain in force.
+
+### Installed hosts
+
+We ran the same 0.3.0 candidate through nine installation paths across
+seven hosts. Each row shows where the host ran.
+
+| Host | Version tested | Environment |
+| --- | --- | --- |
+| Codex CLI | 0.177.1 | Linux x64 |
+| Claude Code | 2.1.337 | Windows x64 |
+| OpenCode V1 and V2 | 1.18.18 and 2.0.18 | Linux x64, each installed from the same npm archive |
+| Hermes CLI | 0.16.0 | Windows x64 |
+| Pi | 0.84.4 | Linux x64 |
+| Oh My Pi | 18.4.4 | Linux x64 |
+| DeepSeek Harness Web Standard | 0.3.0-rc.1 | Windows and Linux x64, both using the same standalone Guard archive |
+
+The Linux runs used WSL2. Local model stand-ins recorded what reached the
+model. We tried a write in review mode, checked the file after the denial,
+then verified that a read could still run. After an explicit grant, we checked
+the exact bytes written. We also compared the in-session history with the
+CLI. A denial message alone cannot establish what a host did.
+
+The [12 public case pairs](cases/README.md) test a different question.
+Given a set of facts, do the rules stop the unwanted action and let the
+necessary one through? All 24 cases passed. The tests supply facts such as
+whether a downstream process checks the digest. They do not measure a model's
+ability to discover those facts, time saved or retries avoided.
+
+### Compatibility checks
+
+- The Codex and Claude Code command-hook tests keep the input pipe open.
+  They check process exit, split UTF-8 and both outcomes of a write request.
+- The Orca mail cases pair a conditional reply instruction with an independent
+  user restriction. Nine Orca 1.4.302 chat turns ran in Codex on Linux. The original
+  macOS environment remains untested.
+- An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
+  the native plugin loader, admission callbacks and file tools. It covered
+  direct messages, shared groups, topics, rejected senders, quoted history
+  and queue event serialization and restoration. Live Telegram delivery
+  and recovery after a Gateway restart remain unverified.
+
+The observations below apply to their original versions.
+
 ## Personal field observation
 
 As of 2026-08-14, after using Stop That Shit locally, the maintainer has not
@@ -10,6 +62,8 @@ The local Runtime now records metadata-only Hook checks and separates checked
 actions, context responses, and permission denies. It records host effect as
 `unobserved`; a returned permission deny is not evidence that the host skipped
 the action.
+
+## 0.2.6 — Task boundaries and DeepSeek Harness
 
 Version: 0.2.6 Task boundaries and DeepSeek Harness
 Release candidate: https://github.com/lennney/stop-that-shit/releases/tag/0.2.6

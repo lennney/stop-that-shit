@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 454" width="720" height="454" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Change the mode or start a new task?</title>
+  <desc id="desc">Start in change mode. Review keeps other limits. A successful new review starts read-only with default limits. If a subagent is still running or completion is uncertain, the switch fails and the old permissions remain.</desc>
+  <style>
+    text { fill:#20201d; font:700 30px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC","Malgun Gothic",sans-serif }
+    .cmd { font:700 34px "SFMono-Regular",Consolas,"Liberation Mono",monospace }
+    .detail { font-size:27px; font-weight:400; fill:#47443e }
+    .red { fill:#ac261e }
+    .stamp { font:900 34px "Arial Black",Arial,sans-serif; fill:#d62b22; letter-spacing:1px }
+  </style>
+  <defs>
+    <pattern id="paper" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.75" fill="#907c56" opacity=".22"/>
+    </pattern>
+  </defs>
+  <rect width="720" height="454" fill="#fffaf0"/>
+  <path fill="url(#paper)" d="M0 0h720v83H0zM0 351h720v103H0z"/>
+  <path d="M0 83H720M0 351H720" stroke="#d8d1c1" stroke-dasharray="5 5"/>
+  <g fill="none" stroke="#25241e" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 43V202Q40 222 60 222H77M40 106Q40 126 60 126H77"/>
+    <path d="M67 117l10 9-10 9M67 213l10 9-10 9"/>
+    <circle cx="40" cy="43" r="9" fill="#25241e"/>
+    <path d="M119 251V383Q119 400 136 400H158M119 279Q119 296 136 296H225"/>
+    <path d="M215 287l10 9-10 9M148 391l10 9-10 9"/>
+    <path d="M230 126H279M269 117l10 9-10 9"/>
+    <circle cx="260" cy="296" r="21" stroke="#176837"/>
+    <path d="M249 296l8 8 15-18" stroke="#176837" stroke-width="5"/>
+  </g>
+  <text x="85" y="54" class="cmd">change</text>
+  <text x="316" y="54">Edits allowed</text>
+  <text x="96" y="137" class="cmd">review</text>
+  <text x="316" y="127">Same task, read only</text>
+  <text x="316" y="164" class="detail">Keep other limits</text>
+  <path d="M92 217l69-4-1 26-68 2z" fill="#fdd98e"/>
+  <text x="96" y="233" class="cmd">new review</text>
+  <text x="316" y="286">New task, read only</text>
+  <text x="316" y="324" class="detail">Start with defaults</text>
+  <g transform="rotate(-5 231 400)">
+    <rect x="176" y="373" width="118" height="55" rx="5" fill="#fffaf0" stroke="#d62b22" stroke-width="4"/>
+    <rect x="182" y="379" width="106" height="43" rx="2" fill="none" stroke="#d62b22" stroke-width="1.5"/>
+    <text x="235" y="413" class="stamp" text-anchor="middle">STOP</text>
+  </g>
+  <text x="316" y="391" class="red">Old permissions stay</text>
+  <text x="316" y="429" class="detail">Subtask active or unresolved</text>
+</svg>

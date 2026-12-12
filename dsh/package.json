@@ -5,8 +5,8 @@
   "description": "Keep DeepSeek Harness tasks inside the scope you authorize.",
   "main": "lib/bridge.cjs",
   "engines": {
-    "node": ">=24.9.0",
-    "dsh": "0.2.2-rc.3"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {

@@ -1,7 +1,7 @@
 # Host Adapter Contract
 
-Stop That Shit has seven implemented host adapters in this candidate: Codex,
-Claude Code, DeepSeek Harness, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi.
+Stop That Shit supports seven hosts through adapters for Codex, Claude Code,
+DeepSeek Harness Web Standard, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi.
 Each adapter translates host input into the same `ControlEvent v2` and reuses
 the same contract parser, controller, decisions, state, and runtime evidence.
 
@@ -121,6 +121,20 @@ dialog. A later corrected directive can supply the missing task authority.
 
 ## Codex mapping
 
+The [native prompt hook](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
+supplies `turn_id`. [Steering an active turn](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn)
+can submit more than one prompt with that ID. The hook has no individual
+message ID, so the adapter distinguishes different input within a verified
+turn using a digest of the turn ID and exact prompt. The adapter supplies
+`userTurnKey` as a digest of the host and turn. Identical input in the same
+turn cannot restart a task or restore authority. A repeated restriction can
+still stop writes after an intervening correction. A refused switch stays
+refused and an unsettled delegation keeps its original permissions.
+To deliberately repeat a command in full, send it in a new turn. Approval
+still requires a matching registered question.
+The active task can change only at the root. Child history stays scoped to that child.
+Missing identity leaves the task in place and cannot expose its history.
+
 The shared parser accepts one directive at the start of the first non-empty
 line, outside quotes and code blocks. Formal directive parsing does not scan
 later text for fields.
@@ -204,6 +218,18 @@ the existing locked update path.
 
 ## Claude Code mapping
 
+Claude Code's [prompt identifier](https://code.claude.com/docs/en/hooks#common-input-fields)
+links the direct input and any slash expansion. A deliberate repeat gets
+a fresh `prompt_id`. A subagent has its own `agent_id`. A named main
+agent can have `agent_type` alone. Only the root can start a new task.
+
+Tool hooks apply the caller's effective restrictions and attribute decisions
+to that caller. All callers draw from the session's delegation budget. The
+adapter scopes a child tool call by caller and call ID. The agent ID in the
+tool result identifies the launched worker. Finish running delegations before
+upgrading when possible. An old unscoped reservation may remain unresolved if
+the caller of its completion cannot be established.
+
 `src/adapters/claude-hooks.cjs` maps:
 
 ```text
@@ -259,6 +285,12 @@ runtime dependencies. V1 loads the V2 implementation lazily. The named V1
 The root `server.mjs` also exposes the combined default for V2 local-directory
 discovery, which probes physical entry files rather than package exports.
 
+Both versions resolve edit permission before submitting a promotion candidate.
+The controller rechecks review mode, directive errors and corrections under the
+session locks. A qualifying promotion shares the prompt's single state write.
+Only a committed mode change goes to the metadata log. If logging fails, the
+new mode remains active and the root context includes `MODE_AUDIT_UNAVAILABLE`.
+
 ### V1
 
 The V1 plugin uses the documented plugin surface only: the `event` hook
@@ -279,6 +311,18 @@ Synthetic and ignored parts never arm or change the contract, so injected
 messages cannot feed back into contract parsing. Per-session processing is
 serialized, and `tool.execute.before` waits for in-flight message processing
 before it evaluates the contract.
+
+V1 checks that the fetched user message and its text parts match the
+triggering session and message IDs. Only a resolved root user message supplies
+the native identity for task switches and history queries. The saved switch
+receipt survives plugin reloads and lost acknowledgments, including refusals.
+Repeated text with a fresh ID can start another task or request another copy
+of a query reply. A context delivery failure leaves the message retryable.
+While the plugin is running, it queues unsent answers in submission order.
+If it fetches an earlier directive after newer input has taken effect, it
+records the skipped delivery so a reload cannot restore old permissions.
+After a reload, retrying a pending query requires the host to redeliver it.
+V1 cannot recover the order of messages it never verified before shutdown.
 
 The existing host-mode path treats editable-agent messages as authorization.
 When a root-session user message containing no `$stop-that-shit` mention arrives
@@ -316,8 +360,9 @@ reservation. The plugin does not parse child
 prompts as new user authority. Under a finite limit, Guard denies `task_id`
 continuations because a reused child session ID does not identify its run.
 Use a new task call instead. Without a finite limit, continuations are unchanged.
-If ancestry cannot be resolved, it fails open
-without treating the uncertain child prompt as user authority.
+If ancestry cannot be resolved, it fails open without treating the uncertain
+prompt as user authority. Missing or mismatched session data and ancestry
+cycles leave the message eligible for retry.
 
 ### V2
 
@@ -337,8 +382,16 @@ including session permission overrides. Message IDs are tracked as identities,
 never interpreted as delivery order; compaction does not reset that record.
 Synchronization is serialized per root so unrelated sessions can proceed.
 Session metadata is refreshed after acquiring the permit. Pending runtime
-query replies survive other hooks and plugin reloads until the root context
-consumes them; child context cannot consume those replies.
+query replies and commit or audit notices stay in delivery order across other
+hooks and plugin reloads until the root context consumes them. Child context
+cannot consume those replies.
+
+V2 uses the ID from each delivered root user message. It stores pending
+replies with their source IDs before updating the processed-message list.
+If a checkpoint fails after a reply was queued, recovery reuses that reply
+without issuing the command again. If the interruption precedes both host
+writes, the controller's saved switch receipt still prevents another reset.
+An earlier pending plain-text reply remains readable during upgrade.
 
 The adapter normalizes `shell` to shell analysis, `patch.patchText` to patch
 analysis, and `write/edit.path` to the shared file classifier. File paths use
@@ -378,6 +431,12 @@ Hermes on_session_end -> session.end
 top-level turn id) to `turnId`. A context result is rendered as
 `{"context":"..."}`.
 
+Only a CLI user turn with its own session and native `turn_id` supplies
+`userMessageId` for task switching and history. A delegated or synthetic
+prompt cannot supply it. The Python bridge exchanges UTF-8 with Node,
+including on Windows. A refused switch returns the existing permissions as
+context and leaves the earlier tool policy in force.
+
 `pre_tool_call` maps the top-level `tool_name`, `tool_input`, `session_id`, and
 `cwd` to `action.before`. A denied action is rendered as
 `{"action":"block","message":"..."}`. Unknown events, empty payloads, and
@@ -404,11 +463,17 @@ hooks. The generated runtime ships together with the adapter.
 
 ## DeepSeek Harness
 
-The [Cordis bridge](dsh/lib/bridge.cjs) targets DSH `0.2.2-rc.3`. It maps
-session lifecycle, `agent/pre-step`, the tool execution waterfalls, and
+The [Cordis bridge](dsh/lib/bridge.cjs) targets
+[DSH `0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)
+with the Standard preset in the `web` profile on Windows x64 and Linux x86_64.
+The [bundle manifest](dsh/package.json) pins this version and matches the
+[CLI's Node.js requirement](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/apps/cli/package.json).
+The bridge maps session lifecycle, `agent/pre-step`, tool execution and
 subagent lifecycle to the same controller as the other adapters.
 [`fromNativeEvent`](src/adapters/dsh-hooks.cjs) translates native payloads.
-See [the install guide](INSTALL.md#deepseek-harness-preview) for the preview bundle.
+See [the installation instructions](INSTALL.md#deepseek-harness)
+for the standalone Guard archive. Verify the newest upstream release, including
+prereleases, and repeat both platform checks before distributing a new archive.
 
 | DSH event | Control event |
 | --- | --- |
@@ -417,8 +482,13 @@ See [the install guide](INSTALL.md#deepseek-harness-preview) for the preview bun
 | `tools/pre-execute`, `tools/post-execute` | `action.before`, `action.after` |
 | `subagent/start`, `subagent/end` | `subagent.start`, `subagent.stop` |
 
-- Only verified user messages in a root session can set its contract. The
-  bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
+- Only verified user messages in a root session can set its contract. Web
+  Standard supplies a message ID and `source.rpcId` on native user prompts.
+  The bridge handles each submission in order. It uses the RPC identity
+  for `new`, `timeline` and `explain latest`, preserves separate replies and
+  ignores retries from synthetic sources. A refused switch keeps the current
+  permissions and returns a notice to the model.
+- The bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
   session forks have their own contracts. A delegated tool call with no
   verified live root is refused. Direct host calls without an Agent have no
   session contract.
@@ -431,12 +501,17 @@ See [the install guide](INSTALL.md#deepseek-harness-preview) for the preview bun
   The pre-step listener can reject a malformed directive or add the contract
   acknowledgment to the downstream messages. After-tool and lifecycle
   listeners observe results and preserve downstream decisions.
-- Subagent lifecycle uses the event's direct creator and child ID. A residency
-  `runId` can distinguish runs, but does not identify the controller's
-  delegation reservation. DSH therefore retains capacity when completion is
-  uncertain.
-- The preview targets the native Standard preset. The `run_code` transport
-  stays unproven unless a deployment establishes binding-only execution.
+- Each verified local start reserves capacity in the live root, even when
+  DSH resumes a child without another tool call. The bridge derives `runKey`
+  from the direct creator, child session and `runId`. A matching local
+  `completed` event releases only that run. A stale end cannot stop a
+  resumed run in the same child.
+- While a launch awaits its result, the tool and observed run keep separate
+  slots. A successful activation links them once, after the returned name
+  resolves to the child observed during the call. Ambiguous results,
+  unverified names and execution errors leave the launch reserved.
+- The `run_code` transport stays unproven unless a deployment establishes
+  binding-only execution.
 
 ## Pi
 
@@ -461,6 +536,12 @@ decision path is used in UI and headless modes; notifications are UI-only.
 user authority. Pi can receive queued input while an Agent turn is streaming;
 contract changes in that state are handled without changing the active
 contract and must be submitted again after Pi is idle.
+
+For task switching and history, Pi requires an idle TUI input from
+`interactive` or an idle RPC input from `rpc`. The registered handler
+recognizes the native input object before Skill expansion. The example
+subagent runs in JSON mode and cannot use this route. Pending history
+answers reach `before_agent_start` in order and are consumed on delivery.
 
 Invalid directives return `action: handled` from `input`, so that input does
 not start a model turn. A visible custom message reports the error in UI and
@@ -513,6 +594,18 @@ The adapter does not parse `before_agent_start.prompt` to infer authority.
 Extension input, child prompts,
 and launch flags on known children cannot grant a new root contract.
 
+Task switching and history use idle root TUI input or the native `/sts`
+command on TUI and RPC. The launch flag supplies no user message identity.
+OMP delivers a command reply as a custom message. For RPC, wait for the
+matching `prompt_result` before inspecting the messages from that command.
+
+Pi and OMP create a new input event for each submission. OMP also creates a
+fresh command context for each `/sts` dispatch. The adapters assign one
+identity per such object. Repeated callbacks with the same object reuse
+the receipt. Restoring saved messages does not dispatch those inputs.
+Submitting identical text again creates a new request. RPC request IDs
+correlate responses and do not reach these handlers as durable message IDs.
+
 The native `task` tool reserves one slot for a single task or `tasks.length`
 for a batch. A synchronous joined result or `completed`/`failed` lifecycle
 event releases confirmed capacity. Aborted or unknown work keeps its capacity.
@@ -525,7 +618,7 @@ the file; the adapter passes recovery facts through the shared controller.
 Recovery checks and returned denials retain audit events and event IDs. The
 controller does not persist a replacement contract for the damaged link.
 
-Tool classification reuses Pi and shared shell/manifest analysis. It also
+Tool classification uses shared file, shell and manifest analysis. It also
 handles OMP edit transports, rename destinations, `glob`, `web_search`,
 `ask`, `todo`, `yield`, and documented hub operations. Dependency checks use
 both source and destination manifest types for apply-patch moves, structured
@@ -607,8 +700,18 @@ store the reason code, not command text or argument values.
 | Hermes surface | Status | Evidence and boundary |
 | --- | --- | --- |
 | Hermes CLI + native Plugin | Supported and tested offline | Real Hermes envelopes, adapter/controller cases, lifecycle entrypoint tests, and parallel active-reservation tests. |
+| Hermes Telegram via Gateway 0.23.5 | First-line directives, tested offline | Synthetic Telegram updates, native admission and tool dispatch. Delivery over Telegram is unverified. |
 | Hermes Gateway | Reload after lifecycle changes | Run `hermes gateway restart` after enabling, disabling, updating, rolling back, or reinstalling the plugin; it is not required on every use. |
 | cron, Kanban worker, ACP, Desktop, or paths bypassing the standard tool dispatcher | Not supported or declared | No adapter contract or matching test exists for these surfaces. |
+
+Telegram can lose native formatting information when Hermes queues a message.
+The plugin checks the original text and entities in `pre_gateway_dispatch`,
+matches the same text and route after authorization in `post_gateway_admission`,
+then consumes the match once in `pre_llm_call`. It checks the actual event,
+update, sender, session and thread against the Gateway's task-local bindings.
+This depends on Hermes 0.23.5's private `_SESSION_TURN_EVENT`. A missing or
+inconsistent binding leaves permissions unchanged. Sender labels, quoted
+replies, channel history and other model-facing additions stay out of parsing.
 
 Host-specific event names, tool classification, paths, and response JSON belong
 inside the Adapter. Model identity is evaluation metadata, not a new Adapter.

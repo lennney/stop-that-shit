@@ -8,15 +8,75 @@ const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const root = path.join(__dirname, '..');
 
+test('legacy mode rows decode as changes without granting old records a new-task marker', () => {
+  const { readTransition } = require('../src/runtime-audit.cjs');
+  const row = { schemaVersion: 1, eventKind: 'prompt.submit', occurredAt: '2026-08-13T00:00:00.000Z',
+    previousMode: 'unconfirmed', nextMode: 'review', source: 'directive', hostFamily: 'codex' };
+  const expected = { kind: 'contract', occurredAt: row.occurredAt, hostFamily: 'codex', source: 'directive',
+    changes: { mode: { from: 'unconfirmed', to: 'review' } }, newTask: false };
+  assert.deepEqual(readTransition(row), expected);
+  assert.deepEqual(readTransition({ ...row, newTask: true, taskId: 'private' }), expected);
+  for (const invalid of [{ schemaVersion: 5 }, { previousMode: 'unknown' }, { agentKey: 'private' },
+    { source: 'private' }, { hostFamily: 'private' }, { occurredAt: '2026-08-13 (private)' }]) {
+    assert.equal(readTransition({ ...row, ...invalid }), null);
+  }
+});
+
+test('a same-policy task switch and scoped corrections emit only versioned metadata after commit', t => {
+  const { contractTransition, recordTransition, readTransition } = require('../src/runtime-audit.cjs');
+  const { defaultContract } = require('../src/contracts.cjs');
+  const { sessionKey } = require('../src/state.cjs');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-history-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const event = { sessionId: 'session', host: { family: 'codex' }, prompt: 'PRIVATE_PROMPT' };
+  const file = path.join(dataDir, 'runtime', 'mode-changes', sessionKey(event.sessionId) + '.jsonl');
+  const options = { dataDir, now: () => new Date('2026-09-30T12:34:56.000Z') };
+  const previous = { ...defaultContract(), level: 'guard', mode: 'change', source: 'directive',
+    allowedPaths: ['PRIVATE_ONE', 'PRIVATE_TWO'] };
+  const current = { ...previous, taskId: '22222222-2222-4222-8222-222222222222' };
+  assert.equal(contractTransition(current, { ...current, allowedPaths: ['PRIVATE_TWO', 'PRIVATE_ONE', 'PRIVATE_ONE'] }, options), null);
+  const switched = contractTransition(previous, current, options);
+  assert.equal(switched.newTask, true);
+  assert.deepEqual(switched.changes, {});
+  assert.equal(fs.existsSync(file), false);
+  assert.doesNotMatch(JSON.stringify(switched), /PRIVATE|taskId|22222222-2222/);
+  recordTransition(event, switched, options);
+  const child = { ...event, agent: { agentId: 'PRIVATE_CHILD' } };
+  const corrected = contractTransition(current, { ...current, allowedPaths: ['PRIVATE_A', 'PRIVATE_B'],
+    agentBudget: 3, dependencyPolicy: 'deny', mode: 'review', level: 'lock', hashPolicy: 'ask' }, options);
+  recordTransition(child, corrected, options);
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(raw, /PRIVATE|taskId|22222222-2222/);
+  const rows = raw.trim().split(/\s*\n\s*/).map(JSON.parse);
+  assert.deepEqual(rows.map(row => row.schemaVersion), [2, 2]);
+  const entries = rows.map(readTransition);
+  assert.deepEqual(entries[0], { kind: 'contract', occurredAt: '2026-09-30T12:34:56.000Z',
+    hostFamily: 'codex', source: 'directive', changes: {}, newTask: true });
+  assert.equal(entries[1].agentKey, sessionKey('PRIVATE_CHILD'));
+  assert.equal(entries[1].newTask, false);
+  assert.deepEqual(entries[1].changes, {
+    mode: { from: 'change', to: 'review' }, level: { from: 'guard', to: 'lock' },
+    agents: { from: Number.MAX_SAFE_INTEGER, to: 3 }, deps: { from: 'ask', to: 'deny' },
+    hash: { from: 'deny', to: 'ask' }, files: { from: 2, to: 2 }
+  });
+  for (const invalid of [{ newTask: null }, { changes: { taskId: { from: 1, to: 2 } } },
+    { changes: { files: { from: 'PRIVATE', to: 1 } } }, { changes: { agents: { from: 0, to: -1 } } },
+    { changes: { mode: { from: 'review', to: 'open' } } }]) {
+    assert.equal(readTransition({ ...rows[0], ...invalid }), null);
+  }
+});
+
 test('Codex stdin preserves role-scoped review and honors explicit review boundaries', t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-entry-repro-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const entry = path.join(root, 'hooks', 'stop-that-shit.cjs');
   const { readState } = require('../src/state.cjs');
+  let turn = 0;
   const call = (session, event, fields) => {
+    if (event === 'UserPromptSubmit') turn++;
     const result = spawnSync(process.execPath, [entry], {
       env: { ...process.env, PLUGIN_DATA: dataDir, STS_RUNTIME_DATA: dataDir },
-      input: JSON.stringify({ session_id: session, turn_id: 't', hook_event_name: event, ...fields }), encoding: 'utf8'
+      input: JSON.stringify({ session_id: session, turn_id: 't' + turn, hook_event_name: event, ...fields }), encoding: 'utf8'
     });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout ? JSON.parse(result.stdout) : null;
@@ -77,10 +137,12 @@ test('mode audit failure reports warning while persisting the contract', t => {
 test('mode audit retains supported host family names', t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-host-audit-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const { recordModeChange } = require('../src/runtime-audit.cjs');
+  const { contractTransition, recordTransition } = require('../src/runtime-audit.cjs');
+  const previous = require('../src/contracts.cjs').defaultContract();
+  const fact = contractTransition(previous, { ...previous, mode: 'change', source: 'directive' });
   const { sessionKey } = require('../src/state.cjs');
   for (const family of ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent']) {
-    recordModeChange({ sessionId: family, host: { family } }, 'unconfirmed', { mode: 'change', source: 'directive' }, { dataDir });
+    recordTransition({ sessionId: family, host: { family } }, fact, { dataDir });
     const record = JSON.parse(fs.readFileSync(path.join(dataDir, 'runtime', 'mode-changes', `${sessionKey(family)}.jsonl`), 'utf8').trim());
     assert.equal(record.hostFamily, family);
   }

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 398" width="720" height="398" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">No chats or no connection?</title>
+  <desc id="desc">The same request times out. The first sidebar shows an empty account. The second reports the failure and lets the user retry.</desc>
+  <style>
+    text { fill:#201e1a; text-anchor:middle; font:600 28px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Malgun Gothic",sans-serif }
+    .label { font-size:26px; font-weight:500 }
+    .action { fill:white; font-size:26px }
+    .ink { stroke:#25211c; stroke-width:3; stroke-linejoin:round; stroke-linecap:round; fill:none }
+  </style>
+  <defs>
+    <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#5a4831"/>
+    </pattern>
+    <g id="sidebar">
+      <rect x="7" y="7" width="320" height="289" rx="14" fill="url(#dots)"/>
+      <rect width="320" height="289" rx="14" fill="#fffefb" stroke="#25211c" stroke-width="3"/>
+      <path d="M1 55h318" class="ink" style="stroke-width:2"/>
+      <path d="M22 19h22m-22 9h16m-16 9h22" class="ink"/>
+      <text x="160" y="37" class="label">Chat history</text>
+      <rect x="47" y="213" width="226" height="55" rx="27.5" fill="#25211c"/>
+    </g>
+  </defs>
+  <rect width="720" height="398" fill="#fffaf0"/>
+  <g class="ink">
+    <path d="M187 63V48q0-10 10-10h19m288 0h19q10 0 10 10v15" stroke-width="2.5"/>
+    <path d="M179 55l8 8 8-8m330 0 8 8 8-8" stroke-width="2.5"/>
+  </g>
+  <text x="360" y="46">Request timed out</text>
+  <g transform="translate(27 75)">
+    <use href="#sidebar"/>
+    <g class="ink" transform="translate(115 74)">
+      <path d="M22 25h57q10 0 10 10v24q0 10-10 10h-4l-1 12-16-12H36q-10 0-10-10z" fill="#f8e6c8"/>
+      <path d="M10 3h47q10 0 10 10v29q0 10-10 10H34L16 65V52h-6Q0 52 0 42V13Q0 3 10 3z" fill="#fffefb"/>
+      <path d="M18 28h.5m14 0h.5m14 0h.5" stroke-width="6"/>
+    </g>
+    <text x="160" y="188">No chats yet</text>
+    <path d="M97 231v19m-9.5-9.5h19" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/>
+    <text x="178" y="250" class="action">New chat</text>
+    <g transform="translate(289 18) rotate(-9)">
+      <circle r="28" fill="#fffaf0" stroke="#cc2e23" stroke-width="4"/>
+      <path d="M-10-10 10 10M-10 10l20-20" stroke="#cc2e23" stroke-width="6" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(373 75)">
+    <use href="#sidebar"/>
+    <g class="ink" transform="translate(160 112)">
+      <path d="M-45-14q45-40 90 0m-77 14q32-28 64 0m-50 14q18-16 36 0" stroke-width="5"/>
+      <circle cy="28" r="5" fill="#25211c" stroke="none"/>
+      <path d="M-35-37 36 34" stroke="#fffefb" stroke-width="13"/>
+      <path d="M-35-37 36 34" stroke="#cc2e23" stroke-width="5.5"/>
+    </g>
+    <text x="160" y="188">Couldn't load chats</text>
+    <path d="M100 235a10 10 0 1 1-1 10m0-17v9h9" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="177" y="250" class="action">Retry</text>
+    <g transform="translate(289 18) rotate(-8)">
+      <circle r="28" fill="#fffaf0" stroke="#126737" stroke-width="4"/>
+      <path d="M-13 0l9 10 18-20" fill="none" stroke="#126737" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

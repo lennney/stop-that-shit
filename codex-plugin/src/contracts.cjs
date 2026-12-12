@@ -18,6 +18,11 @@ function defaultContract() {
   };
 }
 
+function controlState(contract) {
+  if (contract.level === 'off') return 'off';
+  return contract.level === 'watch' ? 'observing' : 'armed';
+}
+
 function directiveHead(prompt, matchEnd) {
   const tail = prompt.slice(matchEnd).replace(/^[ \t]+/, '');
   const boundaries = [tail.indexOf('--'), tail.search(/:(?=\s|$)/), tail.indexOf('\n')]
@@ -26,15 +31,28 @@ function directiveHead(prompt, matchEnd) {
   return tail.slice(0, end).trim();
 }
 
-function parseDirective(prompt) {
+function directiveTokens(prompt) {
   // A directive starts the first non-empty line, outside quoted/code content.
   // Four spaces or a tab denote an indented code example, not an invocation.
   const mention = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit(?=$|[\s,:])/i.exec(prompt);
   if (!mention) return null;
 
   const head = directiveHead(prompt, mention.index + mention[0].length);
-  const tokens = head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+  return head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+}
+
+function requestsTaskSwitch(prompt) {
+  return directiveTokens(prompt)?.[0]?.toLowerCase() === 'new';
+}
+
+function parseDirective(prompt) {
+  const tokens = directiveTokens(prompt);
+  if (!tokens) return null;
   const parsed = { mentioned: true, error: null, warning: null };
+  if (tokens[0]?.toLowerCase() === 'new') {
+    parsed.newTask = true;
+    tokens.shift();
+  }
 
   function setField(field, value, token) {
     if (Object.hasOwn(parsed, field) && JSON.stringify(parsed[field]) !== JSON.stringify(value)) {
@@ -105,6 +123,9 @@ function parseDirective(prompt) {
     };
   }
 
+  if (parsed.newTask && !parsed.mode && !parsed.error) {
+    parsed.error = { code: 'NEW_TASK_MODE_REQUIRED', message: 'Choose a task mode, for example $stop-that-shit new review.' };
+  }
   return parsed;
 }
 
@@ -149,14 +170,21 @@ function correctionProse(prompt) {
 function naturalCorrection(prompt, previous) {
   const text = correctionProse(prompt);
 
-  if (/^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i.test(text)) {
+  // A mail reply constraint is local to the reply. Keep independent user
+  // restrictions, including a standalone stop line next to the preamble.
+  const taskText = text.replace(
+    /\bwhen you (?:answer|reply to) (?:[\w-]+[ \t]+)?(?:mail|messages?),[ \t]+answer only what (?:it asks|they ask)\b/gi, ' '
+  );
+  const hasMailRule = taskText !== text;
+  const stop = /^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i;
+  if (stop.test(text) || (hasMailRule && text.split('\n').some(line => stop.test(line.trim())))) {
     return { mode: 'answer', source: 'explicit-stop' };
   }
   if (/\breview only\b|\b(?:do not|don't) (?:edit|change|fix) (?:anything|the (?:repo|repository|files?|code))\b/i.test(text)
       || /(?:^|[\n，,。.!！；;])[ \t]*(?:(?:请你|你|请|注意[：:]?|这次|本次|现在|接下来|先)[ \t]*)*(?:只审查|只看不改|不要修改(?:任何|代码|文件))/u.test(text)) {
     return { mode: 'review', source: 'natural-explicit' };
   }
-  if (/\banswer only\b|只回答/i.test(text)) {
+  if (/\banswer only\b|只回答/i.test(taskText)) {
     return { mode: 'answer', source: 'natural-explicit' };
   }
   // A standalone observation instruction changes authority. An object such as
@@ -168,7 +196,8 @@ function naturalCorrection(prompt, previous) {
 
   const wasNonMutating = ['answer', 'review', 'monitor'].includes(previous.mode);
   const explicitChange = /^(?:please\s+)?(?:fix|implement|change|apply|patch)\b|^(?:请)?(?:修复|修改|实现|应用补丁)|^把.+(?:修复|修改|改掉)/i.test(text);
-  if (wasNonMutating && explicitChange) {
+  // Ignoring a mail rule must not make a worker preamble grant write access.
+  if (wasNonMutating && explicitChange && !hasMailRule) {
     return { mode: 'change', source: 'natural-explicit' };
   }
 
@@ -191,8 +220,13 @@ function validAgentBudget(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function isTaskId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+
 function normalizeContract(previousContract) {
   const supplied = previousContract && typeof previousContract === 'object' ? previousContract : {};
+  if (Object.hasOwn(supplied, 'taskId') && !isTaskId(supplied.taskId)) throw new SyntaxError('Invalid task identity');
   const previous = { ...defaultContract(), ...supplied };
   const suppliedAgentBudget = validAgentBudget(supplied.agentBudget);
   const concurrentAgentBudget = validAgentBudget(supplied.concurrentAgentBudget);
@@ -253,6 +287,12 @@ function boundaryContains(container, candidate) {
   return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
 }
 
+function widensFileBoundary(previous, next) {
+  if (previous === null) return false;
+  if (!Array.isArray(next)) return true;
+  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+}
+
 function narrowContract(parentContract, childContract) {
   const parent = normalizeContract(parentContract);
   const child = normalizeContract(childContract);
@@ -263,7 +303,13 @@ function narrowContract(parentContract, childContract) {
   if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
     return { ...parent };
   }
-  return {
+  return intersectPolicy(parent, child);
+}
+
+// Intersect two normalized policies without granting authority or importing
+// the proposed task identity. Child inheritance handles its own defaults.
+function intersectPolicy(parent, child) {
+  const limited = {
     ...child,
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
@@ -272,6 +318,9 @@ function narrowContract(parentContract, childContract) {
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };
+  if (parent.taskId === undefined) delete limited.taskId;
+  else limited.taskId = parent.taskId;
+  return limited;
 }
 
 function parseContractPrompt(prompt, previousContract = defaultContract()) {
@@ -279,8 +328,8 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   const text = String(prompt || '');
   const directive = parseDirective(text);
   const correction = naturalCorrection(text, previous);
-  const next = { ...previous };
-  let changed = false;
+  const next = directive?.newTask ? defaultContract() : { ...previous };
+  let changed = Boolean(directive?.newTask);
 
   if (directive) {
     if (directive.error) {
@@ -344,6 +393,7 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   return {
     contract: next,
     changed,
+    ...(directive?.newTask ? { newTask: true } : {}),
     directive: Boolean(directive),
     correction: Boolean(correction),
     warning: directive ? directive.warning : unarmedDirectiveWarning(text),
@@ -358,8 +408,13 @@ module.exports = {
   MODES,
   DEFAULT_AGENT_LIMIT,
   defaultContract,
+  controlState,
+  isTaskId,
   boundaryContains,
+  widensFileBoundary,
   narrowContract,
+  intersectPolicy,
   normalizeContract,
+  requestsTaskSwitch,
   parseContractPrompt
 };

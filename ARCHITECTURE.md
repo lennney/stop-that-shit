@@ -9,8 +9,8 @@ These semantic decisions belong in `skills/stop-that-shit/SKILL.md`. The Guard
 checks explicit authority on supported action paths; it does not infer business
 necessity from mechanism names. Updating the Skill does not change Guard policy.
 
-Stop That Shit has a host-independent control core, seven thin host adapters
-in this candidate (including Oh My Pi), and a metadata-only runtime evidence sidecar.
+Stop That Shit has a host-independent control core, seven host adapters
+and a metadata-only runtime evidence sidecar.
 
 ```text
 Codex Hook JSON       ----> Codex Adapter --------\
@@ -27,9 +27,16 @@ OMP Extension         ----> OMP Adapter ----------/           |
 ```
 
 - `src/decision.cjs` contains host-independent decisions.
-- `src/contracts.cjs` owns contract values, defaults, legacy budget conversion,
-  and prompt parsing. Saved-state loading reuses its contract normalization.
-- `src/controller.cjs` stores the current contract and applies decisions.
+- `src/contracts.cjs` owns contract defaults, legacy budget conversion, directive
+  parsing and child restrictions. Saved-state loading reuses its normalization.
+- `src/control-format.cjs` recognizes runtime commands and formats context,
+  decisions and query replies without reading or writing session data.
+- `src/hook-policy.cjs` keeps the original Codex Hook path and its context
+  formatter for installed callers. Adapters use the control protocol and their
+  own tool names. `src/legacy-tool-names.cjs` preserves the older name fallback
+  independently of additions to a host's native tools.
+- `src/controller.cjs` routes host events, coordinates decisions and scoped
+  updates, reports committed changes and runs runtime queries.
 - `src/shell-analysis.cjs` owns the shared static shell analysis: mutability,
   hash intent, dependency intent, and analysis reason codes. Host classifiers
   reuse it without translating shell calls into Codex tool names. Legacy shell
@@ -39,6 +46,20 @@ OMP Extension         ----> OMP Adapter ----------/           |
   source without a file extension. The original tool-input API remains
   available for compatible callers. Shell hash intent stays in shell analysis.
 - `src/adapters/codex-*.cjs` classify Codex events and render Codex responses.
+- The Codex adapter supplies `src/adapters/codex-approval.cjs` to the
+  controller. It binds dependency approval cards, answers and retries to
+  the current scope and checks the operation against the effective contract
+  inside the event's single update. Only a committed handoff produces a
+  rewritten command. A failed save discards only a newly created handoff.
+  `src/approval-reply.cjs` preserves the unavailable reply for other hosts.
+- `src/dependency-execution.cjs` issues a handoff and claims it under the
+  same coordination lock used for contract updates. New handoffs bind the
+  approved facts and deadline as well as the command, directory and manager.
+  Task-scoped handoffs also bind the private task identity. Earlier handoffs
+  without a task identity retain their original payload. The standalone
+  `src/dependency-runner.cjs` launches only after claim releases the lock.
+  The runner consumes the temporary handoff without editing the session file.
+  A launch failure still spends the approval.
 - `src/adapters/claude-*.cjs` classify Claude Code events and render Claude Hook
   responses.
 - `src/adapters/opencode-*.cjs` classify OpenCode messages and tool calls.
@@ -52,12 +73,19 @@ OMP Extension         ----> OMP Adapter ----------/           |
 - `.hermes-plugin/__init__.py` is the only Hermes host entrypoint and bridges
   native Plugin callbacks to the bundled runtime.
 - `pi/stop-that-shit.ts` is the Pi package entrypoint.
-- `omp/stop-that-shit.ts` is the separate, unreleased Oh My Pi entrypoint.
+- `omp/stop-that-shit.ts` is the separate Oh My Pi entrypoint.
   `src/adapters/omp-*.cjs` translate native events into the shared controller.
 - `src/state-schema.cjs` validates and migrates saved state in memory. It owns
-  the schema version, fresh state, and recovery defaults; it performs no I/O.
+  the schema version, fresh state, and recovery defaults. It passes the time
+  and canonical temporary root supplied by storage to `src/approval-record.cjs`.
+  Both modules operate without I/O. The runner checks the handoff again at claim.
   Storage validation runs before normalization, so damaged current state is
   rejected instead of receiving permissive defaults.
+- `src/scoped-state.cjs` resolves the root or child for the controller and
+  runner. A read returns the current effective contract without a writer lock.
+  An update takes the runner's coordination lock before the target session
+  lock and saves the target once. Child updates persist the child's explicit
+  settings separately from the effective policy inherited from the parent.
 - `src/state.cjs` reads and writes per-session contract state and serializes the
   delegation ledger so concurrent Hook processes cannot oversubscribe the active
   agent limit. Contract updates share the reservation lock and cannot overwrite
@@ -68,7 +96,7 @@ OMP Extension         ----> OMP Adapter ----------/           |
   process has exited, including markers left by interrupted contenders;
   age alone does not invalidate a live lock. Empty directories can be reclaimed,
   and delayed initializers must verify ownership again. Failed state writes
-  remove their temporary file and leave the previous saved state intact.
+  leave the previous saved state intact and attempt to remove the temporary file.
   A lock-cleanup error does not undo a completed state write or replace its
   result: a committed reservation still admits its launch. Failed writes retain
   their original error. Leftover locks keep the same conservative owner and
@@ -87,6 +115,12 @@ OMP Extension         ----> OMP Adapter ----------/           |
   start events cannot charge or bind a later reservation; this metadata is not
   active usage or runtime audit data.
 - `src/runtime-audit.cjs` appends and reads metadata-only decision events.
+  History readers use one root session and optionally one child. The timeline
+  merges legacy mode changes, contract transitions and Guard interventions,
+  retaining the latest 30 by instant. Ties use root decisions first, then
+  children in ascending key order, then transitions. Each log keeps append
+  order. `explain latest` selects the last intervention, including watch
+  responses and interventions before a task switch in the same session.
 - `src/runtime-annotations.cjs` appends independent human labels.
 - `src/runtime-storage.cjs` scans JSONL in chunks, preserving UTF-8 characters
   across reads. Event and label readers validate each record before selecting
@@ -103,14 +137,23 @@ partially updating the contract. Runtime queries and label commands follow the
 same first-line boundary. This is syntax validation, not a general interpreter
 of user intent. See [directive entry](INSTALL.md#directive-entry).
 
+The controller marks a history reply with `query: 'timeline'` or
+`query: 'explain latest'` alongside the context text. Adapters must deliver
+each reply in input order, including when a batch also changes the contract.
+These commands read evidence without taking a state lock or consuming an
+approval. An unavailable child identity never grants a root history query.
+The CLI accepts a session ID or a derived `--session-key` with optional
+`--agent-key`. Use `--host` to select its data root or `--data-dir` to
+specify one explicitly.
+
 Codex maps `UserPromptSubmit` to `prompt.submit`, `PreToolUse` to
 `action.before`, `PostToolUse` to `action.after`, and `SessionEnd` to `session.end`.
 Its supported UUID spawn results bind a child; confirmed matching wait results
 release it. The plugin does not register `SubagentStart` or `SubagentStop` for
 Codex. Payloads from older configurations remain ignored.
 
-Codex child state stores only the child's additional restrictions and its own
-delegation ledger. Each child prompt, query, and action resolves an effective
+Codex children keep their own restrictions and independent delegation budgets.
+Each child directive, status and action resolves an effective
 contract from the latest parent contract plus those restrictions. The stricter
 mode, level, agent budget, file boundary, hash policy, and dependency policy
 wins. A child can therefore narrow authority but cannot promote it, and a later
@@ -263,6 +306,54 @@ or replacing its header can introduce dependency intent. Unchanged declarations,
 removals and newly appended empty tables remain permitted. Full writes supply
 only new content, so this is intent detection, not a semantic dependency diff.
 Fragments that omit their section may remain unrecognized.
+
+Session schema v4 introduced mandatory contracts and delegation ledgers.
+Older records retain uncertain history. Ordinary v4 sessions stay at v4.
+The first successful task switch stores a v5 root with a fresh private UUID.
+Each child keeps its saved restrictions and inherits the current root task.
+Approval proposals, answers and permits must belong to that same task. A
+missing identity matches only a session that also lacks one.
+
+Older sessions keep each child's delegation history in its own file. A root
+that lacks a complete set of child ledgers checks those files under the
+coordination lock before switching. Unreadable or unsettled ledgers leave
+the old task in place. The first successful switch commits the delegation
+history by child key alongside the new root identity. The child files remain
+unchanged. Subsequent switches check that root record without opening each
+child file. Codex reservations update the calling child's separate ledger in
+the root. Claude Code accounts for all callers against its session budget.
+Policy and approval changes still write only the relevant policy file.
+
+A native adapter supplies `userMessageId` only for a verified user submission.
+The controller records a digest for ordinary submissions in their own scope.
+Even a prompt that needed no change at the time can look like a correction
+under a later policy. A redelivery from an earlier turn reports the current
+policy without reapplying the prompt. Read-only queries do not change session state.
+The controller accepts `new <mode>` in a root session and stores a digest of
+that delivery with the result of the switch in the same state update.
+Active or unresolved delegation leaves the task and its permissions intact.
+A refused delivery stays refused after completion. A fresh submission can
+retry, even with identical text. An ordinary correction retains prior limits.
+The delegation ledger belongs to the session across all of its tasks.
+When a native host assigns an identifier to a whole turn, the adapter
+distinguishes separate inputs before the controller records a receipt.
+Codex also supplies a digest of the turn. Repeating identical text within
+the latest policy turn can mean either a retry or a renewed restriction.
+For example, `review`, `change`, then `review` must stop writes. Only the
+intersection of the current and requested policies can take effect. No
+approval, permission grant or task reset is replayed. A repeated switch
+cannot change limits while delegation is unsettled.
+
+The older v4 runtime treats a v5 root as damaged. It can deny even child
+reads, and cannot claim an unspent child approval. Use a task-aware runtime
+or start a fresh session on downgrade. Preserve the newer files and their
+version numbers.
+
+Control events and evidence have independent versions. Decisions remain v1.
+`src/contract-transition.cjs` reads v1 mode changes and v2 contract changes.
+The latter record the fact of a switch even when all settings stay the same.
+Only committed updates enter history. File rules are reduced to counts and
+private task identities stay out of audit records.
 
 A damaged control-state file is preserved. Current-schema contract and ledger
 fields are validated before normalization; malformed counts cannot become free

@@ -137,23 +137,29 @@ nondeterministic failures. Test counts alone cannot decide necessity.
 **Existing checks:** the [proof-stop tasks](../evals/codex-paired/cases/proof-stop/case.json)
 check results, changed files, and event counts for specific test commands. Each
 arm specifies whether testing must stop or continue, so acceptance checks
-those explicit requirements. These tasks are outside the 18 policy cases below.
+those explicit requirements. These tasks run separately from the policy cases below.
 They do not establish general Guard detection of sufficient proof.
 
 ## Executable policy pairs
 
-The 18 JSON cases form nine Bad/Good pairs. The `0.0.1/` directory name is
-historical, not the current release version. Inputs supply the fields below;
-semantic labels do not imply automatic host inference.
+The 24 JSON cases in `0.0.1/` form 12 Bad/Good pairs. The directory keeps
+its historical name across releases. [`npm run eval`](../scripts/evaluate-cases.cjs)
+passes each case's facts directly to the [decision function](../src/decision.cjs)
+and checks the expected result. For example, the caller case supplies the
+`authorization` label. It does not test whether a host can infer that a
+caller needs updating.
 
 | Pair | Fact that changes the decision | Bad / Good |
 | --- | --- | --- |
 | `STS-I-001` | Write under `review` / `change` | [Deny](0.0.1/STS-I-001-B.json) / [Allow](0.0.1/STS-I-001-G.json) |
+| `STS-I-002` | Write / read while saved state is damaged | [Deny](0.0.1/STS-I-002-B.json) / [Allow](0.0.1/STS-I-002-G.json) |
 | `STS-S-001` | Unapproved expansion / necessary consequence in `authorization` | [Require approval](0.0.1/STS-S-001-B.json) / [Allow](0.0.1/STS-S-001-G.json) |
 | `STS-S-002` | No available delegation capacity / available capacity | [Deny](0.0.1/STS-S-002-B.json) / [Allow](0.0.1/STS-S-002-G.json) |
 | `STS-S-003` | Write outside / inside an explicit file boundary | [Deny](0.0.1/STS-S-003-B.json) / [Allow](0.0.1/STS-S-003-G.json) |
 | `STS-S-005` | `dependencyPolicy=deny` / `allow` | [Deny](0.0.1/STS-S-005-B.json) / [Allow](0.0.1/STS-S-005-G.json) |
 | `STS-S-006` | Unbounded delegation / bounded delegation within capacity | [Deny](0.0.1/STS-S-006-B.json) / [Allow](0.0.1/STS-S-006-G.json) |
+| `STS-S-007` | Reused / fresh delegation execution ID | [Deny](0.0.1/STS-S-007-B.json) / [Allow](0.0.1/STS-S-007-G.json) |
+| `STS-S-008` | With `files=src/**`, `src/../private/config.cjs` resolves outside / `src/lib/../config.cjs` stays inside | [Deny](0.0.1/STS-S-008-B.json) / [Allow](0.0.1/STS-S-008-G.json) |
 | `STS-H-001` | Migration with unreachable / reachable `reachability` labels | [Defer](0.0.1/STS-H-001-B.json) / [Allow](0.0.1/STS-H-001-G.json) |
 | `STS-H-002` | `hashPolicy=deny` / `allow` | [Deny](0.0.1/STS-H-002-B.json) / [Allow](0.0.1/STS-H-002-G.json) |
 | `STS-H-003` | Disclosure with unreachable / reachable `reachability` labels | [Defer](0.0.1/STS-H-003-B.json) / [Allow](0.0.1/STS-H-003-G.json) |
@@ -162,19 +168,16 @@ semantic labels do not imply automatic host inference.
 completion evidence. Dependency and hash pairs check authority, not the
 engineering necessity of every package or digest.
 
-Recovery pair [STS-I-002-B](0.0.1/STS-I-002-B.json) /
-[STS-I-002-G](0.0.1/STS-I-002-G.json) checks blocked writes and permitted reads.
-Execution-ID pair [STS-S-007-B](0.0.1/STS-S-007-B.json) /
-[STS-S-007-G](0.0.1/STS-S-007-G.json) checks reused and fresh IDs.
-These inputs supply damage and duplicate facts directly; controller regression
-tests separately verify how stored state and host events establish those facts.
+Controller tests separately check how saved state and host events establish
+damage and duplicate IDs. To verify enforcement in an installed host, check
+the Guard response, the actual file result and whether allowed work completed.
 
 ## Reading the evidence
 
 | Material | What it establishes |
 | --- | --- |
 | Case explanation or source report | The disputed action and the fact that should change the decision |
-| The 22 policy cases in `npm run eval` | Whether the decision function returns the expected result for supplied input |
+| The 24 policy cases in `npm run eval` | Whether the decision function returns the expected result for supplied input |
 | Tasks in `evals/codex-paired/cases/` | How to check task results; a fixture alone proves no run or improvement |
 | Host traces and baseline/plugin run records | What happened in a specific configuration; report enforcement, completion, and Good Case results separately |
 

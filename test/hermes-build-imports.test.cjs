@@ -7,7 +7,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 
-const root = path.resolve(__dirname, '..');
+const { copyBuildInputs } = require('./fixtures/plugin-build.cjs');
 
 function fixture(t, source) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-imports-'));
@@ -18,13 +18,11 @@ function fixture(t, source) {
     fs.writeFileSync(target, contents);
   };
   write('package.json', JSON.stringify({ name: 'fixture', version: '1.0.0' }));
-  write('src/windows-job-guard.cs', '// fixture\n');
+  write('.hermes-plugin/plugin.yaml', 'version: "1.0.0"\n');
+  for (const name of ['__init__.py', 'README.md', '.npmignore']) write('.hermes-plugin/' + name, '');
   write('src/adapters/hermes-hooks.cjs', source);
   write('src/helper.cjs', 'module.exports = { value: 41 };\n');
-  write('scripts/build-hermes-plugin.cjs', fs.readFileSync(path.join(root, 'scripts/build-hermes-plugin.cjs')));
-  // The generator runs from a disposable checkout with its build dependency.
-  fs.cpSync(path.dirname(require.resolve('acorn/package.json')),
-    path.join(directory, 'node_modules/acorn'), { recursive: true });
+  copyBuildInputs(directory, 'build-hermes-plugin.cjs');
   const build = (...args) => spawnSync(process.execPath, ['scripts/build-hermes-plugin.cjs', ...args], {
     cwd: directory, encoding: 'utf8', timeout: 5000
   });

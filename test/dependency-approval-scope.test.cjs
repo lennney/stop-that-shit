@@ -8,8 +8,9 @@ const path = require('node:path');
 const { handleHook } = require('../src/hook-policy.cjs');
 const stateStore = require('../src/state.cjs');
 const contracts = require('../src/contracts.cjs');
-const approvalScope = require('../src/approval-scope.cjs');
-const { policyDigest } = approvalScope;
+const scopedState = require('../src/scoped-state.cjs');
+const { randomUUID } = require('node:crypto');
+const { policyDigest } = require('../src/action-approval.cjs');
 const { spawnSync } = require('node:child_process');
 const { readRuntime } = require('../src/runtime-audit.cjs');
 
@@ -42,6 +43,11 @@ function testWithoutScopedState(name, run) {
       stateStore.childStatePath = (sessionId, agentId, dataDir) => stateStore.statePath(sessionId, dataDir);
     }
   };
+  if (process.platform === 'win32') {
+    variants['Windows case alias'] = () => {
+      stateStore.childStatePath = (sessionId, agentId, dataDir) => stateStore.statePath(sessionId, dataDir).toUpperCase();
+    };
+  }
   for (const [variant, setup] of Object.entries(variants)) {
     test(`${name} (${variant})`, t => {
       const { childStatePath } = stateStore;
@@ -61,6 +67,44 @@ test('current core requires isolated child state and contract narrowing APIs', (
   assertScopedState('parent', 'child', os.tmpdir());
 });
 
+for (const agentId of [undefined, 'worker']) {
+  test(`a stale ${agentId ? 'child' : 'root'} proposal cannot be reused or block a fresh card`, t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-task-proposal-'));
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const sessionId = 'task-proposal';
+    const root = stateStore.freshState();
+    root.schemaVersion = 5;
+    const current = '22222222-2222-4222-8222-222222222222';
+    root.contract = { ...root.contract, mode: 'change', level: 'guard', taskId: current };
+    stateStore.writeState(sessionId, root, dataDir);
+    const base = { session_id: sessionId, agent_id: agentId, hook_event_name: 'PreToolUse', cwd: process.cwd() };
+    const propose = id => handleHook({ ...base, tool_use_id: id, tool_name: 'Bash',
+      tool_input: { command: 'pnpm install --offline --ignore-scripts' } }, { dataDir }).hookSpecificOutput;
+    const load = () => scopedState.read({ sessionId, agent: agentId ? { agentId } : null }, { dataDir });
+    const message = propose('first').permissionDecisionReason;
+    const first = load().actionApproval;
+    assert.equal(first.status, 'pending');
+    assert.equal(first.taskId, current);
+    assert.ok(message.includes(first.eventId));
+    assert.ok(!message.includes(current));
+    const file = stateStore.statePath(sessionId, dataDir, { agentId });
+    const saved = JSON.parse(fs.readFileSync(file));
+    for (const wrong of ['11111111-1111-4111-8111-111111111111', undefined, null, '', [current]]) {
+      saved.actionApproval.taskId = wrong;
+      fs.writeFileSync(file, JSON.stringify(saved));
+      const stale = load();
+      assert.equal(stale.actionApproval, null);
+      assert.equal(stale.expiredApprovalEventId, first.eventId);
+      const denied = propose('retry');
+      assert.equal(denied.permissionDecision, 'deny');
+      assert.match(denied.permissionDecisionReason, /Approval question:/);
+      assert.notEqual(load().actionApproval.eventId, first.eventId);
+      assert.equal(load().actionApproval.taskId, current);
+    }
+    assert.doesNotMatch(JSON.stringify(readRuntime({ sessionId }, { dataDir })), /taskId|22222222-2222/);
+  });
+}
+
 test('approval policy digest binds only decision-relevant effective contract fields', () => {
   const contract = { mode: 'change', level: 'guard', hashPolicy: 'deny', dependencyPolicy: 'ask',
     allowedPaths: ['src', 'test'], agentBudget: 5, updatedAt: 'one', usageCount: 1 };
@@ -71,7 +115,7 @@ test('approval policy digest binds only decision-relevant effective contract fie
   assert.equal(policyDigest({ ...contract, allowedPaths: ['test', 'src'] }), initial);
   const childWithPartialDirective = { ...contract, mode: 'unconfirmed', dependencyPolicy: 'deny', source: 'directive' };
   const parent = { ...contract, mode: 'change', dependencyPolicy: 'allow' };
-  assert.deepEqual(approvalScope.effectiveChildContract(parent, childWithPartialDirective),
+  assert.deepEqual(scopedState.effectiveChildContract(parent, childWithPartialDirective),
     contracts.narrowContract(parent, childWithPartialDirective),
     'effective child policy uses the host contract API without special defaults');
 });
@@ -134,7 +178,7 @@ testWithoutScopedState('without scoped APIs, child contracts fail closed but ord
   fs.utimesSync(parentFile, aged, aged);
   const originalMtime = fs.statSync(parentFile).mtimeMs;
   const child = { ...base, agent_id: 'child-without-scope' };
-  assert.equal(approvalScope.resolve({ sessionId, agent: { agentId: child.agent_id } }, options).available, false);
+  assert.equal(scopedState.resolve({ sessionId, agent: { agentId: child.agent_id } }, options).available, false);
   const childPrompt = handleHook({ ...child, hook_event_name: 'UserPromptSubmit',
     prompt: '$stop-that-shit review deps=deny -- child install' }, options);
   assert.equal(childPrompt?.decision, 'block', 'unsupported child contract changes fail closed');
@@ -162,7 +206,7 @@ testWithoutScopedState('without scoped APIs, child dependency intents retain gen
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const install = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -250,7 +294,7 @@ test('an explicit child review contract denies dependency work while the parent 
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const install = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -275,7 +319,7 @@ test('a fresh child partial directive preserves PR109 raw child defaults and sta
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const action = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -287,7 +331,7 @@ test('a fresh child partial directive preserves PR109 raw child defaults and sta
   assert.equal(child.contract.allowedPaths, null, 'parent file bounds stay effective-only, not copied into child raw state');
   assert.equal(child.contract.dependencyPolicy, 'deny');
   const parentContract = stateStore.readState(session_id, dataDir).contract;
-  assert.deepEqual(approvalScope.effectiveChildContract(parentContract, child.contract),
+  assert.deepEqual(scopedState.effectiveChildContract(parentContract, child.contract),
     contracts.narrowContract(parentContract, child.contract));
   assert.equal(stateStore.readState(session_id, dataDir).contract.dependencyPolicy, 'allow',
     'the child directive does not mutate parent state');
@@ -305,7 +349,7 @@ test('an uninitialized child enforces parent deps=ask with an independent approv
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const parentAction = () => handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash',
     tool_use_id: 'parent-action', tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
   const childAction = () => handleHook({ ...base, agent_id, hook_event_name: 'PreToolUse', tool_name: 'Bash',
@@ -318,7 +362,7 @@ test('an uninitialized child enforces parent deps=ask with an independent approv
   const parentContract = stateStore.readState(session_id, dataDir).contract;
   const hostEffective = contracts.narrowContract(parentContract, childRaw);
   const childResult = childAction();
-  assert.deepEqual(approvalScope.effectiveChildContract(parentContract, childRaw), hostEffective);
+  assert.deepEqual(scopedState.effectiveChildContract(parentContract, childRaw), hostEffective);
   assert.equal(childResult?.hookSpecificOutput?.permissionDecision, 'deny',
     'an unconfirmed child must not deactivate parent deps=ask enforcement');
   assert.equal(stateStore.readState(session_id, dataDir).contract.dependencyPolicy, 'ask');
@@ -369,7 +413,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const command = 'pnpm install --offline --frozen-lockfile --ignore-scripts';
   const action = (id, tool_name, child = true, input = { command }) => handleHook({ ...base,
     ...(child ? { agent_id } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
@@ -415,7 +459,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const hashAgent = 'child-agent-hash-policy';
   const hashBase = { session_id: hashSession, turn_id: 'turn-1', cwd: process.cwd() };
   const hashPrompt = (text, child = false) => handleHook({ ...hashBase, ...(child ? { agent_id: hashAgent } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const hashAction = (id, tool_name, input = { command }, child = true) => handleHook({ ...hashBase,
     ...(child ? { agent_id: hashAgent } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
     tool_input: input }, options);
@@ -454,7 +498,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const answerAgent = 'child-agent-answer-policy';
   const answerBase = { session_id: answerSession, turn_id: 'turn-1', cwd: process.cwd() };
   const answerPrompt = (text, child = false) => handleHook({ ...answerBase,
-    ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const answerAction = (id, tool_name, child = true, input = { command }) => handleHook({ ...answerBase,
     ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
     tool_input: input }, options);

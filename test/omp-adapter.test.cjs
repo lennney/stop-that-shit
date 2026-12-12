@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { handleOmpPrompt, handleOmpTool, handleOmpToolAfter, handleOmpLifecycle } = require('../src/adapters/omp-hooks.cjs');
+const { classifyOmpAction } = require('../src/adapters/omp-tool-classifier.cjs');
 
 function setup(t, directive = '$stop-that-shit review -- inspect the project') {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-omp-'));
@@ -19,6 +20,18 @@ function setup(t, directive = '$stop-that-shit review -- inspect the project') {
 function tool(toolCallId, toolName, input) {
   return { type: 'tool_call', toolCallId, toolName, input };
 }
+
+test('OMP keeps native names distinct from its case-insensitive compatibility rules', () => {
+  const code = 'createHash("sha256")';
+  const fields = { path: 'src/value.js', new_string: code, newText: 'plain', newString: 'plain' };
+  assert.equal(classifyOmpAction('edit', fields).hashIntent, true);
+  assert.equal(classifyOmpAction('Edit', fields).hashIntent, false);
+  assert.equal(classifyOmpAction('Edit', { ...fields, edits: [{ newText: code }] }).hashIntent, true);
+  for (const [name, expected] of [
+    ['subagent', 'unknown'], ['SubAgent', 'delegate'], ['task', 'delegate'], ['Task', 'unknown'],
+    ['glob', 'read'], ['Glob', 'unknown'], ['READ', 'read'], ['custom_read_file', 'unknown']
+  ]) assert.equal(classifyOmpAction(name, {}).mutability, expected, name);
+});
 
 test('OMP manifest moves enforce dependency policy across all native edit transports', t => {
   const { context, options } = setup(t, '$stop-that-shit change deps=deny -- edit manifests');

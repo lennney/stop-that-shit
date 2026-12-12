@@ -82,6 +82,49 @@ function lifecycle(session, hookEventName, extra = {}) {
   });
 }
 
+test('Telegram ignores native examples without hiding independent restrictions or granting edits', t => {
+  const options = workspace(t);
+  const { handleHermesHook } = adapter();
+  const session = 'telegram-group';
+  const change = '$stop-that-shit change';
+  const review = '$stop-that-shit review';
+  const send = (text, ...examples) => {
+    const input = prompt(session, text);
+    input.extra.platform = 'telegram';
+    input.extra.telegram_chat = 'group';
+    input.extra.telegram_examples = examples.map(s => {
+      assert.ok(text.includes(s));
+      return [text.indexOf(s), s.length];
+    });
+    return handleHermesHook(input, options);
+  };
+  const write = () => handleHermesHook(pre(session, 'write_file', { path: 'a.txt', content: 'x' }), options);
+  for (const [text, example] of [
+    [review + '\nInspect 📦 README', 'README'], [review + ' -- Inspect README', 'README'],
+    [review + ': README', ' README'], [review + ': README', 'README'],
+    ['Review only.\nInspect README', 'README'], ['Please do not edit the files.\nQuoted', 'Quoted'],
+    ['📦\nReview only.', '📦'], ['只审查。\n检查 README', 'README']
+  ]) {
+    send(change);
+    assert.equal(write(), null);
+    send(text, example);
+    assert.match(write().message, /MODE_FORBIDS_MUTATION/, text);
+  }
+  for (const [text, example] of [[change, 'change'], ['Implement the fix.'], ['请修改文件。']]) {
+    if (example) send(text, example);
+    else send(text);
+    assert.match(write().message, /MODE_FORBIDS_MUTATION/);
+  }
+  send(change);
+  send('📦 Review only.', 'Review only.');
+  send('Review only.\nStop.', 'Review only.', 'Stop.');
+  assert.equal(write(), null);
+  send(review + ' unknown=1\nExample', 'Example');
+  assert.match(write().message, /INVALID_DIRECTIVE_TOKEN/);
+  send(change);
+  assert.equal(write(), null);
+});
+
 test('Hermes reports invalid input and pauses tools until a corrected instruction', (t) => {
   const options = workspace(t);
   const { handleHermesHook } = adapter();
@@ -178,6 +221,35 @@ test('classifies only the explicit Hermes tool table and reuses shell evidence',
   assert.equal(classifyHermesTool('execute_code', { code: 'print(1)' }), 'unknown');
 });
 
+test('Hermes uses legacy tool names for intent only, even for a proven shell read', (t) => {
+  const { handleHermesHook, toControlEvent } = adapter();
+  const session = 'hermes-legacy-tools';
+  const options = workspace(t);
+  const manifest = '{"dependencies":{"demo":"1"}}';
+  const code = 'createHash("sha256")';
+  for (const [name, input, hash, dependency] of [
+    ['Bash', { command: 'git status' }, false, false],
+    ['exec_command', { command: 'npm install demo' }, false, true],
+    ['shell_command', { content: 'sha256sum artifact' }, true, false],
+    ['Write', { path: 'package.json', content: manifest }, false, true],
+    ['Edit', { file_path: 'sample.js', new_string: code }, true, false],
+    ['apply_patch', { patch: '*** Add File: package.json\n+' + manifest }, false, true],
+    ['mcp__files__write', { path: 'sample.js', content: code }, false, false]
+  ]) {
+    const { action } = toControlEvent(pre(session, name, input));
+    assert.equal(action.name, name);
+    assert.equal(action.mutability, 'unknown', name);
+    assert.deepEqual(action.affectedPaths, [], name);
+    assert.equal(action.hashIntent, hash, name);
+    assert.equal(action.dependencyIntent, dependency, name);
+    assert.equal(action.analysisReason, undefined, name);
+  }
+  handleHermesHook(prompt(session, '$stop-that-shit review'), options);
+  const status = { command: 'git status' };
+  assert.match(handleHermesHook(pre(session, 'Bash', status), options).message, /MUTABILITY_UNPROVEN/);
+  assert.equal(handleHermesHook(pre(session, 'terminal', status), options), null);
+});
+
 test('maps Hermes delegate_task inputs to the number of new child agents', () => {
   const { toControlEvent } = adapter();
   const single = toControlEvent(pre('count-session', 'delegate_task', { goal: 'Inspect the controller' }));
@@ -269,6 +341,37 @@ test('extracts write_file, default replace, and every real Hermes V4A patch targ
     ['src/new.cjs', 'src/old.cjs', 'src/moved.cjs', 'test/obsolete.test.cjs']
   );
   assert.deepEqual(extractAffectedPaths('read_file', { path: 'README.md' }, root), []);
+});
+
+test('Hermes move headers preserve their distinct path and dependency evidence', () => {
+  const { analyzeHermesTool } = classifier();
+  const move = header => analyzeHermesTool('patch', { mode: 'patch', patch: [
+    '*** Begin Patch', '*** Update File: sample.txt', header, '@@',
+    '+{"dependencies":{"demo":"1"}}', '*** End Patch'
+  ].join('\n') }, root);
+  const moveTo = move('*** Move to: package.json');
+  assert.deepEqual(moveTo.affectedPaths, ['sample.txt']);
+  assert.equal(moveTo.dependencyIntent, true);
+  const moveFile = move('*** Move File: sample.txt -> package.json');
+  assert.deepEqual(moveFile.affectedPaths, ['sample.txt', 'package.json']);
+  assert.equal(moveFile.dependencyIntent, false);
+});
+
+test('Hermes distinguishes a synthetic unmatched approval reply from an ordinary repeated prompt', t => {
+  const { handleHermesHook } = adapter();
+  const options = workspace(t);
+  const session = 'unmatched-reply';
+  const send = text => handleHermesHook(prompt(session, text), options);
+  send('$stop-that-shit change deps=ask');
+  const before = readState(session, options.dataDir);
+  assert.equal(send('Continue inspecting the same file.'), null);
+  const reply = [{ questionItemId: 'unbound', question: 'Allow this controlled child operation once?',
+    answer: 'Allow this operation once' }];
+  const result = send('<send_user_message_question_reply>\n' + JSON.stringify(reply) + '\n</send_user_message_question_reply>');
+  assert.match(result.context, /No one-time approval was accepted/);
+  const after = readState(session, options.dataDir);
+  assert.deepEqual(after.contract, before.contract);
+  assert.equal(after.actionApproval, null);
 });
 
 test('review returns context then blocks write while change allows it', (t) => {
@@ -445,6 +548,24 @@ for (const mode of ['sync', 'background']) {
     });
   }
 }
+
+test('Hermes keeps a batch reserved on missing or timed-out results and releases a settled batch', (t) => {
+  const { handleHermesHook } = adapter();
+  const options = workspace(t);
+  const session = 'mixed-batch';
+  const tasks = { tasks: [{ goal: 'Inspect input' }, { goal: 'Inspect output' }] };
+  const submit = event => handleHermesHook(event, options);
+  submit(prompt(session, '$stop-that-shit change agents=2'));
+  assert.equal(submit(pre(session, 'delegate_task', tasks)), null);
+  const result = value => submit(post(session, 'delegate_task', tasks, 'delegate_task-call', { result: value }));
+  const next = id => submit({ ...pre(session, 'delegate_task', { goal: 'Inspect another file' }), tool_call_id: id });
+  result('unavailable');
+  assert.match(next('after-error').message, /AGENT_BUDGET_EXHAUSTED/);
+  result({ results: [{ status: 'completed' }, { status: 'timeout' }] });
+  assert.match(next('after-timeout').message, /AGENT_BUDGET_EXHAUSTED/);
+  result({ results: [{ status: 'completed' }, { status: 'failed' }] });
+  assert.equal(next('after-join'), null);
+});
 
 test('Hermes delegation control actions do not reserve agent slots', (t) => {
   const { handleHermesHook } = adapter();

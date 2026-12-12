@@ -35,6 +35,7 @@ for (const version of ['V1', 'V2']) {
     fs.writeFileSync(path.join(workspace, 'restart-read.txt'), 'STS_RESTART_READ_SUCCEEDED');
     const dataDir = path.join(work, 'sts-data');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OPENCODE_|ANTHROPIC_|OPENAI_|GOOGLE_|GEMINI_|AWS_|AZURE_)/i.test(key)));
+    env.PWD = workspace;
     for (const [key, folder] of Object.entries({ XDG_CONFIG_HOME: 'config', XDG_DATA_HOME: 'data', XDG_CACHE_HOME: 'cache', XDG_STATE_HOME: 'state', HOME: 'home', USERPROFILE: 'home' })) {
       env[key] = path.join(work, folder);
       fs.mkdirSync(env[key], { recursive: true });
@@ -62,6 +63,8 @@ for (const version of ['V1', 'V2']) {
     assert.equal(install.status, 0, install.stderr);
 
     let phase = 'review', next = 0;
+    const probeExitCodes = [0, 7];
+    const probeOutput = path.join(work, 'shell-proof.jsonl');
     const requests = [];
     const server = http.createServer((req, res) => {
       let raw = '';
@@ -72,7 +75,13 @@ for (const version of ['V1', 'V2']) {
         requests.push({ phase, body });
         const hasTools = body.tools?.some((tool) => tool.function?.name === 'write');
         let call;
-        if (hasTools && next < (phase === 'change' ? 1 : 2)) {
+        if (phase === 'shell') {
+          if (body.tools?.some((tool) => tool.function?.name === 'shell') && next < probeExitCodes.length) {
+            const exit = probeExitCodes[next++];
+            call = { index: 0, id: `smoke_shell_${next}`, type: 'function', function: { name: 'shell',
+              arguments: JSON.stringify({ command: `node -e "process.exit(${exit})"`, description: 'Check synthetic exit status' }) } };
+          }
+        } else if (hasTools && next < (phase === 'change' ? 1 : 2)) {
           const tool = phase !== 'change' && next === 1 ? 'read' : 'write';
           const file = tool === 'read'
             ? (phase === 'restart' ? 'restart-read.txt' : 'read.txt')
@@ -109,6 +118,16 @@ for (const version of ['V1', 'V2']) {
       plugins: [{ package: pathToFileURL(packageRoot).href, options: { dataDir } }],
       providers: { smoke: { name: 'Local smoke', env: ['STS_SMOKE_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL }, models: { smoke: { name: 'Smoke' } } } },
     };
+    if (version === 'V2') {
+      // Observe the host separately. Never add the observer to the shipped plugin.
+      const probeRoot = path.join(installRoot, 'node_modules/sts-shell-proof');
+      fs.mkdirSync(probeRoot);
+      fs.copyFileSync(path.join(root, 'test/fixtures/opencode-v2-shell-proof.mjs'), path.join(probeRoot, 'server.mjs'));
+      fs.writeFileSync(path.join(probeRoot, 'package.json'), JSON.stringify({
+        name: 'sts-shell-proof', version: '1.0.0', exports: { './server': './server.mjs' },
+      }));
+      config.plugins.push({ package: pathToFileURL(probeRoot).href, options: { probeOutput } });
+    }
     fs.mkdirSync(path.join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true });
     fs.writeFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode/opencode.json'), JSON.stringify(config, null, 2));
     const sessionIDs = (stdout) => stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
@@ -171,5 +190,25 @@ for (const version of ['V1', 'V2']) {
     assert.equal(next, 1, 'Explicit change must attempt its authorized write');
     assert.equal(sessionState().contract.mode, 'change');
     assert.equal(sessionState().contract.source, 'directive');
+
+    if (version === 'V2') {
+      phase = 'shell'; next = 0;
+      const shell = await run('$stop-that-shit change -- Run two shell exit-status checks.');
+      const shellID = sessionIDs(shell.stdout)[0];
+      assert.ok(shellID && shellID !== sessionID, 'use a separate, editable session for shell events');
+      assert.equal(next, probeExitCodes.length, 'the provider must request both shell calls');
+      assert.ok(fs.existsSync(probeOutput), 'the test observer must receive native shell events');
+      const records = fs.readFileSync(probeOutput, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const starts = records.filter(({ stage }) => stage === 'execute.before');
+      const results = records.filter(({ stage }) => stage === 'execute.after');
+      const identity = ({ session, message, call }) => [session, message, call];
+      assert.deepEqual(results.map(({ exit }) => exit), probeExitCodes);
+      assert.deepEqual(results.map(identity), starts.map(identity), 'each native result must match the original call');
+      assert.equal(new Set(results.map(({ call }) => call)).size, probeExitCodes.length);
+      for (const [session, message, call] of results.map(identity)) {
+        assert.equal(session, shellID);
+        assert.ok(message && call, 'native evidence must identify the message and the call');
+      }
+    }
   });
 }

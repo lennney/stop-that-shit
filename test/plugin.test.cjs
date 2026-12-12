@@ -9,13 +9,18 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 
-test('release and package manifests include every README language and the legacy Chinese entry', () => {
+test('release and package manifests include every README language and its local images', () => {
   const release = JSON.parse(fs.readFileSync(path.join(root, 'release-files.json'), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(release.include.includes('assets'), 'release omits README images');
+  assert.ok(pkg.files.includes('assets/'), 'package omits README images');
   for (const file of ['README.md', 'README_EN.md', 'README_KO.md', 'README_CN.md']) {
     assert.ok(release.include.includes(file), `release omits ${file}`);
     assert.ok(pkg.files.includes(file), `package omits ${file}`);
-    assert.ok(fs.existsSync(path.join(root, file)), `${file} is missing`);
+    const readme = fs.readFileSync(path.join(root, file), 'utf8');
+    for (const [, asset] of readme.matchAll(/(?:src="|\]\()(assets\/[\w./-]+)/g)) {
+      assert.ok(fs.statSync(path.join(root, asset)).isFile(), `${file} references missing ${asset}`);
+    }
   }
 });
 
@@ -58,6 +63,15 @@ test('the packaged Skill declares advisory use without the Guard hooks', () => {
   const skill = fs.readFileSync(path.join(root, 'skills', 'stop-that-shit', 'SKILL.md'), 'utf8');
   assert.match(skill, /works without the Guard/i);
   assert.match(skill, /advisory/i);
+});
+
+test('the Skill distinguishes a new diagnostic lead from a repeated verdict with no next step', () => {
+  const file = 'skills/stop-that-shit/SKILL.md';
+  const read = base => fs.readFileSync(path.join(base, file), 'utf8').replace(/\s+/g, ' ');
+  const guidance = read(root);
+  assert.match(guidance, /continue only if a changed input, concrete counterexample, or different check can advance the diagnosis/i);
+  assert.match(guidance, /repeated failure verdict and no actionable way forward remains, report the unresolved behavior or missing evidence and end the turn/i);
+  assert.equal(read(path.join(root, 'codex-plugin')), guidance);
 });
 
 test('Codex hook commands keep resolving the plugin root inside Node and stay shell-agnostic', () => {

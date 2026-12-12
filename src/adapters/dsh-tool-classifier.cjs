@@ -1,15 +1,13 @@
 'use strict';
 
-const { manifestEditDependencyIntent, manifestDependencyIntent } = require('../manifest-dependencies.cjs');
-
 const nodePath = require('node:path');
+const { manifestEditDependencyIntent, manifestDependencyIntent } = require('../manifest-dependencies.cjs');
+const { containsHashApi } = require('../hash-intent.cjs');
+const { classifyLegacyTool, isLegacyShellName } = require('../legacy-tool-names.cjs');
+const { analyzeShellInput, classifyShell } = require('../shell-analysis.cjs');
 const {
-  analyzeCodexTool,
-  classifyCodexTool,
-  classifyShell,
-  detectDependencyIntent: detectCodexDependencyIntent,
-  detectHashIntent: detectCodexHashIntent
-} = require('./codex-tool-classifier.cjs');
+  analyzeFile, analyzePatch, inputText, isWindowsAbsolute, normalizeToolPath: normalizePath
+} = require('../tool-facts.cjs');
 
 // DeepSeek Harness registers tools under lowercase snake_case names. The
 // complete set is asserted by the harness catalog test
@@ -79,13 +77,8 @@ const DSH_SCHEDULE_WRITE_TOOLS = new Set([
   'schedule_update'
 ]);
 
-// The harness exposes delegation under four names. `subagent` runs one scoped
-// child; `subagent_fork` is the shipped alias of that same package, selected by
-// a config-driven tool name, so it must reserve capacity identically.
-// `spawn_teammate` creates a durable teammate and `workflow` fans out a
-// pipeline. All four reserve task capacity.
-// `ralph` runs a fresh-agent loop: each round opens a new child with no
-// parent conversation, so it reserves task capacity like any other delegation.
+// The configurable subagent alias and each independent Ralph loop also
+// reserve capacity. Workflow fan-out is unbounded.
 const DSH_DELEGATE_TOOLS = new Set([
   'ralph',
   'spawn_teammate',
@@ -103,27 +96,10 @@ const DSH_TERMINAL_READ_TOOLS = new Set(['terminal_list', 'terminal_read']);
 // the other three create or rewrite file content and are writes.
 const DSH_EDITOR_READ_COMMANDS = new Set(['view']);
 
-// The shared analyzers key off the Claude tool names `Write` and `Edit`. DSH
-// registers lowercase names, so the name is normalized before delegating rather
-// than duplicating the shared rules.
-const DSH_TO_SHARED_NAME = new Map([
-  ['write', 'Write'],
-  ['edit', 'Edit']
-]);
+// A run_code program can write files directly, outside nested tool bindings.
+// Only a deployment with proven confinement may opt into control semantics.
+let runCodeBindingOnly = false;
 
-// `run_code` is the PTC transport, not an analyzed action. It carries
-// `description` and `code` rather than a shell `command`, so the shared Bash
-// analyzer cannot read it, and its program body is not a shell script.
-//
-// Nested `tools.*` calls are gated: each one is scheduled through the registry
-// and traverses `tools/pre-execute` under its own tool name. That is NOT the
-// only path to an effect, though. The Node evaluator runs the program as a bare
-// async function with the full runtime in scope, so a body can
-// `await import('node:fs/promises')` and write the workspace with no binding at
-// all. The transport is therefore `unknown` by default and only becomes `control`
-// when a deployment asserts a runtime it can prove cannot do that — see
-// classifyDshTool and setRunCodeBindingOnly.
-const RUN_CODE_NAME = 'run_code';
 const SHELL_TOOLS = new Set(['bash', 'pwsh']);
 
 // DSH registers lowercase snake_case names, but a tool's registered name can be
@@ -150,27 +126,6 @@ const PLUGIN_MARKET_READ_ACTIONS = new Set([
   'list_versions'
 ]);
 
-const PLUGIN_MANAGER_WRITE_ACTIONS = new Set([
-  'install_bundle',
-  'remove_bundle',
-  'set_bundle',
-  'set_plugin',
-  'set_version_exemption'
-]);
-
-// The two known action sets are classified precisely so the tool is neither
-// over- nor under-gated. An unrecognized action defaults to `write`, which is
-// the stricter direction: outside a change contract a write is refused, while
-// `unknown` would only ask for approval. Under a bare change contract with no
-// `files=` boundary the core admits any write with no affected path, for every
-// adapter alike, so the default does not change that.
-function classifyPluginManager(toolInput) {
-  const action = String((toolInput && toolInput.action) || '');
-  if (PLUGIN_MANAGER_READ_ACTIONS.has(action)) return 'read';
-  if (PLUGIN_MANAGER_WRITE_ACTIONS.has(action)) return 'write';
-  return 'write';
-}
-
 function isShellTool(toolName) {
   return SHELL_TOOLS.has(normalizeToolName(toolName));
 }
@@ -179,51 +134,8 @@ function isEditorTool(name) {
   return name === 'str_replace_editor';
 }
 
-function isRunCode(name) {
-  return name === RUN_CODE_NAME;
-}
-
-// Deployment assertion that a PTC program cannot reach the filesystem except
-// through a gated tool binding. Set it only with a confinement or binding-only
-// runtime that enforces the active task contract; the adapter cannot verify
-// it. Read from the process environment so a consuming plugin can assert it
-// once at mount time without threading it through every call.
-let RUN_CODE_BINDING_ONLY = false;
-
 function setRunCodeBindingOnly(value) {
-  RUN_CODE_BINDING_ONLY = value === true;
-}
-
-function runCodeBindingOnly() {
-  return RUN_CODE_BINDING_ONLY;
-}
-
-const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
-
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(String(value || '')) || /^\\\\[^\\]+\\[^\\]+/.test(String(value || ''));
-}
-
-function normalizePath(value, cwd) {
-  const raw = String(value || '').trim().replace(/^['"]|['"]$/g, '');
-  if (!raw) return '';
-
-  const windowsStyle = isWindowsAbsolute(raw) || isWindowsAbsolute(cwd);
-  const pathApi = windowsStyle ? nodePath.win32 : nodePath;
-  let normalized = raw.replace(/\\/g, '/');
-  const normalizedCwd = String(cwd || '').replace(/\\/g, '/');
-
-  if (cwd && (pathApi.isAbsolute(raw) || isWindowsAbsolute(raw))) {
-    try {
-      normalized = pathApi.relative(String(cwd), raw).replace(/\\/g, '/');
-    } catch {
-      normalized = raw.replace(/\\/g, '/');
-    }
-  } else if (normalizedCwd && normalized.startsWith(`${normalizedCwd.replace(/\/+$/, '')}/`)) {
-    normalized = normalized.slice(normalizedCwd.replace(/\/+$/, '').length + 1);
-  }
-
-  return normalized.replace(/^\.\//, '');
+  runCodeBindingOnly = value === true;
 }
 
 function normalizeLiteralPath(value, cwd) {
@@ -241,7 +153,7 @@ function normalizeLiteralPath(value, cwd) {
 function patchInput(toolInput) {
   if (typeof toolInput === 'string') return toolInput;
   if (typeof toolInput?.input === 'string') return toolInput.input;
-  return String(toolInput?.command || toolInput?.patch || toolInput?.content || toolInput?.new_string || '');
+  return inputText(toolInput);
 }
 
 function dshPatchDetails(toolInput, cwd) {
@@ -266,26 +178,15 @@ function dshPatchDetails(toolInput, cwd) {
   };
 }
 
-// The file editor's `command` is a selector (`view`, `create`, `str_replace`,
-// `insert`), not content. Hash and dependency analysis must read the text the
-// command writes: `create` writes `file_text`, and `str_replace`/`insert` both
-// write `new_str`. A read-only `view` writes nothing.
-function editorContentText(toolInput) {
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  const command = editorCommand(toolInput);
-  if (DSH_EDITOR_READ_COMMANDS.has(command)) return '';
-  if (command === 'create') return String(toolInput.file_text || '');
-  return String(toolInput.new_str || '');
-}
-
 function editorCommand(toolInput) {
   return String((toolInput && toolInput.command) || '');
 }
 
-function classifyDshTool(toolName, toolInput) {
-  const name = normalizeToolName(toolName);
-
-  if (name === 'plugin_manager') return classifyPluginManager(toolInput);
+function nativeMutability(name, toolInput) {
+  if (name === 'plugin_manager') {
+    // Unknown manager actions retain the same treatment as installation.
+    return PLUGIN_MANAGER_READ_ACTIONS.has(String(toolInput?.action || '')) ? 'read' : 'write';
+  }
   if (name === 'plugin_market') {
     return PLUGIN_MARKET_READ_ACTIONS.has(toolInput?.action) ? 'read' : 'unknown';
   }
@@ -295,34 +196,23 @@ function classifyDshTool(toolName, toolInput) {
     // `view` only observes the file. Every other editor command writes.
     return DSH_EDITOR_READ_COMMANDS.has(editorCommand(toolInput)) ? 'read' : 'write';
   }
-  if (name === 'write' || name === 'edit') return 'write';
+  if (name === 'write' || name === 'edit' || name === 'apply_patch') return 'write';
   if (isShellTool(name)) {
     return classifyShell(toolInput && toolInput.command);
   }
-  if (isRunCode(name)) {
-    // A PTC program is not a binding-only sandbox. The official Node evaluator
-    // runs the body as a bare async function with full runtime globals, so a
-    // program can `await import('node:fs/promises')` and write the workspace
-    // without ever reaching a tool binding. Nested `tools.*` calls are still
-    // gated, but that is not the only path to an effect.
-    //
-    // The `control` classification is therefore opt-in: a deployment may set
-    // `runCodeBindingOnly` only when it can actually prove confinement or a
-    // binding-only runtime that enforces the active task contract. Without
-    // that proof the transport stays `unknown`, which preserves the
-    // mutability-unproven approval path instead of asserting a guarantee the
-    // host does not provide.
-    return runCodeBindingOnly() ? 'control' : 'unknown';
-  }
+  if (name === 'run_code') return runCodeBindingOnly ? 'control' : 'unknown';
   if (DSH_DELEGATE_TOOLS.has(name)) return 'delegate';
   if (DSH_TERMINAL_READ_TOOLS.has(name)) return 'read';
   if (name === 'terminal_send' || name === 'terminal_signal' || name === 'terminal_close') return 'write';
   if (DSH_READ_TOOLS.has(name)) return 'read';
   if (DSH_CONTROL_TOOLS.has(name)) return 'control';
 
-  // MCP and plugin tools use names such as mcp__server__create_item. The
-  // name-based fallback is host-neutral for these separator-delimited names.
-  return classifyCodexTool(name, toolInput);
+  return null;
+}
+
+function classifyDshTool(toolName, toolInput) {
+  const name = normalizeToolName(toolName);
+  return nativeMutability(name, toolInput) ?? classifyLegacyTool(name, toolInput);
 }
 
 function extractAffectedPaths(toolName, toolInput, cwd, mutability) {
@@ -341,7 +231,7 @@ function extractAffectedPaths(toolName, toolInput, cwd, mutability) {
     value = toolInput && (toolInput.path || toolInput.file_path);
   } else if (name === 'write' || name === 'edit') {
     value = toolInput && (toolInput.file_path || toolInput.path);
-  } else if (toolInput && typeof toolInput === 'object' && (mutability ?? classifyCodexTool(name, toolInput)) === 'write') {
+  } else if (toolInput && typeof toolInput === 'object' && (mutability ?? classifyLegacyTool(name, toolInput)) === 'write') {
     // For third-party/MCP mutating tools, only trust an explicit single path
     // field. Read-only tools do not participate in the write boundary. If a
     // mutating tool has no provable path, the controller's file lock fails
@@ -355,82 +245,71 @@ function extractAffectedPaths(toolName, toolInput, cwd, mutability) {
   return normalized ? [normalized] : [];
 }
 
-function detectHashIntent(toolName, toolInput) {
-  const name = normalizeToolName(toolName);
-  if (isShellTool(name)) {
-    return detectCodexHashIntent('Bash', toolInput);
-  }
-  if (isEditorTool(name)) {
-    // Inspect the text the command writes, never the selector.
-    return HASH_API.test(editorContentText(toolInput));
-  }
-  if (isRunCode(name)) return false;
-  if (name === 'apply_patch') return detectCodexHashIntent(name, patchInput(toolInput));
-  // The shared detector matches the `Write`/`Edit` names exactly, so map the
-  // harness lowercase names onto them instead of forking the rule.
-  return detectCodexHashIntent(DSH_TO_SHARED_NAME.get(name) || name, toolInput);
-}
-
-function editorManifestIntent(toolInput, cwd) {
+// The editor's command selects the content field. Its hash check has no
+// source extension filter, and only the explicit path identifies a manifest.
+function analyzeEditor(toolInput, cwd) {
   const command = editorCommand(toolInput);
-  if (DSH_EDITOR_READ_COMMANDS.has(command)) return false;
-  const filePath = normalizePath(toolInput && toolInput.path, cwd);
-  if (command === 'create') {
-    return manifestDependencyIntent(filePath, toolInput && toolInput.file_text);
+  if (DSH_EDITOR_READ_COMMANDS.has(command)) {
+    return { mutability: 'read', hashIntent: false, dependencyIntent: false, affectedPaths: [] };
   }
-  // `str_replace` and `insert` both rewrite an existing file through `new_str`,
-  // so the shared edit rule applies to either.
-  return manifestEditDependencyIntent(
-    filePath,
-    toolInput && toolInput.old_str,
-    toolInput && toolInput.new_str
-  );
-}
-
-function detectDependencyIntent(toolName, toolInput, cwd) {
-  const name = normalizeToolName(toolName);
-  if (isShellTool(name)) {
-    return detectCodexDependencyIntent('Bash', toolInput);
-  }
-  if (isEditorTool(name)) {
-    return editorManifestIntent(toolInput, cwd);
-  }
-  if (isRunCode(name)) return false;
-  if (name === 'apply_patch') return detectCodexDependencyIntent(name, dshPatchDetails(toolInput, cwd).text);
-
-  const shared = DSH_TO_SHARED_NAME.get(name);
-  if (!shared) return false;
-
-  const filePath = normalizePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
-  return shared === 'Write'
-    ? manifestDependencyIntent(filePath, toolInput && toolInput.content)
-    : manifestEditDependencyIntent(filePath, toolInput && toolInput.old_string, toolInput && toolInput.new_string);
+  const create = command === 'create';
+  const content = create ? toolInput?.file_text : toolInput?.new_str;
+  const manifestPath = normalizePath(toolInput?.path, cwd);
+  return {
+    mutability: 'write',
+    hashIntent: containsHashApi(content),
+    dependencyIntent: create
+      ? manifestDependencyIntent(manifestPath, content)
+      : manifestEditDependencyIntent(manifestPath, toolInput?.old_str, content),
+    affectedPaths: extractAffectedPaths('str_replace_editor', toolInput, cwd)
+  };
 }
 
 function analyzeDshTool(toolName, toolInput, cwd) {
   const name = normalizeToolName(toolName);
   if (name === 'apply_patch') {
     const { text, affectedPaths } = dshPatchDetails(toolInput, cwd);
-    return {
-      mutability: 'write',
-      hashIntent: detectCodexHashIntent(name, text),
-      dependencyIntent: detectCodexDependencyIntent(name, text),
-      affectedPaths
-    };
+    return analyzePatch(text, affectedPaths);
+  }
+  if (name === 'write' || name === 'edit') {
+    const filePath = toolInput && (toolInput.file_path || toolInput.path);
+    // Manifest detection accepts normalized hints. File authorization needs
+    // the literal target, including quotes and platform-specific separators.
+    const manifestPath = normalizePath(filePath, cwd);
+    const dependencyIntent = name === 'write'
+      ? manifestDependencyIntent(manifestPath, toolInput && toolInput.content)
+      : manifestEditDependencyIntent(manifestPath, toolInput && toolInput.old_string, toolInput && toolInput.new_string);
+    return analyzeFile({
+      filePath, content: inputText(toolInput), affectedPath: normalizeLiteralPath(filePath, cwd), dependencyIntent
+    });
+  }
+  if (isEditorTool(name)) return analyzeEditor(toolInput, cwd);
+  const nativeShell = isShellTool(name);
+  if (nativeShell || isLegacyShellName(name)) {
+    const analysis = analyzeShellInput(toolInput);
+    const { mutability, hashIntent } = analysis;
+    const affectedPaths = extractAffectedPaths(name, toolInput, cwd, mutability);
+    if (nativeShell) return { ...analysis, affectedPaths };
+    return { mutability, hashIntent, dependencyIntent: false, affectedPaths };
   }
 
-  let analysis;
-  if (isShellTool(name)) {
-    analysis = analyzeCodexTool('Bash', toolInput, cwd);
-  } else {
-    analysis = {
-      mutability: classifyDshTool(name, toolInput),
-      hashIntent: detectHashIntent(name, toolInput),
-      dependencyIntent: detectDependencyIntent(name, toolInput, cwd)
-    };
-  }
-  const pathMutability = isShellTool(name) ? analysis.mutability : undefined;
-  return { ...analysis, affectedPaths: extractAffectedPaths(name, toolInput, cwd, pathMutability) };
+  // The legacy name controls whether a path hint is evidence, even when
+  // DSH gives the tool a different role (e.g. send_message is control).
+  const fallback = classifyLegacyTool(name, toolInput);
+  return {
+    mutability: nativeMutability(name, toolInput) ?? fallback,
+    hashIntent: false,
+    dependencyIntent: false,
+    affectedPaths: extractAffectedPaths(name, toolInput, cwd, fallback)
+  };
+}
+
+function detectHashIntent(toolName, toolInput) {
+  return analyzeDshTool(toolName, toolInput).hashIntent;
+}
+
+function detectDependencyIntent(toolName, toolInput, cwd) {
+  return analyzeDshTool(toolName, toolInput, cwd).dependencyIntent;
 }
 
 module.exports = {

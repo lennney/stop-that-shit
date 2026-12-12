@@ -1,34 +1,15 @@
 'use strict';
 
-const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = require('../manifest-dependencies.cjs');
+const { manifestEditDependencyIntent, manifestDependencyIntent } = require('../manifest-dependencies.cjs');
 const { analyzeShell, classifyShell } = require('../shell-analysis.cjs');
-
-const path = require('node:path');
-const { classifyCodexTool } = require('./codex-tool-classifier.cjs');
-const { fileHashIntent, patchHashIntent } = require('../hash-intent.cjs');
+const { classifyLegacyTool } = require('../legacy-tool-names.cjs');
+const {
+  analyzeFile, analyzePatch, normalizeSameStylePath: normalizePath, patchAffectedPaths
+} = require('../tool-facts.cjs');
 
 const WRITE_TOOLS = new Set(['apply_patch', 'edit', 'write']);
 const READ_TOOLS = new Set(['glob', 'grep', 'lsp', 'read', 'webfetch', 'websearch']);
 const CONTROL_TOOLS = new Set(['plan_enter', 'plan_exit', 'question', 'skill', 'todowrite']);
-
-function normalizePath(value, cwd) {
-  const original = String(value || '').trim().replace(/^['"]|['"]$/g, '');
-  if (!original) return '';
-
-  const windowsPath = /^[A-Za-z]:[\\/]|^\\\\/.test(original);
-  const windowsCwd = /^[A-Za-z]:[\\/]|^\\\\/.test(String(cwd || ''));
-  let normalized = original;
-  if (cwd && windowsPath && windowsCwd) {
-    normalized = path.win32.relative(String(cwd), original);
-  } else if (cwd && path.posix.isAbsolute(original) && path.posix.isAbsolute(String(cwd))) {
-    normalized = path.posix.relative(String(cwd), original);
-  }
-  return normalized.replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
-function patchText(args) {
-  return String(args && args.patchText || '');
-}
 
 function classifyOpenCodeTool(toolName, args) {
   const name = String(toolName || '').toLowerCase();
@@ -37,76 +18,48 @@ function classifyOpenCodeTool(toolName, args) {
   if (name === 'task') return args && args.task_id ? 'control' : 'delegate';
   if (READ_TOOLS.has(name)) return 'read';
   if (CONTROL_TOOLS.has(name)) return 'control';
-  return classifyCodexTool(toolName, args);
+  return classifyLegacyTool(toolName, args);
+}
+
+function analyzeOpenCodeTool(toolName, args, cwd) {
+  const name = String(toolName || '').toLowerCase();
+  if (name === 'edit' || name === 'write') {
+    const filePath = args && args.filePath;
+    const content = args && (name === 'edit' ? args.newString : args.content);
+    const file = normalizePath(filePath);
+    const added = String(content || '');
+    const dependencyIntent = name === 'write' ? manifestDependencyIntent(file, added)
+      : manifestEditDependencyIntent(file, args && args.oldString, added);
+    return analyzeFile({ filePath, content, affectedPath: normalizePath(filePath, cwd), dependencyIntent });
+  }
+  if (name === 'apply_patch') {
+    const text = String(args && args.patchText || '');
+    return analyzePatch(text, patchAffectedPaths(text, cwd, normalizePath));
+  }
+  // Legacy and third-party names inherit mutability only, including shell aliases.
+  const analysis = name === 'bash' ? analyzeShell(args && args.command)
+    : { mutability: classifyOpenCodeTool(toolName, args), hashIntent: false, dependencyIntent: false };
+  return { ...analysis, affectedPaths: explicitPaths(args, cwd, analysis.mutability) };
+}
+
+function explicitPaths(args, cwd, mutability) {
+  if (mutability !== 'write') return [];
+  const file = normalizePath(args && (args.filePath || args.file_path || args.path), cwd);
+  return file ? [file] : [];
 }
 
 function extractAffectedPaths(toolName, args, cwd, mutability) {
   const name = String(toolName || '').toLowerCase();
-  if (name === 'edit' || name === 'write') {
-    const file = normalizePath(args && args.filePath, cwd);
-    return file ? [file] : [];
-  }
-
-  if (name === 'apply_patch') {
-    const files = [];
-    for (const line of patchText(args).split(/\r?\n/)) {
-      const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
-        || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
-      if (match) files.push(normalizePath(match[1], cwd));
-    }
-    return [...new Set(files.filter(Boolean))];
-  }
-
-  if ((mutability ?? classifyOpenCodeTool(toolName, args)) === 'write') {
-    const file = normalizePath(args && (args.filePath || args.file_path || args.path), cwd);
-    return file ? [file] : [];
-  }
-  return [];
+  if (WRITE_TOOLS.has(name)) return analyzeOpenCodeTool(toolName, args, cwd).affectedPaths;
+  return explicitPaths(args, cwd, mutability ?? classifyOpenCodeTool(toolName, args));
 }
 
 function detectDependencyIntent(toolName, args) {
-  const name = String(toolName || '').toLowerCase();
-  if (name === 'bash') {
-    return analyzeShell(args && args.command).dependencyIntent;
-  }
-  if (name === 'apply_patch') {
-    return patchDependencyIntent(patchText(args));
-  }
-  if (name === 'edit' || name === 'write') {
-    const file = normalizePath(args && args.filePath);
-    const added = String(args && (name === 'edit' ? args.newString : args.content) || '');
-    return name === 'write' ? manifestDependencyIntent(file, added)
-      : manifestEditDependencyIntent(file, args && args.oldString, added);
-  }
-  return false;
+  return analyzeOpenCodeTool(toolName, args).dependencyIntent;
 }
 
 function detectHashIntent(toolName, args) {
-  const name = String(toolName || '').toLowerCase();
-  if (name === 'bash') {
-    return analyzeShell(args && args.command).hashIntent;
-  }
-  if (name === 'apply_patch') {
-    return patchHashIntent(patchText(args));
-  }
-  if (name === 'edit') {
-    return fileHashIntent(args && args.filePath, args && args.newString);
-  }
-  if (name === 'write') {
-    return fileHashIntent(args && args.filePath, args && args.content);
-  }
-  return false;
-}
-
-function analyzeOpenCodeTool(toolName, args, cwd) {
-  const analysis = String(toolName || '').toLowerCase() === 'bash'
-    ? analyzeShell(args && args.command)
-    : {
-      mutability: classifyOpenCodeTool(toolName, args),
-      hashIntent: detectHashIntent(toolName, args),
-      dependencyIntent: detectDependencyIntent(toolName, args)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, args, cwd, analysis.mutability) };
+  return analyzeOpenCodeTool(toolName, args).hashIntent;
 }
 
 module.exports = {

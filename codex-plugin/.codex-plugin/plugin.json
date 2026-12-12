@@ -1,6 +1,6 @@
 {
   "name": "stop-that-shit",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "description": "Keep Codex tasks bounded and reduce defensive wording with local-first guardrails and two Skills.",
   "author": {
     "name": "Stop That Shit contributors",
@@ -18,7 +18,7 @@
   "skills": "./skills/",
   "hooks": "./hooks/codex-hooks.json",
   "interface": {
-    "displayName": "Stop That Shit（别再造史了）",
+    "displayName": "Stop That Shit",
     "shortDescription": "Bound agent work and reduce defensive writing.",
     "longDescription": "Stop That Shit runs locally. Its Guard blocks covered unneeded actions, and its optional STSS Skill reduces defensive wording in decision-facing text.",
     "developerName": "Stop That Shit contributors",

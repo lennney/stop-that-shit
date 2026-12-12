@@ -18,6 +18,29 @@ function dataDir(t) {
   return directory;
 }
 
+test('queries retain a rejected directive and never label a missing event', t => {
+  const options = { dataDir: dataDir(t) };
+  const sessionId = 'rejected-directive';
+  const submit = prompt => handleControlEvent({
+    protocolVersion: PROTOCOL_VERSION, sessionId, kind: 'prompt.submit', prompt
+  }, options);
+  submit('$stop-that-shit review agents=2');
+  const invalid = submit('$stop-that-shit change agents=oops');
+  assert.equal(invalid.kind, 'prompt-error');
+  assert.equal(invalid.error.code, 'INVALID_AGENT_LIMIT');
+  const before = readState(sessionId, options.dataDir);
+  const status = submit('$stop-that-shit status');
+  assert.match(status.text, /State: ARMED \/ review/);
+  assert.match(status.text, /Directive error: INVALID_AGENT_LIMIT: agents=oops/);
+  assert.deepEqual(submit('$stop-that-shit label evt_a incorrect'), {
+    kind: 'context', text: 'Stop That Shit runtime event not found: evt_a'
+  });
+  assert.deepEqual(readState(sessionId, options.dataDir), before);
+  assert.deepEqual(require('../src/runtime-annotations.cjs').readAnnotations(options).records, []);
+  assert.equal(submit('$stop-that-shit change agents=1').kind, 'context');
+  assert.equal(readState(sessionId, options.dataDir).directiveError, null);
+});
+
 test('status exposes effective constraints and denials explain the conflicting facts without leaking them to audit', t => {
   const directory = dataDir(t);
   const call = (kind, fields) => handleControlEvent({ protocolVersion: PROTOCOL_VERSION, sessionId: 'diagnosis', kind, ...fields }, { dataDir: directory });

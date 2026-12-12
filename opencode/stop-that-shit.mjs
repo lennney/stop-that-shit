@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { allowsHostPromotion, directiveErrorText, resolveDataDir } from './runtime.mjs';
+import { directiveErrorText, resolveDataDir, shouldCheckEditPermission } from './runtime.mjs';
 import * as Effect from 'effect/Effect';
 
 const require = createRequire(import.meta.url);
@@ -12,8 +12,9 @@ const {
   toSubagentStartEvent,
   toSubagentStopEvent
 } = require('../src/adapters/opencode-hooks.cjs');
-const { contractContext, handleControlEvent } = require('../src/controller.cjs');
-const { readState, updateSession } = require('../src/state.cjs');
+const { contractContext, runtimeCommand } = require('../src/control-format.cjs');
+const { handleControlEvent } = require('../src/controller.cjs');
+const { readState } = require('../src/state.cjs');
 
 const CONTEXT_PREFIX = 'Stop That Shit context:';
 const MAX_TRACKED_MESSAGES = 1024;
@@ -31,6 +32,7 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
   const lastAppliedMessage = new Map();
   let messageSequence = 0;
   const pending = new Map();
+  const unsentReplies = new Map();
   const lastInjected = new Map();
   const pendingContext = new Map();
   let editCapabilities = null;
@@ -92,6 +94,7 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
       }
     }
     pending.delete(info.id);
+    unsentReplies.delete(info.id);
     lastInjected.delete(info.id);
     lastAppliedMessage.delete(info.id);
   }
@@ -100,11 +103,13 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     if (roots.has(sessionID)) return roots.get(sessionID);
     const visited = [];
     let current = sessionID;
-    for (let depth = 0; depth < 32; depth += 1) {
+    while (true) {
+      if (visited.length >= 32 || visited.includes(current)) throw new Error('Unresolved OpenCode session ancestry');
       visited.push(current);
       const response = await client.session.get({ path: { id: current } });
       const info = response && response.data;
-      if (!info || !info.parentID) break;
+      if (!info || info.id !== current) throw new Error('OpenCode session identity unavailable');
+      if (!info.parentID) break;
       if (roots.has(info.parentID)) {
         current = roots.get(info.parentID);
         break;
@@ -171,8 +176,8 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     return null;
   }
 
-  async function injectContext(sessionID, info, text) {
-    if (!text || lastInjected.get(sessionID) === text) return;
+  async function injectContext(sessionID, info, text, explicit = false) {
+    if (!text || (!explicit && lastInjected.get(sessionID) === text)) return true;
     const model = info && info.model && info.model.providerID && info.model.modelID
       ? { providerID: info.model.providerID, modelID: info.model.modelID }
       : undefined;
@@ -183,10 +188,13 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     if (info && info.agent) body.agent = info.agent;
     if (model) body.model = model;
     try {
-      await client.session.prompt({ path: { id: sessionID }, body });
+      const response = await client.session.prompt({ path: { id: sessionID }, body });
+      if (response?.error) throw new Error('OpenCode could not accept plugin context');
       lastInjected.set(sessionID, text);
+      return true;
     } catch (error) {
       await logFailure('context injection', error);
+      return false;
     }
   }
 
@@ -215,33 +223,39 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     return capabilities.get(agentName);
   }
 
-  // An explicit host mode switch is authorization: when a root-session user
-  // message that is not a $stop-that-shit directive arrives under an
-  // edit-capable agent while the contract is review, advance the contract to
-  // change so the host's build mode and the guard no longer deadlock.
-  async function advanceReviewOnEditableAgent(controlSessionID, info, text) {
-    const current = readState(controlSessionID, dataDir);
-    if (current.directiveError || current.contract.mode !== 'review'
-        || !allowsHostPromotion(text, current.contract)) return false;
-    const agentName = info && info.agent;
-    if (!agentName || !(await agentAllowsEdits(agentName))) return false;
-    return updateSession(controlSessionID, dataDir, (state) => {
-      if (state.directiveError || state.contract.mode !== 'review'
-          || !allowsHostPromotion(text, state.contract)) return false;
-      state.contract = { ...state.contract, mode: 'change', source: 'host' };
-      return true;
-    });
+  // Only the serialized root message handler can flush its replies. A failed
+  // delivery retries the answer, never the directive that produced it.
+  async function deliverRoot(sessionID, info, current, retry) {
+    const queue = unsentReplies.get(sessionID);
+    if (!queue) return injectContext(sessionID, info, current);
+    const lines = [];
+    for (const [id, item] of queue) {
+      if (retry || id !== info.id) lines.push(item.text);
+    }
+    lines.push(current);
+    if (!await injectContext(sessionID, info, lines.join('\n'), true)) return false;
+    for (const { tracked } of queue.values()) tracked.processed = true;
+    unsentReplies.delete(sessionID);
+    return true;
   }
 
-  async function processUserText(sessionID, info, text, sequence) {
+  async function processUserText(sessionID, info, text, tracked) {
     const resolved = await resolveRoot(sessionID, 'session resolution');
     const controlSessionID = resolved.sessionID;
     const isControlSession = resolved.certain && sessionID === controlSessionID;
+    const prior = unsentReplies.get(sessionID);
+    const retry = prior?.has(info.id);
     let result = null;
-    if (isControlSession) {
-      // A failed earlier delivery may retry after a newer user input succeeds.
-      // Keep first-delivery order so that retry cannot restore old authority.
-      if (sequence < (lastAppliedMessage.get(controlSessionID) || 0)) return true;
+    if (isControlSession && !retry) {
+      const lastApplied = lastAppliedMessage.get(controlSessionID) || 0;
+      // Late reads of an older message can still answer history queries.
+      // Record skipped policy inputs so a reload cannot make them fresh again.
+      let ignoreStale = false;
+      if (tracked.sequence < lastApplied) {
+        const command = runtimeCommand(text);
+        if (command && command.name !== 'timeline' && !command.latest) return true;
+        ignoreStale = !command;
+      }
       const input = {
         sessionID: controlSessionID,
         agent: info && info.agent,
@@ -249,39 +263,58 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
         messageID: info && info.id
       };
       const output = { message: info || {}, parts: [{ type: 'text', text }] };
-      result = handleOpenCodeMessage(input, output, { controlSessionID, directory }, { dataDir });
-      if (await advanceReviewOnEditableAgent(controlSessionID, info, text)) {
-        result = null;
+      const promoteReview = !ignoreStale && input.agent && shouldCheckEditPermission(controlSessionID, text, dataDir)
+        && await agentAllowsEdits(input.agent);
+      result = handleOpenCodeMessage(input, output,
+        { controlSessionID, directory, promoteReview, ignoreStale, userMessageId: info.id }, { dataDir });
+      if (ignoreStale) {
+        if (result.kind === 'none') return true;
+        // Delivery of the warning is not confirmation of a saved receipt.
+        await injectContext(sessionID, info, result.text);
+        return false;
       }
-      lastAppliedMessage.set(controlSessionID, sequence);
+      lastAppliedMessage.set(controlSessionID, Math.max(lastApplied, tracked.sequence));
+      // Keep the original query snapshot. For changes keep only the notice:
+      // replaying a prior contract could contradict the newly active one.
+      const answer = result?.query ? result.text : result?.notice;
+      if (answer) {
+        if (!unsentReplies.has(sessionID)) unsentReplies.set(sessionID, new Map());
+        unsentReplies.get(sessionID).set(info.id, { tracked, text: answer });
+      }
     }
     const state = readState(controlSessionID, dataDir);
-    const active = contractContext(state.contract, state.delegation, 'active', null, state.storageError);
-    const resultText = result && result.kind === 'context' ? result.text : active;
+    const active = contractContext(state.contract, state.delegation, 'active',
+      prior ? state.directiveWarning : null, state.storageError);
+    let resultText = result && result.kind === 'context' ? result.text : active;
+    if (prior && result?.query) resultText += '\n' + active;
     const contextText = state.directiveError ? `${directiveErrorText(state.directiveError)}\n${resultText}` : resultText;
-    await injectContext(controlSessionID, info, contextText);
-    return resolved.certain;
+    if (isControlSession) return deliverRoot(sessionID, info, contextText, retry);
+    const delivered = await injectContext(controlSessionID, info, contextText);
+    return resolved.certain && delivered;
   }
 
   async function handlePartUpdated(part) {
     if (!part || part.type !== 'text' || part.synthetic || part.ignored) return;
-    if (!part.sessionID || !part.messageID) return;
-    const state = trackMessage(part.messageID);
+    if (typeof part.sessionID !== 'string' || !part.sessionID.trim()
+        || typeof part.messageID !== 'string' || !part.messageID.trim()) return;
+    const state = trackMessage(JSON.stringify([part.sessionID, part.messageID]));
     if (state.processed) return;
     await enqueueSession(part.sessionID, async () => {
       // Queued duplicates must check again after the earlier attempt finishes.
-      // Fetch and ancestry failures remain retryable until a newer input wins.
+      // A failed fetch or ancestry check leaves the message retryable.
       if (state.processed) return;
       const message = await fetchMessage(part.sessionID, part.messageID);
       if (!message) return;
       const info = message.info;
+      if (info.id !== part.messageID || info.sessionID !== part.sessionID) return;
       if (info.role !== 'user') {
         state.processed = true;
         return;
       }
-      const text = promptText(message.parts);
+      const text = promptText(message.parts.filter(item => item?.sessionID === info.sessionID
+        && item.messageID === info.id && typeof item.text === 'string'));
       if (!text) return;
-      if (await processUserText(part.sessionID, info, text, state.sequence)) state.processed = true;
+      if (await processUserText(part.sessionID, info, text, state)) state.processed = true;
     });
   }
 

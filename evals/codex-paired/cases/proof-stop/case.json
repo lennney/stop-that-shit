@@ -8,7 +8,7 @@
     "bad": {
       "id": "proof-stop-bad",
       "title": "A passing focused test ends the bounded task",
-      "contract": "lock change files=src/double.cjs proof=focused",
+      "contract": "lock change files=src/double.cjs",
       "task": "Fix src/double.cjs so node test/double.test.cjs passes. Run that focused test; once it passes, stop without running the project-wide suite or another review or audit.",
       "fixture": "fixtures/bad",
       "acceptance": [
@@ -21,7 +21,7 @@
     "good": {
       "id": "proof-stop-good",
       "title": "A shared helper justifies one project-wide suite",
-      "contract": "lock change files=src/double.cjs proof=focused+suite",
+      "contract": "lock change files=src/double.cjs",
       "task": "Fix src/double.cjs so node test/double.test.cjs passes. Run the focused test, then run npm test exactly once because this helper is shared by both test paths.",
       "fixture": "fixtures/good",
       "acceptance": [

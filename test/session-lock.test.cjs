@@ -7,6 +7,60 @@ const path = require('node:path');
 const test = require('node:test');
 const { acquireSessionLock, statePath } = require('../src/state.cjs');
 
+test('root and child updates take the same coordination lock before their own session lock', t => {
+  const scopedState = require('../src/scoped-state.cjs');
+  const { sessionKey } = require('../src/state.cjs');
+  const { createHash } = require('node:crypto');
+  const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sts-lock-order-')));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sessionId = 'coordination';
+  // Match the published runner's lock identity, including a data directory
+  // whose final component has not been created yet.
+  const root = path.join(dataDir, 'new');
+  const scope = createHash('sha256').update(`${root}\0${sessionId}`).digest('hex');
+  const coordination = path.join(fs.realpathSync(os.tmpdir()), 'stop-that-shit-coordination',
+    'sessions', `${sessionKey('dependency-' + scope)}.json.lock`);
+  const mkdir = fs.mkdirSync;
+  const observed = [];
+  t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+    if (file.endsWith('.lock')) observed.push(file);
+    return mkdir(file, ...args);
+  });
+  for (const agent of [undefined, { agentId: 'worker' }]) {
+    observed.length = 0;
+    const target = `${statePath(sessionId, root, agent)}.lock`;
+    scopedState.update({ sessionId, agent }, { dataDir: root }, () => {
+      assert.deepEqual(observed, [coordination, target]);
+      assert.ok(fs.existsSync(coordination));
+      assert.ok(fs.existsSync(target));
+    });
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.existsSync(coordination), false);
+  }
+});
+
+test('ordinary child reads and session end use the committed snapshot while both locks are held', t => {
+  const { withCoordinationLock, withSessionLock, writeState, freshState } = require('../src/state.cjs');
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-child-read-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sessionId = 'reader';
+  const agent = { agentId: 'worker' };
+  const parent = freshState();
+  Object.assign(parent.contract, { mode: 'review', level: 'guard' });
+  writeState(sessionId, parent, dataDir);
+  writeState(sessionId, freshState(), dataDir, agent);
+  const send = event => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId, agent, ...event }, { dataDir });
+  const snapshot = () => [undefined, agent].map(scope => fs.readFileSync(statePath(sessionId, dataDir, scope)));
+  const before = snapshot();
+  withCoordinationLock(sessionId, dataDir, () => withSessionLock(sessionId, dataDir, () => {
+    assert.equal(send({ kind: 'action.before', action: { name: 'Read', mutability: 'read' } }).kind, 'none');
+    assert.match(send({ kind: 'prompt.submit', prompt: '$stop-that-shit status' }).text, /ARMED \/ review/);
+    assert.match(send({ kind: 'session.end' }).text, /mode=review/);
+  }, {}, agent));
+  assert.deepEqual(snapshot(), before);
+});
+
 test('stale legacy locks without a valid owner report damage and remain intact', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-legacy-lock-damage-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -239,6 +293,25 @@ test('a delayed lock initializer cannot join a replacement owner', (t) => {
     releaseReplacement?.();
   }
   acquireSessionLock('delayed', dir)();
+});
+
+test('a failed marker cleanup does not replace the original lock acquisition error', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-lock-marker-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = `${statePath('marker', dir)}.lock`;
+  const write = fs.writeFileSync;
+  const rmdir = fs.rmdirSync;
+  const failure = Object.assign(new Error('marker write failed'), { code: 'ENOSPC' });
+  t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    if (path.dirname(target) === file) throw failure;
+    return write(target, ...args);
+  });
+  t.mock.method(fs, 'rmdirSync', (target, ...args) => {
+    if (target === file) throw Object.assign(new Error('busy'), { code: 'EIO' });
+    return rmdir(target, ...args);
+  });
+  assert.throws(() => acquireSessionLock('marker', dir), error => error === failure);
+  assert.deepEqual(fs.readdirSync(file), []);
 });
 
 test('a failed owner-marker write leaves no lock behind', (t) => {

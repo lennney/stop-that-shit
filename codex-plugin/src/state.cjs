@@ -16,17 +16,57 @@ function sessionKey(sessionId) {
   return crypto.createHash('sha256').update(String(sessionId || 'unknown')).digest('hex').slice(0, 24);
 }
 
+function childDirectory(sessionId, override) {
+  return path.join(dataRoot(override), 'sessions', 'children', sessionKey(sessionId));
+}
+
 function statePath(sessionId, override, scope = {}) {
   const agentKey = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
   if (agentKey) {
-    return path.join(dataRoot(override), 'sessions', 'children',
-      sessionKey(sessionId), `${agentKey}.json`);
+    return path.join(childDirectory(sessionId, override), `${agentKey}.json`);
   }
   return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
 }
 
-function readState(sessionId, override, scope = {}) {
-  const file = statePath(sessionId, override, scope);
+function approvalTempRoot() {
+  // A record from an unverified temporary root is no longer a live permit.
+  // The runner separately verifies file identity and contents at claim time.
+  try { return fs.realpathSync(os.tmpdir()); }
+  catch { return null; }
+}
+
+function readApprovalFacts(record, now = Date.now()) {
+  return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
+}
+
+function readLocalState(sessionId, override, scope = {}) {
+  return readStateFile(statePath(sessionId, override, scope), { child: Boolean(scope.agentId || scope.agentKey) });
+}
+
+function childDelegation(parent, child, scope) {
+  if (scope.sharedDelegation) return parent.delegation;
+  if (!parent.delegationByAgent) return child.delegation;
+  const key = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
+  return parent.delegationByAgent[key] ?? freshState().delegation;
+}
+
+// Empty policy/approval files need no partition. Settled calls and aliases
+// still identify late or repeated events, even when no slot is reserved.
+function hasDelegationHistory(ledger) {
+  return ledger.agentIdsSeen.length > 0 || ledger.stoppedAgentIds.length > 0
+    || Object.keys(ledger.reservations).length > 0 || Object.keys(ledger.unresolved).length > 0
+    || Object.keys(ledger.acceptedActions).length > 0 || Object.keys(ledger.agentAliases ?? {}).length > 0;
+}
+
+function readState(sessionId, override, scope = {}, parent) {
+  const local = readLocalState(sessionId, override, scope);
+  if (!scope.agentId && !scope.agentKey) return local;
+  const root = parent ?? readLocalState(sessionId, override);
+  if (root.storageError) return recoveryState(root.storageError);
+  return { ...local, delegation: childDelegation(root, local, scope) };
+}
+
+function readStateFile(file, { child, allowMissing = true }) {
   // Ordinary tool checks do not acquire the session lock. They must still
   // see a failed legacy lock migration instead of trusting stale authority.
   try {
@@ -40,15 +80,39 @@ function readState(sessionId, override, scope = {}) {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // A misplaced root is not evidence that this child has no descendants.
+    if (child && parsed?.delegationByAgent !== undefined) return recoveryState();
     // Reads may run without the session lock. Normalize in memory only;
     // the next locked mutation persists the current schema and latest ledger.
-    return decodeState(parsed);
+    return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
   } catch (error) {
-    if (error && error.code === 'ENOENT') return freshState();
+    if (allowMissing && error && error.code === 'ENOENT') return freshState();
     if (error && error.name === 'SyntaxError') {
       return recoveryState();
     }
     throw error;
+  }
+}
+
+// All generations of a root session's agents use this one directory. A
+// missing directory is normal. A listed ledger that disappears is not.
+function* legacyChildDelegations(sessionId, override) {
+  const directory = childDirectory(sessionId, override);
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!/^[0-9a-f]{24}\.json$/.test(entry.name)) continue;
+      const child = entry.isFile()
+        ? readStateFile(path.join(directory, entry.name), { child: true, allowMissing: false })
+        : recoveryState();
+      if (!child.storageError && !hasDelegationHistory(child.delegation)) continue;
+      yield { agentKey: entry.name.slice(0, -5), delegation: child.delegation, storageError: child.storageError };
+    }
+  } catch (error) {
+    if (!entries && error.code === 'ENOENT') return;
+    if (!error.code) throw error;
+    yield { storageError: recoveryState().storageError };
   }
 }
 
@@ -69,10 +133,12 @@ function writeState(sessionId, state, override, scope = {}) {
         sleepSync(10);
       }
     }
+  } catch (error) {
+    // A busy temporary file must not hide the actual write or rename failure.
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
   }
-  finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
 }
-
 
 function lockPath(sessionId, override, scope = {}) {
   return `${statePath(sessionId, override, scope)}.lock`;
@@ -161,23 +227,24 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
     try { fs.mkdirSync(file, { mode: 0o700 }); created = true; }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (created) {
-      let acquired = false;
+      let markerError;
       try {
         fs.writeFileSync(path.join(file, owner), '', { flag: 'wx', mode: 0o600 });
         // If this process paused after mkdir, recovery may have replaced the
         // empty directory. Only the sole marker owner may enter. Winners keep
         // their marker until release, so a delayed initializer cannot also win.
         const owners = fs.readdirSync(file);
-        acquired = owners.length === 1 && owners[0] === owner;
-        if (acquired) return () => removeLockOwner(file, owner);
+        if (owners.length === 1 && owners[0] === owner) return () => removeLockOwner(file, owner);
       } catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      } finally {
-        if (!acquired) {
-          removeLockOwner(file, owner);
-          removeEmptyLock(file);
-        }
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) markerError = error;
       }
+      try {
+        removeLockOwner(file, owner);
+        removeEmptyLock(file);
+      } catch (error) {
+        if (!markerError) throw error;
+      }
+      if (markerError) throw markerError;
     }
     reclaimSessionLock(file, staleMs);
     if (Date.now() - started >= timeoutMs) {
@@ -190,7 +257,10 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
 }
 
 function withSessionLock(sessionId, override, fn, options, scope = {}) {
-  const release = acquireSessionLock(sessionId, override, options, scope);
+  return whileLocked(acquireSessionLock(sessionId, override, options, scope), fn);
+}
+
+function whileLocked(release, fn) {
   try {
     return fn();
   } finally {
@@ -198,6 +268,35 @@ function withSessionLock(sessionId, override, fn, options, scope = {}) {
     // (or its original error); a leftover owner still blocks future writers.
     try { release(); } catch {}
   }
+}
+
+function systemTempRoot() {
+  const root = fs.realpathSync(os.tmpdir());
+  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
+  return root;
+}
+
+// All hook writes and runner claims share this lock. Its identity must match
+// older runners, even when parts of the private data path do not exist yet.
+function withCoordinationLock(sessionId, dataDir, callback) {
+  const root = systemTempRoot();
+  const requestedRoot = path.resolve(dataRoot(dataDir));
+  let existing = requestedRoot;
+  const missing = [];
+  let realRoot;
+  while (!realRoot) {
+    try { realRoot = fs.realpathSync(existing); }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) throw error;
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+  const canonicalDataRoot = path.resolve(realRoot, ...missing);
+  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
+  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
 }
 
 function updateSession(sessionId, override, update, scope = {}) {
@@ -208,17 +307,15 @@ function updateSession(sessionId, override, update, scope = {}) {
     if (error.code !== 'STS_LOCK_DAMAGED') throw error;
     return update(recoveryState({ code: error.code, message: error.message }));
   }
-  try {
-    const state = readState(sessionId, override, scope);
+  return whileLocked(release, () => {
+    // The projected child ledger belongs to the parent. Never serialize the
+    // projection into a child's policy or approval file.
+    const state = readLocalState(sessionId, override, scope);
     const damaged = Boolean(state.storageError);
     const result = update(state);
     if (!damaged) writeState(sessionId, state, override, scope);
     return result;
-  } finally {
-    // Cleanup cannot undo a completed critical section. Preserve its result
-    // (or its original error); a leftover owner still blocks future writers.
-    try { release(); } catch {}
-  }
+  });
 }
 
 function childStatePath(sessionId, agentId, override) {
@@ -235,14 +332,22 @@ function removeChildState(sessionId, agentId, override) {
 module.exports = {
   updateSession,
   acquireSessionLock,
+  approvalTempRoot,
+  childDelegation,
   childStatePath,
   dataRoot,
   freshState,
+  hasDelegationHistory,
+  legacyChildDelegations,
   recoveryState,
+  readApprovalFacts,
+  readLocalState,
   readState,
   removeChildState,
   sessionKey,
   statePath,
+  systemTempRoot,
+  withCoordinationLock,
   withSessionLock,
   writeState
 };

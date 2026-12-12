@@ -11,6 +11,39 @@ const EVENT_KINDS = new Set([
   'session.end'
 ]);
 const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']);
+// The live decision can mention private paths or a command. History uses
+// only these descriptions, derived from the code retained in the log.
+const DECISION_REASONS = Object.freeze({
+  SESSION_STATE_UNAVAILABLE: 'The Guard could not confirm or save the session state.',
+  APPROVED_LAUNCHER_UNAVAILABLE: 'The Guard could not verify the launcher for the approved operation.',
+  APPROVAL_QUESTION_INVALID: 'The approval question could not be matched to a pending operation.',
+  STS_LOCK_DAMAGED: 'The session lock was damaged.',
+  RECOVERY_READ_ONLY: 'The Guard allowed a read during recovery.',
+  STATE_DAMAGED: 'The saved contract was damaged and recovery allowed only reads.',
+  CONTROL_INACTIVE: 'The session had no active enforcing contract.',
+  INVALID_DIRECTIVE: 'The active directive needed correction before delegation.',
+  LIFECYCLE_PROTOCOL_REQUIRED: 'The host could not establish whether the action respects the agent limit.',
+  MODE_FORBIDS_MUTATION: 'The task mode allowed only read-only work.',
+  MUTABILITY_UNPROVEN: 'The Guard could not confirm that the action was read-only.',
+  HASH_NOT_AUTHORIZED: 'The contract did not authorize hashing.',
+  HYPOTHETICAL_UNREACHABLE: 'The proposed hardening had no supported reachable input.',
+  WRITE_PATH_UNPROVEN: 'The Guard could not confirm that all targets were within the allowed files.',
+  PATH_OUTSIDE_CONTRACT: 'At least one target was outside the allowed files.',
+  DEPENDENCY_NOT_AUTHORIZED: 'The contract did not authorize the dependency change.',
+  UNBOUNDED_DELEGATION: 'The number of delegated tasks had no proven bound.',
+  DUPLICATE_ACTION_ID: 'The host reused an accepted action identifier.',
+  DELEGATION_STATE_UNPROVEN: 'Earlier delegated work had no confirmed bound.',
+  DELEGATION_LIFECYCLE_UNPROVEN: 'The host could restart a worker without identifying its completion.',
+  AGENT_BUDGET_EXHAUSTED: 'The requested work would exceed the remaining agent capacity.',
+  UNAPPROVED_SCOPE_EXPANSION: 'The proposed expansion lacked authorization.',
+  WITHIN_CONTRACT: 'The action was within the active contract.'
+});
+const REASONS = Object.freeze(Object.fromEntries(Object.keys(DECISION_REASONS).map(code => [code, code])));
+
+function isDecisionReason(value) {
+  return typeof value === 'string' && Object.hasOwn(REASONS, value);
+}
+
 const SHELL_ANALYSIS_REASONS = Object.freeze({
   shell_syntax_unproven: 'This shell syntax cannot be confirmed as a static read.',
   shell_command_unproven: 'This program is not a supported read-only command.',
@@ -51,6 +84,14 @@ function assertControlEvent(event) {
   }
   nonEmptyString(event.sessionId, 'sessionId');
 
+  if (event.runKey !== undefined) {
+    nonEmptyString(event.runKey, 'runKey');
+    if (!['subagent.start', 'subagent.stop'].includes(event.kind)
+        && !(event.kind === 'action.after' && event.action?.lifecycle === 'running')) {
+      throw new TypeError('ControlEvent runKey requires an observed start, stop or launch.');
+    }
+  }
+
   if (event.agent !== undefined && event.agent !== null) {
     if (!event.agent || typeof event.agent !== 'object' || Array.isArray(event.agent)) {
       throw new TypeError('ControlEvent agent must be an object when provided.');
@@ -64,6 +105,10 @@ function assertControlEvent(event) {
 
   if (event.kind === 'prompt.submit' && typeof event.prompt !== 'string') {
     throw new TypeError('ControlEvent prompt.submit requires a string prompt.');
+  }
+  if (event.userTurnKey !== undefined && (event.kind !== 'prompt.submit'
+      || typeof event.userTurnKey !== 'string' || !/^[0-9a-f]{64}$/.test(event.userTurnKey))) {
+    throw new TypeError('ControlEvent userTurnKey requires a prompt turn digest.');
   }
   if (event.kind === 'action.before') {
     if (!event.action || typeof event.action !== 'object') {
@@ -129,6 +174,9 @@ function assertControlEvent(event) {
 }
 
 module.exports = {
+  DECISION_REASONS,
+  REASONS,
+  isDecisionReason,
   SHELL_ANALYSIS_REASONS,
   isShellAnalysisReason,
   EVENT_KINDS,

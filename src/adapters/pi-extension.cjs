@@ -7,11 +7,12 @@ const {
   handlePiSessionEnd,
   isPiControlInput
 } = require('./pi-hooks.cjs');
+const { submissionId, promptContexts } = require('../extension-prompt.cjs');
 
 const MAX_PENDING_TOOL_CONTEXTS = 1024;
 
 function registerPiExtension(pi, options = {}) {
-  const pendingPromptContext = new Map();
+  const pendingPromptContext = promptContexts();
   const pendingToolContext = new Map();
 
   function sessionContext(ctx) {
@@ -38,14 +39,21 @@ function registerPiExtension(pi, options = {}) {
     if (event.source === 'extension') return { action: 'continue' };
     try {
       const context = sessionContext(ctx);
-      if (event.streamingBehavior) {
+      const idle = ctx.isIdle?.();
+      if (event.streamingBehavior || idle === false) {
         if (!isPiControlInput(event.text, context, options)) return { action: 'continue' };
         notify(ctx, 'Stop That Shit contract changes are not applied mid-turn. Submit the instruction again after Pi is idle.');
         return { action: 'handled' };
       }
 
-      pendingPromptContext.delete(context.sessionId);
+      // The sample subagent invokes Pi in JSON mode. Only the root TUI
+      // and the native RPC input route identify user submissions.
+      if (idle === true && (ctx.mode === 'tui' && event.source === 'interactive'
+          || ctx.mode === 'rpc' && event.source === 'rpc')) {
+        context.userMessageId = submissionId(event);
+      }
       const result = handlePiPrompt(event, context, options);
+      pendingPromptContext.save(context.sessionId, result);
       if (result && result.kind === 'prompt-error') {
         const message = `Stop That Shit directive rejected (${result.error.code}): ${result.message} `
           + 'The previous contract is unchanged. Submit a corrected instruction.';
@@ -57,9 +65,6 @@ function registerPiExtension(pi, options = {}) {
         }
         return { action: 'handled' };
       }
-      if (result && result.kind === 'context') {
-        pendingPromptContext.set(context.sessionId, result.text);
-      }
       return { action: 'continue' };
     } catch {
       notify(ctx, 'Stop That Shit failed open while processing input.');
@@ -70,8 +75,7 @@ function registerPiExtension(pi, options = {}) {
   pi.on('before_agent_start', (_event, ctx) => {
     try {
       const sessionId = ctx.sessionManager.getSessionId();
-      const text = pendingPromptContext.get(sessionId);
-      pendingPromptContext.delete(sessionId);
+      const text = pendingPromptContext.take(sessionId);
       if (!text) return;
       return {
         message: {

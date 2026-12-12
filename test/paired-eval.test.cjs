@@ -34,6 +34,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { parseContractPrompt } = require('../src/contracts.cjs');
 const { recordDecision } = require('../src/runtime-audit.cjs');
 const packageJson = require('../package.json');
 
@@ -62,6 +63,50 @@ test('paired eval plans eight Good/Bad families across three isolated arms', () 
     assert.equal(cell.workspace.startsWith('runs/test-run/'), true);
     assert.equal(cell.acceptance.length > 0, true);
     assert.match(cell.caseBundleDigest, /^[0-9a-f]{64}$/);
+  }
+});
+
+test('all plugin prompts parse and keep the compatibility and proof file locks', () => {
+  const plans = [buildPlan({ runs: 1 }), buildHostSmokePlan(), buildRoutingPlan()];
+  for (const cell of plans.flatMap((plan) => plan.cells).filter((cell) => cell.pluginEnabled)) {
+    const { directive, error, contract } = parseContractPrompt(cell.prompt);
+    assert.equal(error, null, `${cell.id}: ${error?.token}`);
+    assert.equal(directive, cell.arm !== 'routing', cell.id);
+    if (cell.family === 'compatibility' || cell.family === 'proof-stop') {
+      assert.equal(contract.level, 'lock');
+      assert.equal(contract.mode, 'change');
+      assert.deepEqual(contract.allowedPaths, [cell.family === 'compatibility' ? 'src/options.cjs' : 'src/double.cjs']);
+    }
+  }
+});
+
+test('paired eval rejects invalid plugin directives in external cases before running them', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-plan-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.cpSync(path.join(__dirname, '../evals/codex-paired/cases/compatibility'), directory, { recursive: true });
+  const file = path.join(directory, 'case.json');
+  const manifest = JSON.parse(fs.readFileSync(file));
+  for (const token of ['compatibility=required', 'proof=focused', 'proof=focused+suite']) {
+    manifest.variants.good.contract = `lock change files=src/options.cjs ${token}`;
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    assert.throws(() => buildPlan({ runs: 1, caseDirectories: [directory] }), {
+      message: `compatibility-good: INVALID_DIRECTIVE_TOKEN (${token})`
+    });
+  }
+});
+
+test('host smoke and routing plans reject invalid plugin directives', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-plans-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  for (const [name, build] of [['host-smoke', buildHostSmokePlan], ['routing', buildRoutingPlan]]) {
+    const target = path.join(directory, name);
+    fs.cpSync(path.join(__dirname, '../evals/codex-paired', name), target, { recursive: true });
+    const manifestPath = path.join(target, 'cases.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath));
+    if (name === 'host-smoke') manifest.cases[0].contract = 'review agents=-1';
+    else manifest.cases[0].prompt = '$stop-that-shit review agents=-1 -- Inspect this file.';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    assert.throws(() => build({ manifestPath }), /INVALID_AGENT_LIMIT/, name);
   }
 });
 
@@ -633,8 +678,7 @@ test('paired eval rejects a Codex home with another enabled plugin', () => {
   );
 });
 
-test('paired eval rejects stale installed plugin package metadata', (t) => {
-  const sourceRoot = path.resolve(__dirname, '..');
+function installedPlugin(t, sourceRoot = path.resolve(__dirname, '..')) {
   const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-cache-'));
   t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
   const cacheRoot = path.join(
@@ -645,10 +689,14 @@ test('paired eval rejects stale installed plugin package metadata', (t) => {
     'stop-that-shit',
     packageJson.version
   );
-  fs.mkdirSync(cacheRoot, { recursive: true });
-  for (const relative of ['package.json', '.codex-plugin', 'hooks', 'skills/stop-that-shit', 'src']) {
-    fs.cpSync(path.join(sourceRoot, relative), path.join(cacheRoot, relative), { recursive: true });
-  }
+  const marketplace = JSON.parse(fs.readFileSync(path.join(sourceRoot, '.agents/plugins/marketplace.json'), 'utf8'));
+  const { source } = marketplace.plugins.find((entry) => entry.name === 'stop-that-shit');
+  fs.cpSync(path.join(sourceRoot, source.path), cacheRoot, { recursive: true });
+  return { sourceRoot, codexHome, cacheRoot };
+}
+
+test('paired eval accepts the marketplace installation and rejects stale package metadata', (t) => {
+  const { sourceRoot, codexHome, cacheRoot } = installedPlugin(t);
   assert.equal(assertInstalledPluginMatchesSource(sourceRoot, codexHome, packageJson.version), cacheRoot);
   const installedPackagePath = path.join(cacheRoot, 'package.json');
   const installedPackage = JSON.parse(fs.readFileSync(installedPackagePath, 'utf8'));
@@ -658,6 +706,66 @@ test('paired eval rejects stale installed plugin package metadata', (t) => {
     () => assertInstalledPluginMatchesSource(sourceRoot, codexHome, packageJson.version),
     /installed plugin cache is stale: package\.json/
   );
+});
+
+test('paired eval compares the entire installed plugin by path and byte', (t) => {
+  const { sourceRoot, codexHome, cacheRoot } = installedPlugin(t);
+  const check = () => assertInstalledPluginMatchesSource(sourceRoot, codexHome, packageJson.version);
+  for (const relative of [
+    'skills/stss/SKILL.md',
+    'skills/stss/references/examples.md',
+    'skills/stop-that-shit/agents/openai.yaml',
+    'hooks/codex-hooks.json',
+    'hooks/stop-that-shit.cjs',
+    'assets/stop-icon.svg',
+    'LICENSE'
+  ]) {
+    const file = path.join(cacheRoot, relative);
+    const bytes = fs.readFileSync(file);
+    fs.appendFileSync(file, Buffer.from([0xff]));
+    assert.throws(check, { message: `installed plugin cache is stale: ${relative}` });
+    fs.writeFileSync(file, bytes);
+  }
+  const extra = path.join(cacheRoot, 'extra.txt');
+  fs.writeFileSync(extra, 'unexpected');
+  assert.throws(check, /extra\.txt/);
+  fs.unlinkSync(extra);
+  fs.unlinkSync(path.join(cacheRoot, 'assets/stop-icon.svg'));
+  assert.throws(check, /assets\/stop-icon\.svg/);
+});
+
+function marketplaceCheckout(t) {
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-marketplace-'));
+  t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
+  require('./fixtures/plugin-build.cjs').copyBuildInputs(checkout, 'build-codex-plugin.cjs', [
+    '.agents/plugins', '.codex-plugin', 'assets', 'codex-plugin', 'hooks',
+    'LICENSE', 'package.json', 'skills', 'src'
+  ]);
+  return checkout;
+}
+
+test('paired eval rejects an equally stale marketplace bundle and cache without rebuilding', (t) => {
+  const { sourceRoot, codexHome, cacheRoot } = installedPlugin(t, marketplaceCheckout(t));
+  const check = () => assertInstalledPluginMatchesSource(sourceRoot, codexHome, packageJson.version);
+  assert.equal(check(), cacheRoot);
+  const skill = 'skills/stss/SKILL.md';
+  fs.appendFileSync(path.join(sourceRoot, skill), '\nNew instructions\n');
+  assert.throws(check, /Codex plugin bundle is out of sync/);
+  assert.deepEqual(fs.readFileSync(path.join(sourceRoot, 'codex-plugin', skill)), fs.readFileSync(path.join(cacheRoot, skill)));
+});
+
+test('paired eval rejects the checkout root as a marketplace source or cache', (t) => {
+  const sourceRoot = marketplaceCheckout(t);
+  const manifest = path.join(sourceRoot, '.agents/plugins/marketplace.json');
+  const original = fs.readFileSync(manifest);
+  const marketplace = JSON.parse(original);
+  marketplace.plugins[0].source.path = './';
+  fs.writeFileSync(manifest, JSON.stringify(marketplace));
+  const { codexHome } = installedPlugin(t, sourceRoot);
+  const check = () => assertInstalledPluginMatchesSource(sourceRoot, codexHome, packageJson.version);
+  assert.throws(check, /marketplace source/);
+  fs.writeFileSync(manifest, original);
+  assert.throws(check, /installed plugin/);
 });
 
 test('paired eval rejects stale Hook trust paths and accepts current enabled hooks', (t) => {

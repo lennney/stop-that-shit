@@ -3,12 +3,16 @@
 const {
   defaultContract, normalizeContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES
 } = require('./contracts.cjs');
+const { isLiveApproval } = require('./approval-record.cjs');
 
-const CURRENT_SCHEMA_VERSION = 4;
+// A complete delegation ledger became mandatory in v4. A normal session
+// stays there until a root user starts a new task.
+const LEDGER_VERSION = 4;
+const TASK_VERSION = 5;
 
 function freshState() {
   return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
+    schemaVersion: LEDGER_VERSION,
     contract: defaultContract(),
     delegation: {
       reservations: {},
@@ -82,7 +86,7 @@ function normalizeDelegation(value) {
   };
 }
 
-function normalizeState(parsed) {
+function normalizeState(parsed, facts) {
   const source = parsed && typeof parsed === 'object' ? parsed : {};
   const legacyContract = source.contract && typeof source.contract === 'object' ? source.contract : {};
   const contract = normalizeContract(legacyContract);
@@ -92,7 +96,8 @@ function normalizeState(parsed) {
   if (source.delegationLifecycleUnproven === true) delegation.unresolved['legacy:unproven'] = 'legacy_history_unverified';
   // Older versions could erase running work or omit it from the ledger. Even
   // an empty persisted ledger cannot establish a clean execution history.
-  if (source.schemaVersion === undefined || source.schemaVersion < CURRENT_SCHEMA_VERSION) {
+  const legacy = source.schemaVersion === undefined || source.schemaVersion < LEDGER_VERSION;
+  if (legacy) {
     delegation.unresolved['legacy:history'] = 'legacy_history_unverified';
   }
   const directiveWarning = source.directiveWarning && typeof source.directiveWarning === 'object'
@@ -114,17 +119,26 @@ function normalizeState(parsed) {
     && Object.prototype.hasOwnProperty.call(source.delegation, 'stoppedAgentIds')
     && Object.prototype.hasOwnProperty.call(source.delegation, 'acceptedActions')
     && !Object.prototype.hasOwnProperty.call(source.delegation, 'totalAgentsUsed');
-  const migrated = source.schemaVersion !== CURRENT_SCHEMA_VERSION
+  const migrated = legacy
     || !hasCurrentContract
     || !hasCurrentDelegation
     || directiveWarning === null && source.directiveWarning !== null
     || directiveError === null && source.directiveError !== null;
+  const live = isLiveApproval(source.actionApproval, facts);
   return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
+    schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.delegationByAgent ? {
+      delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)
+        .map(([key, value]) => [key, normalizeDelegation(value)])),
+      delegationPartitionCount: source.delegationPartitionCount
+    } : {}),
+    ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
+    ...(source.promptTurnKey ? { promptTurnKey: source.promptTurnKey } : {}),
+    ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
-    actionApproval: require('./action-approval.cjs').live(source.actionApproval) ? source.actionApproval : null,
-    expiredApprovalEventId: !require('./action-approval.cjs').live(source.actionApproval)
+    actionApproval: live ? source.actionApproval : null,
+    expiredApprovalEventId: !live
       && /^evt_[0-9a-f-]{36}$/.test(source.actionApproval?.eventId || '') ? source.actionApproval.eventId
       : /^evt_[0-9a-f-]{36}$/.test(source.expiredApprovalEventId || '') ? source.expiredApprovalEventId : null,
     directiveWarning,
@@ -134,6 +148,8 @@ function normalizeState(parsed) {
 }
 
 function validStoredContract(contract, schemaVersion) {
+  if (schemaVersion === TASK_VERSION && !Object.hasOwn(contract, 'taskId')) return false;
+  const strict = schemaVersion >= LEDGER_VERSION;
   const checks = {
     mode: value => value === 'unconfirmed' || MODES.has(value),
     level: value => LEVELS.has(value),
@@ -143,7 +159,7 @@ function validStoredContract(contract, schemaVersion) {
     allowedPaths: value => value === null || Array.isArray(value) && value.every(item => typeof item === 'string')
   };
   return Object.entries(checks).every(([key, check]) =>
-    !Object.hasOwn(contract, key) && schemaVersion !== CURRENT_SCHEMA_VERSION || check(contract[key]));
+    !strict && !Object.hasOwn(contract, key) || check(contract[key]));
 }
 
 function validStoredDelegation(value) {
@@ -166,16 +182,46 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
-function decodeState(parsed) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-      || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
-        || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
-      || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
-      || !validStoredContract(parsed.contract, parsed.schemaVersion)
-      || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
-    throw new SyntaxError('Invalid control state structure');
-  }
-  return normalizeState(parsed);
+// The count guards against a dropped ledger or a missing map. It is never
+// used as capacity. Earlier roots have neither field until a successful reset.
+function validPartitions(state) {
+  const { delegationByAgent, delegationPartitionCount } = state;
+  if (delegationByAgent === undefined && delegationPartitionCount === undefined) return true;
+  return state.schemaVersion === TASK_VERSION && delegationByAgent
+    && typeof delegationByAgent === 'object' && !Array.isArray(delegationByAgent)
+    && Object.keys(delegationByAgent).length === delegationPartitionCount
+    && Object.entries(delegationByAgent).every(([key, ledger]) =>
+      /^[0-9a-f]{24}$/.test(key) && validStoredDelegation(ledger));
 }
 
-module.exports = { decodeState, freshState, recoveryState };
+function validDigest(key) {
+  return typeof key === 'string' && /^[0-9a-f]{64}$/.test(key);
+}
+
+function validPromptReceipts(receipts) {
+  return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
+    && receipts.every(validDigest);
+}
+
+function validSwitchReceipts(receipts) {
+  return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
+    && Object.entries(receipts).every(([key, outcome]) => validDigest(key)
+      && (outcome === 'started' || outcome === 'refused'));
+}
+
+function decodeState(parsed, facts = {}) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
+        || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
+      || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
+      || !validStoredContract(parsed.contract, parsed.schemaVersion)
+      || !validPartitions(parsed)
+      || parsed.promptTurnKey !== undefined && !validDigest(parsed.promptTurnKey)
+      || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
+      || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
+    throw new SyntaxError('Invalid control state structure');
+  }
+  return normalizeState(parsed, facts);
+}
+
+module.exports = { TASK_VERSION, decodeState, freshState, recoveryState };

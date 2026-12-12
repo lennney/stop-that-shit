@@ -17,10 +17,11 @@ function workspace(t) {
   return { dataDir };
 }
 
+let nextTurn = 0;
 function prompt(session, text) {
   return {
     session_id: session,
-    turn_id: 'turn-1',
+    turn_id: 'turn-' + ++nextTurn,
     hook_event_name: 'UserPromptSubmit',
     prompt: text
   };

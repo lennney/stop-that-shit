@@ -1,13 +1,14 @@
 import { createRequire } from 'node:module';
 import { Effect, Semaphore, Stream } from 'effect';
 import { Tool } from '@opencode/schema/tool';
-import { allowsHostPromotion, directiveErrorText, resolveDataDir } from './runtime.mjs';
+import { directiveErrorText, resolveDataDir, shouldCheckEditPermission } from './runtime.mjs';
 
 const require = createRequire(import.meta.url);
 const { handleOpenCodeMessage, handleOpenCodeSessionEnd, toSubagentStopEvent } = require('../src/adapters/opencode-hooks.cjs');
 const { toV2ActionEvent, toV2ActionAfterEvent } = require('../src/adapters/opencode-v2-hooks.cjs');
-const { contractContext, handleControlEvent, runtimeCommand } = require('../src/controller.cjs');
-const { readState, updateSession } = require('../src/state.cjs');
+const { contractContext, runtimeCommand } = require('../src/control-format.cjs');
+const { handleControlEvent } = require('../src/controller.cjs');
+const { readState } = require('../src/state.cjs');
 
 export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
   const dataDir = resolveDataDir(ctx.options);
@@ -18,18 +19,21 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
 
   const resolveSession = (sessionID) => Effect.gen(function* () {
     const session = yield* ctx.session.get({ sessionID });
+    if (session?.id !== sessionID) return yield* Effect.die(new Error('OpenCode session identity unavailable'));
     let root = session;
     const seen = new Set();
     while (root.parentID) {
       if (seen.has(root.id)) return yield* Effect.die(new Error('OpenCode session ancestry contains a cycle'));
       seen.add(root.id);
-      root = yield* ctx.session.get({ sessionID: root.parentID });
+      const parentID = root.parentID;
+      root = yield* ctx.session.get({ sessionID: parentID });
+      if (root?.id !== parentID) return yield* Effect.die(new Error('OpenCode parent identity unavailable'));
     }
     roots.set(session.id, root.id);
     return { session, root };
   });
 
-  const prepare = (sessionID, consumeReply = false) => Effect.gen(function* () {
+  const prepare = (sessionID, contextEvent) => Effect.gen(function* () {
     const initial = yield* resolveSession(sessionID);
     if (!gates.has(initial.root.id)) gates.set(initial.root.id, Semaphore.makeUnsafe(1));
     return yield* Semaphore.withPermit(gates.get(initial.root.id))(Effect.gen(function* () {
@@ -37,57 +41,65 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
       const { session, root } = yield* resolveSession(sessionID);
       const key = `prompts:${root.id}`;
       const handled = new Set((yield* ctx.storage.get(key)) ?? []);
+      const replyKey = `reply:${root.id}`;
+      const saved = yield* ctx.storage.get(replyKey);
+      // Older installations stored one string. Keep those pending replies,
+      // and bind new replies to their message before advancing the checkpoint.
+      const replies = typeof saved === 'string' ? [{ text: saved }] : [...(saved ?? [])];
       const history = yield* ctx.session.context({ sessionID: root.id });
       // context contains delivered messages; prompt hooks also see queued or
       // rejected submissions, which must not change the active contract.
-      const users = history.filter((message) => message.type === 'user');
+      const users = history.filter(message => message?.type === 'user' && !message.synthetic && !message.ignored
+        && typeof message.id === 'string' && message.id.trim() && typeof message.text === 'string'
+        && (message.sessionID === undefined || message.sessionID === root.id));
       // IDs identify messages, not delivery order. A queued message can arrive
       // after newer IDs, including after compaction removes earlier context.
-      const fresh = users.filter((message) => !handled.has(message.id));
-      for (const message of fresh) {
+      for (const message of users) {
+        if (handled.has(message.id)) continue;
+        if (replies.some(item => item.id === message.id)) {
+          handled.add(message.id);
+          yield* ctx.storage.set(key, [...handled]);
+          continue;
+        }
+        let promoteReview = false;
+        if (message === users.at(-1) && root.agent && shouldCheckEditPermission(root.id, message.text, dataDir)) {
+          const agent = yield* ctx.agent.get({ agentID: root.agent, location: { directory: root.location.directory } });
+          const permissions = [...agent.data.permissions, ...(root.permissions ?? [])];
+          const edit = permissions.filter((rule) => ['*', 'edit'].includes(rule.action) && rule.resource === '*').at(-1);
+          promoteReview = Boolean(edit && edit.effect !== 'deny');
+        }
         const response = handleOpenCodeMessage(
           { sessionID: root.id, messageID: message.id, agent: root.agent,
             model: root.model && { providerID: root.model.providerID, modelID: root.model.id } },
           { parts: [{ type: 'text', text: message.text }] },
-          { directory: root.location.directory }, { dataDir },
+          { directory: root.location.directory, promoteReview, userMessageId: message.id }, { dataDir },
         );
-        if (runtimeCommand(message.text) && response?.kind === 'context') {
-          yield* ctx.storage.set(`reply:${root.id}`, response.text);
-        }
-        const state = readState(root.id, dataDir);
-        if (message === users.at(-1) && root.agent && allowsHostPromotion(message.text, state.contract)
-            && state.contract.mode === 'review' && !state.directiveError) {
-          const agent = yield* ctx.agent.get({ agentID: root.agent, location: { directory: root.location.directory } });
-          const permissions = [...agent.data.permissions, ...(root.permissions ?? [])];
-          const edit = permissions.filter((rule) => ['*', 'edit'].includes(rule.action) && rule.resource === '*').at(-1);
-          if (edit && edit.effect !== 'deny') {
-            updateSession(root.id, dataDir, (latest) => {
-              if (latest.contract.mode === 'review' && !latest.directiveError
-                  && allowsHostPromotion(message.text, latest.contract)) {
-                latest.contract = { ...latest.contract, mode: 'change', source: 'host' };
-              }
-            });
-          }
+        const reply = response?.query || runtimeCommand(message.text) ? response?.text : response?.notice;
+        if (reply) {
+          replies.push({ id: message.id, text: reply });
+          yield* ctx.storage.set(replyKey, replies);
         }
         handled.add(message.id);
         yield* ctx.storage.set(key, [...handled]);
       }
-      let reply;
-      if (consumeReply && sessionID === root.id) {
-        reply = yield* ctx.storage.get(`reply:${root.id}`);
-        if (reply !== undefined) yield* ctx.storage.remove(`reply:${root.id}`);
+      const state = readState(root.id, dataDir);
+      if (contextEvent) {
+        const deliver = sessionID === root.id && replies.length > 0;
+        const text = [
+          state.directiveError && directiveErrorText(state.directiveError),
+          deliver && replies.map(item => item.text).join('\n'),
+          contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError)
+        ].filter(Boolean).join('\n');
+        // Acknowledge only after the root context accepted the entire batch.
+        // The same permit prevents a concurrent hook from adding replies in between.
+        contextEvent.system.push({ type: 'text', text: `Stop That Shit context:\n${text}` });
+        if (deliver) yield* ctx.storage.remove(replyKey);
       }
-      return { session, root, reply, state: readState(root.id, dataDir) };
+      return { session, root, state };
     }));
   });
 
-  yield* ctx.session.hook('context', (event) => Effect.gen(function* () {
-    const current = yield* prepare(event.sessionID, true);
-    const text = [current.reply, contractContext(current.state.contract, current.state.delegation,
-      'active', current.state.directiveWarning, current.state.storageError)].filter(Boolean).join('\n');
-    event.system.push({ type: 'text', text: `Stop That Shit context:\n${current.state.directiveError
-      ? directiveErrorText(current.state.directiveError) + '\n' : ''}${text}` });
-  }));
+  yield* ctx.session.hook('context', event => Effect.asVoid(prepare(event.sessionID, event)));
 
   yield* ctx.tool.hook('execute.before', (event) => Effect.gen(function* () {
     const current = yield* prepare(event.sessionID);

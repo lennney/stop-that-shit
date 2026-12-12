@@ -49,3 +49,7 @@ jobs:
         env:
           STS_OPENCODE_V1_BIN: ${{ runner.temp }}/sts-opencode-v1/package/bin/opencode
           STS_OPENCODE_V2_BIN: ${{ runner.temp }}/sts-opencode-v2/package/bin/opencode
+      - name: Check the V1 global plugin installation separately
+        run: npm run test:hosts -- --global-v1
+        env:
+          STS_OPENCODE_V1_BIN: ${{ runner.temp }}/sts-opencode-v1/package/bin/opencode

@@ -20,9 +20,82 @@ function host(t, dataDir, sessionId, file, flag) {
     sessionManager: { getSessionId: () => sessionId, getSessionFile: () => file } };
   registerOmpExtension(api, { dataDir });
   return { api, ctx, messages, emit: (name, event = {}) => handlers.get(name)?.(event, ctx),
-    command: args => commands.get('sts').handler(args, ctx),
+    command: (args, dispatch = { ...ctx }) => commands.get('sts').handler(args, dispatch),
     lifecycle: event => listeners.get('task:subagent:lifecycle')?.(event) };
 }
+
+test('OMP identifies native interactive inputs and idle RPC commands independently of their text', t => {
+  const dataDir = workspace(t);
+  const root = host(t, dataDir, 'omp-switch', '/sessions/omp-switch.jsonl', 'new change');
+  const state = () => require('../src/state.cjs').readState('omp-switch', dataDir);
+  root.emit('session_start');
+  assert.equal(state().contract.taskId, undefined);
+  root.ctx.mode = 'tui';
+  const prompt = { source: 'interactive', text: '$stop-that-shit new review' };
+  const deliver = input => {
+    root.emit('input', input);
+    return root.emit('before_agent_start').message.content;
+  };
+  assert.match(deliver(prompt), /Started a new task/);
+  const first = state().contract.taskId;
+  assert.match(deliver(prompt), /already started/);
+  assert.equal(state().contract.taskId, first);
+  assert.match(deliver({ ...prompt }), /Started a new task/);
+  assert.notEqual(state().contract.taskId, first);
+  root.emit('input', { source: 'extension', text: '$stop-that-shit new change' });
+  assert.equal(state().contract.mode, 'review');
+  root.ctx.mode = 'rpc';
+  const dispatch = { ...root.ctx };
+  root.command('new change', dispatch);
+  assert.match(root.messages.at(-1).content, /Started a new task/);
+  const changed = state().contract.taskId;
+  root.command('new change', dispatch);
+  assert.match(root.messages.at(-1).content, /already started/);
+  assert.equal(state().contract.taskId, changed);
+  root.command('new change');
+  assert.notEqual(state().contract.taskId, changed);
+  root.command('new review', { ...root.ctx, isIdle: () => false });
+  assert.equal(state().contract.mode, 'change');
+  assert.equal(Object.keys(state().switchReceipts).length, 4);
+});
+
+test('OMP preserves both query answers and a refused command cannot take effect after join', t => {
+  const dataDir = workspace(t);
+  const root = host(t, dataDir, 'omp-history', '/sessions/omp-history.jsonl');
+  root.ctx.mode = 'rpc';
+  root.command('new change agents=1');
+  const task = { type: 'tool_call', toolName: 'task', toolCallId: 'worker', input: { task: 'inspect' } };
+  assert.equal(root.emit('tool_call', task), undefined);
+  const request = { ...root.ctx };
+  root.command('new review', request);
+  assert.match(root.messages.at(-1).content, /existing permissions remain in effect/);
+  root.emit('tool_result', { ...task, type: 'tool_result', isError: false, content: [], details: { results: [{}] } });
+  root.command('new review', request);
+  assert.match(root.messages.at(-1).content, /previously refused/);
+  const write = { toolName: 'write', toolCallId: 'w', input: { path: 'a', content: 'x' } };
+  assert.equal(root.emit('tool_call', write), undefined);
+  root.command('new review');
+  assert.equal(root.emit('tool_call', write).block, true);
+  const file = require('../src/state.cjs').statePath('omp-history', dataDir);
+  const before = fs.readFileSync(file);
+  root.ctx.mode = 'tui';
+  for (const order of [['timeline', 'explain latest'], ['explain latest', 'timeline']]) {
+    for (const query of order) root.emit('input', { source: 'interactive', text: '$stop-that-shit ' + query });
+    const response = root.emit('before_agent_start').message.content;
+    assert.match(response, /Stop That Shit timeline/);
+    assert.match(response, /latest Guard intervention/);
+    assert.equal(response.indexOf('Stop That Shit timeline') < response.indexOf('latest Guard intervention'), order[0] === 'timeline');
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  require('../src/state.cjs').updateSession('omp-history', dataDir, s => {
+    s.delegation.unresolved.work = 'uncertain';
+  });
+  for (const text of ['new change', 'timeline', 'explain latest']) {
+    root.emit('input', { source: 'interactive', text: '$stop-that-shit ' + text });
+  }
+  const mixed = root.emit('before_agent_start').message.content;
+  assert.match(mixed, /mode=review[\s\S]+Could not start a new task[\s\S]+Stop That Shit timeline[\s\S]+latest Guard intervention/);
+});
 
 test('OMP rejects malformed root input and returns query feedback through the native turn', t => {
   const root = host(t, workspace(t), 'root', '/sessions/root-query.jsonl', 'review -- inspect');

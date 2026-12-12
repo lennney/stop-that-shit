@@ -3,44 +3,50 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const packageJson = require('../package.json');
-const { PROTOCOL_VERSION, isShellAnalysisReason } = require('./control-protocol.cjs');
+const pluginVersion = require('../package.json').version;
+const { REASONS, DECISION_REASONS, PROTOCOL_VERSION, MUTABILITIES, isDecisionReason, isShellAnalysisReason } = require('./control-protocol.cjs');
+const { controlState, defaultContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 const { readAnnotations } = require('./runtime-annotations.cjs');
 const { appendJsonl, scanJsonl, runtimeRoot } = require('./runtime-storage.cjs');
 const { sessionKey } = require('./state.cjs');
+const { contractTransition, hostFamily, readTransition } = require('./contract-transition.cjs');
 
-function controlState(contract) {
-  if (contract.level === 'off') return 'off';
-  return contract.level === 'watch' ? 'observing' : 'armed';
-}
+const defaults = defaultContract();
 
 function eventPath(sessionId, options) {
   return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
-}
-
-function recordModeChange(event, previousMode, contract, options = {}) {
-  // Separate from decision events so existing runtime readers retain their schema.
-  // Never persist prompts or host-provided free text.
-  const record = {
-    schemaVersion: 1,
-    occurredAt: new Date().toISOString(),
-    previousMode,
-    nextMode: contract.mode,
-    source: contract.source,
-    eventKind: 'prompt.submit',
-    hostFamily: ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent'].includes(event.host?.family) ? event.host.family : 'other'
-  };
-  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
 }
 
 function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
 
+function recordTransition(event, transition, options = {}) {
+  const { occurredAt, previousMode, nextMode, source, changes, newTask } = transition;
+  const agentId = runtimeAgent(event);
+  const record = {
+    schemaVersion: 2, occurredAt, previousMode, nextMode, source, changes, newTask,
+    eventKind: 'prompt.submit', hostFamily: hostFamily(event),
+    ...(agentId ? { agentKey: sessionKey(agentId) } : {})
+  };
+  const checked = readTransition(record);
+  if (!checked) throw new TypeError('Invalid contract transition');
+  record.changes = checked.changes;
+  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', sessionKey(event.sessionId) + '.jsonl'), record);
+}
+
 function agentEventPath(sessionId, agentKey, options) {
   return path.join(runtimeRoot(options), 'children',
     sessionKey(sessionId), `${agentKey}.jsonl`);
+}
+
+function approvalLink(approval) {
+  if (!approval || typeof approval.eventId !== 'string' || !/^evt_[0-9a-f-]{36}$/.test(approval.eventId)
+      || typeof approval.questionCallId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(approval.questionCallId)
+      || typeof approval.consumed !== 'boolean') return null;
+  const { eventId, questionCallId, consumed } = approval;
+  return { eventId, questionCallId, consumed };
 }
 
 function recordDecision(facts, options = {}) {
@@ -51,6 +57,7 @@ function recordDecision(facts, options = {}) {
 
   const action = facts.action || {};
   const decision = facts.decision || {};
+  const approval = approvalLink(facts.approval);
   const activity = inspectDelegation(delegation);
   const event = {
     schemaVersion: 1,
@@ -58,7 +65,7 @@ function recordDecision(facts, options = {}) {
     occurredAt: (options.now ? options.now() : new Date()).toISOString(),
     sessionKey: sessionKey(facts.sessionId),
     policyRevision: {
-      pluginVersion: packageJson.version,
+      pluginVersion,
       controlVersion: PROTOCOL_VERSION
     },
     controlState: state,
@@ -74,20 +81,20 @@ function recordDecision(facts, options = {}) {
     },
     ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
     contract: {
-      mode: String(contract.mode || 'unconfirmed'),
-      level: String(contract.level || 'watch'),
-      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : Number.MAX_SAFE_INTEGER,
+      mode: String(contract.mode || defaults.mode),
+      level: String(contract.level || defaults.level),
+      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : defaults.agentBudget,
       reservedUpperBound: activity.reservedUpperBound,
       countUnproven: activity.unresolvedReasons.length > 0,
-      hashPolicy: String(contract.hashPolicy || 'deny'),
-      dependencyPolicy: String(contract.dependencyPolicy || 'ask'),
+      hashPolicy: String(contract.hashPolicy || defaults.hashPolicy),
+      dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
       allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
     },
-    ...(facts.approval ? { approval: facts.approval } : {}),
+    ...(approval ? { approval } : {}),
     decision: {
       policyOutcome: String(decision.outcome || 'allow'),
       family: decision.family || null,
-      reasonCode: String(decision.reasonCode || 'WITHIN_CONTRACT'),
+      reasonCode: String(decision.reasonCode || REASONS.WITHIN_CONTRACT),
       ...(typeof facts.storageErrorCode === 'string' && /^[A-Z][A-Z0-9_]*$/.test(facts.storageErrorCode)
         ? { storageErrorCode: facts.storageErrorCode } : {}),
       responseOutcome: String(facts.responseOutcome || 'none'),
@@ -105,10 +112,8 @@ function recordDecision(facts, options = {}) {
   }
 }
 
-function eventFiles(query, options) {
+function allEventFiles(options) {
   const root = runtimeRoot(options);
-  if (query.sessionId) return [eventPath(query.sessionId, options)];
-  if (query.sessionKey) return [path.join(root, `${query.sessionKey}.jsonl`)];
   const files = [];
   for (const directory of [root, path.join(root, 'children')]) {
     if (!fs.existsSync(directory)) continue;
@@ -126,19 +131,36 @@ function eventFiles(query, options) {
   return files.sort();
 }
 
-function childEventFiles(query, options) {
-  const agentId = query.agentId;
-  if (agentId) return [agentEventPath(query.sessionId, sessionKey(agentId), options)];
-  if (query.agentKey) return [agentEventPath(query.sessionId, query.agentKey, options)];
-  if (!query.sessionId) return [];
-  const directory = path.join(runtimeRoot(options), 'children', sessionKey(query.sessionId));
+const validKey = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
+
+function scopeKey(name, id, key) {
+  if (key !== undefined && id === undefined && validKey(key)) return key;
+  if (id !== undefined && key === undefined && typeof id === 'string' && id.trim()
+      && (name !== 'agent' || Buffer.byteLength(id) <= 4096)) return sessionKey(id);
+  throw new TypeError(`Provide the ${name} ID or a 24-character hexadecimal --${name}-key.`);
+}
+
+function historyScope(query) {
+  const key = scopeKey('session', query.sessionId, query.sessionKey);
+  const child = query.agentId !== undefined || query.agentKey !== undefined;
+  return { sessionKey: key, ...(child ? { agentKey: scopeKey('agent', query.agentId, query.agentKey) } : {}) };
+}
+
+function eventFiles(scope, options) {
+  if (!scope) return allEventFiles(options).map(file => ({ file }));
+  const root = runtimeRoot(options);
+  const directory = path.join(root, 'children', scope.sessionKey);
+  if (scope.agentKey) return [{ file: path.join(directory, scope.agentKey + '.jsonl'), agentKey: scope.agentKey }];
+  const files = [{ file: path.join(root, scope.sessionKey + '.jsonl') }];
   try {
-    return fs.readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-      .sort().map(name => path.join(directory, name));
+    for (const name of fs.readdirSync(directory).sort()) {
+      const agentKey = path.basename(name, '.jsonl');
+      if (name.endsWith('.jsonl') && validKey(agentKey)) files.push({ file: path.join(directory, name), agentKey });
+    }
   } catch (error) {
-    if (error && error.code === 'ENOENT') return [];
-    throw error;
+    if (error.code !== 'ENOENT') throw error;
   }
+  return files;
 }
 
 function summarize(events, annotations, damagedRecords) {
@@ -177,25 +199,35 @@ function isRuntimeEvent(event) {
     && typeof event.decision.responseOutcome === 'string';
 }
 
+function byInstant(left, right) {
+  return Date.parse(left.occurredAt) - Date.parse(right.occurredAt);
+}
+
+const interventions = new Set(['context_returned', 'permission_deny_returned', 'execution_denial_returned']);
+
 function readRuntime(query = {}, options = {}) {
   let events = [];
   let damagedRecords = 0;
-  const files = query.agentId || query.agentKey
-    ? childEventFiles(query, options)
-    : [...eventFiles(query, options), ...childEventFiles(query, options)];
-  for (const file of files) {
+  const scoped = query.sessionId !== undefined || query.sessionKey !== undefined
+    || query.agentId !== undefined || query.agentKey !== undefined;
+  const scope = scoped ? historyScope(query) : null;
+  for (const { file, agentKey } of eventFiles(scope, options)) {
     const parsed = scanJsonl(file, event => {
-      if (!isRuntimeEvent(event)) {
+      if (!isRuntimeEvent(event)
+          || (scope && event.sessionKey !== undefined && event.sessionKey !== scope.sessionKey)
+          || (scope && (agentKey ? event.agent?.agentKey !== agentKey : event.agent !== undefined))) {
         damagedRecords += 1;
         return;
       }
       // Retain only selected events, while still counting damage in the whole log.
-      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)) events.push(event);
+      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)
+          && (!query.interventionsOnly || interventions.has(event.decision.responseOutcome))) events.push(event);
     });
     damagedRecords += parsed.damaged;
   }
-  // V8's stable sort preserves append order for equal timestamps within a log.
-  events.sort((left, right) => left.occurredAt.localeCompare(right.occurredAt));
+  // Compare instants before applying the limit. Equivalent UTC offsets tie
+  // and stable sorting preserves append order within each log.
+  events.sort(byInstant);
   if (Number.isInteger(query.limit) && query.limit >= 0) events = events.slice(-query.limit);
 
   const eventIds = new Set(events.map((event) => event.eventId));
@@ -206,4 +238,72 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange };
+const outcomes = new Set(['allow', 'report_and_defer', 'require_user_approval', 'deny_and_explain']);
+const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+// Old logs can contain free-form tool names and extra fields. Project the
+// same metadata for CLI JSON and host replies, including on imported logs.
+function interventionView(event) {
+  const { action, contract, decision } = event;
+  const reasonCode = isDecisionReason(decision.reasonCode) ? decision.reasonCode : 'unrecorded';
+  const why = reasonCode === REASONS.MODE_FORBIDS_MUTATION && ['answer', 'review', 'monitor'].includes(contract.mode)
+    ? `${contract.mode} authorizes read-only work.` : DECISION_REASONS[reasonCode] || 'No recognized reason was recorded.';
+  return {
+    eventId: event.eventId, occurredAt: new Date(event.occurredAt).toISOString(),
+    controlState: event.controlState, label: event.label,
+    ...(event.agent ? { agent: { agentKey: event.agent.agentKey } } : {}),
+    action: {
+      mutability: MUTABILITIES.has(action.mutability) ? action.mutability : 'unknown',
+      pathCount: count(action.pathCount),
+      ...(isShellAnalysisReason(action.analysisReason) ? { analysisReason: action.analysisReason } : {})
+    },
+    contract: {
+      mode: MODES.has(contract.mode) ? contract.mode : 'unconfirmed',
+      level: LEVELS.has(contract.level) ? contract.level : null,
+      hashPolicy: HASH_POLICIES.has(contract.hashPolicy) ? contract.hashPolicy : null,
+      dependencyPolicy: SCOPE_POLICIES.has(contract.dependencyPolicy) ? contract.dependencyPolicy : null,
+      allowedPathCount: count(contract.allowedPathCount), agentBudget: count(contract.agentBudget),
+      reservedUpperBound: count(contract.reservedUpperBound)
+    },
+    decision: {
+      policyOutcome: outcomes.has(decision.policyOutcome) ? decision.policyOutcome : 'unrecorded',
+      reasonCode, why,
+      responseOutcome: decision.responseOutcome, hostEffect: 'unobserved'
+    }
+  };
+}
+
+function readLatest(query, options = {}) {
+  const scope = historyScope(query);
+  const runtime = readRuntime({ ...scope, interventionsOnly: true, limit: 1 }, options);
+  const event = runtime.events[0] ? interventionView(runtime.events[0]) : null;
+  return { schemaVersion: 1, ...scope, event, damagedRecords: runtime.summary.damagedRecords,
+    ...(!event ? { message: 'Stop That Shit has no recorded Guard intervention in this scope.' } : {}) };
+}
+
+function readTimeline(query, options = {}) {
+  const scope = historyScope(query);
+  const runtime = readRuntime({ ...scope, interventionsOnly: true, limit: 30 }, options);
+  const entries = runtime.events.map(interventionView).map(event => ({
+    kind: 'intervention', occurredAt: event.occurredAt, ...(event.agent ? { agentKey: event.agent.agentKey } : {}), event
+  }));
+  let damagedRecords = runtime.summary.damagedRecords;
+  const directory = path.join(runtimeRoot(options), 'mode-changes');
+  // On Windows a non-directory ancestor can look like a missing file.
+  const stat = fs.statSync(directory, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) damagedRecords += 1;
+  else if (stat) {
+    const parsed = scanJsonl(path.join(directory, scope.sessionKey + '.jsonl'), row => {
+      const change = readTransition(row);
+      if (!change || (row.sessionKey !== undefined && row.sessionKey !== scope.sessionKey)) damagedRecords += 1;
+      else if (!scope.agentKey || change.agentKey === scope.agentKey) entries.push(change);
+    });
+    damagedRecords += parsed.damaged;
+  }
+  // Equal instants retain root then sorted child logs, then the transition
+  // journal. Each file keeps its append order.
+  entries.sort(byInstant);
+  return { schemaVersion: 1, ...scope, entries: entries.slice(-30), damagedRecords };
+}
+
+module.exports = { readRuntime, readTimeline, readLatest, recordDecision, contractTransition, recordTransition, readTransition };

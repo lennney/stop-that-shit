@@ -1,10 +1,9 @@
 'use strict';
 
 const { manifestEditDependencyIntent, manifestDependencyIntent } = require('../manifest-dependencies.cjs');
-
-const nodePath = require('node:path');
+const { analyzeFile, inputText, normalizeToolPath: normalizePath } = require('../tool-facts.cjs');
 const { analyzeShellInput, classifyShell } = require('../shell-analysis.cjs');
-const { classifyCodexTool } = require('./codex-tool-classifier.cjs');
+const { classifyLegacyTool, isLegacyShellName } = require('../legacy-tool-names.cjs');
 const { containsHashApi, detectHashIntent: detectToolHashIntent } = require('../hash-intent.cjs');
 
 const CLAUDE_READ_TOOLS = new Set([
@@ -44,45 +43,6 @@ const CLAUDE_CONTROL_TOOLS = new Set([
   'WaitForMcpServers'
 ]);
 
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(String(value || '')) || /^\\\\[^\\]+\\[^\\]+/.test(String(value || ''));
-}
-
-function normalizePath(value, cwd) {
-  const raw = String(value || '').trim().replace(/^['"]|['"]$/g, '');
-  if (!raw) return '';
-
-  const windowsStyle = isWindowsAbsolute(raw) || isWindowsAbsolute(cwd);
-  const pathApi = windowsStyle ? nodePath.win32 : nodePath;
-  let normalized = raw.replace(/\\/g, '/');
-  const normalizedCwd = String(cwd || '').replace(/\\/g, '/');
-
-  if (cwd && (pathApi.isAbsolute(raw) || isWindowsAbsolute(raw))) {
-    try {
-      normalized = pathApi.relative(String(cwd), raw).replace(/\\/g, '/');
-    } catch {
-      normalized = raw.replace(/\\/g, '/');
-    }
-  } else if (normalizedCwd && normalized.startsWith(`${normalizedCwd.replace(/\/+$/, '')}/`)) {
-    normalized = normalized.slice(normalizedCwd.replace(/\/+$/, '').length + 1);
-  }
-
-  return normalized.replace(/^\.\//, '');
-}
-
-function inputText(toolInput) {
-  if (typeof toolInput === 'string') return toolInput;
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  return String(
-    toolInput.command
-      || toolInput.patch
-      || toolInput.content
-      || toolInput.new_string
-      || toolInput.new_source
-      || ''
-  );
-}
-
 function classifyClaudeTool(toolName, toolInput) {
   const name = String(toolName || '');
 
@@ -95,9 +55,7 @@ function classifyClaudeTool(toolName, toolInput) {
   if (CLAUDE_READ_TOOLS.has(name)) return 'read';
   if (CLAUDE_CONTROL_TOOLS.has(name)) return 'control';
 
-  // MCP/plugin tools use names such as mcp__server__create_item. The existing
-  // name-based fallback is host-neutral for these separator-delimited names.
-  return classifyCodexTool(name, toolInput);
+  return classifyLegacyTool(name, toolInput);
 }
 
 function extractAffectedPaths(toolName, toolInput, cwd, mutability) {
@@ -108,7 +66,7 @@ function extractAffectedPaths(toolName, toolInput, cwd, mutability) {
     value = toolInput && (toolInput.file_path || toolInput.path);
   } else if (name === 'NotebookEdit') {
     value = toolInput && toolInput.notebook_path;
-  } else if (toolInput && typeof toolInput === 'object' && (mutability ?? classifyCodexTool(name, toolInput)) === 'write') {
+  } else if (toolInput && typeof toolInput === 'object' && (mutability ?? classifyLegacyTool(name, toolInput)) === 'write') {
     // For third-party/MCP mutating tools, only trust an explicit single path
     // field. Read-only tools do not participate in the write boundary. If a
     // mutating tool has no provable path, the controller's file lock fails closed.
@@ -125,44 +83,45 @@ function detectHashIntent(toolName, toolInput) {
     return analyzeShellInput(toolInput).hashIntent;
   }
   if (name === 'NotebookEdit') {
-    return containsHashApi(inputText(toolInput));
+    return containsHashApi(inputText(toolInput, toolInput?.new_source));
   }
   return detectToolHashIntent(name, toolInput);
 }
 
-function detectDependencyIntent(toolName, toolInput, cwd) {
-  const name = String(toolName || '');
-  if (name === 'Bash' || name === 'PowerShell' || name === 'Monitor') {
-    return analyzeShellInput(toolInput).dependencyIntent;
-  }
-  if (name !== 'Write' && name !== 'Edit') return false;
-
-  const filePath = normalizePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
-  return name === 'Write'
-    ? manifestDependencyIntent(filePath, toolInput && toolInput.content)
-    : manifestEditDependencyIntent(filePath, toolInput && toolInput.old_string, toolInput && toolInput.new_string);
-}
-
 function analyzeClaudeTool(toolName, toolInput, cwd) {
   const name = String(toolName || '');
-  let analysis;
+  if (name === 'Write' || name === 'Edit') {
+    const filePath = toolInput && (toolInput.file_path || toolInput.path);
+    const affectedPath = normalizePath(filePath, cwd);
+    const dependencyIntent = name === 'Write'
+      ? manifestDependencyIntent(affectedPath, toolInput && toolInput.content)
+      : manifestEditDependencyIntent(affectedPath, toolInput && toolInput.old_string, toolInput && toolInput.new_string);
+    return analyzeFile({ filePath, content: inputText(toolInput), affectedPath, dependencyIntent });
+  }
   if (name === 'Bash' || name === 'PowerShell' || name === 'Monitor') {
-    analysis = analyzeShellInput(toolInput);
+    const analysis = analyzeShellInput(toolInput);
     if (name === 'Monitor' && toolInput && toolInput.ws && !toolInput.command) {
       analysis.mutability = 'read';
       delete analysis.analysisReason;
     }
-  } else {
-    analysis = {
-      mutability: classifyClaudeTool(name, toolInput),
-      hashIntent: detectHashIntent(name, toolInput),
-      dependencyIntent: detectDependencyIntent(name, toolInput, cwd)
-    };
+    // Only Bash previously used the shell result to select a path hint.
+    const affectedPaths = name === 'Bash' ? extractAffectedPaths(name, toolInput, cwd, analysis.mutability) : [];
+    return { ...analysis, affectedPaths };
   }
-  // Claude's legacy path fallback uses the Codex tool-name classification.
-  // Reuse it only for names with the same classification on both surfaces.
-  const pathMutability = name === 'Bash' ? analysis.mutability : undefined;
-  return { ...analysis, affectedPaths: extractAffectedPaths(name, toolInput, cwd, pathMutability) };
+  if (isLegacyShellName(name)) {
+    // Legacy aliases supply hash and mutability only. Do not promote them
+    // to native shell tools or discard their historical path selection.
+    const { mutability, hashIntent } = analyzeShellInput(toolInput);
+    return { mutability, hashIntent, dependencyIntent: false,
+      affectedPaths: extractAffectedPaths(name, toolInput, cwd, mutability) };
+  }
+  const mutability = classifyClaudeTool(name, toolInput);
+  const affectedPaths = name === 'EnterWorktree' ? [] : extractAffectedPaths(name, toolInput, cwd, mutability);
+  return { mutability, hashIntent: detectHashIntent(name, toolInput), dependencyIntent: false, affectedPaths };
+}
+
+function detectDependencyIntent(toolName, toolInput, cwd) {
+  return analyzeClaudeTool(toolName, toolInput, cwd).dependencyIntent;
 }
 
 module.exports = {
