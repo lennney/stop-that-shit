@@ -12,7 +12,19 @@
 - Target the latest verified DeepSeek Harness Web Standard package for
   the standalone Guard. See the [candidate requirements](INSTALL.md#deepseek-harness-source-build).
 
-The three shared commands are pending joint installed-host verification.
+- Codex and Claude Code command hooks can now return after receiving a
+  complete JSON event even when the host keeps its input pipe open (#165).
+- A conditional instruction about how to answer agent mail preserves the
+  task's permissions. A separate request to answer only still applies (#164).
+- On Hermes Gateway 0.23.5, verify Telegram group and topic directives
+  against the admitted message. Ignore commands in quoted history, forwards
+  and code examples. Telegram events without a verifiable source leave the
+  previous permissions in place (#154).
+- Clarify when to reuse authorization and evidence, and when a dependent
+  step can proceed after a job or service starts (#143).
+
+Release the three shared commands together after the same candidate passes
+all nine installed-host checks.
 
 ## 0.2.6 — Task boundaries and DeepSeek Harness / 任务边界与 DeepSeek Harness
 

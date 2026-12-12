@@ -16,6 +16,20 @@ comparison of the same history. These checks do not measure model quality,
 elapsed work or avoided retries. The published observations below cover
 their original versions.
 
+## Unreleased compatibility checks
+
+The command-hook regression uses child processes with the input pipe still
+open. It checks the response, process exit, split UTF-8 and both outcomes of
+a write request. The mail regression pairs a conditional reply instruction
+with an independent user restriction.
+
+An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
+the native plugin loader, admission callbacks and the file tool dispatcher.
+It included direct messages, shared groups, topics, rejected senders, quoted
+history, and the queue's event serialization and restoration. It used a
+stand-in for the model. Live delivery and recovery after a Gateway restart
+remain unverified.
+
 ## Personal field observation
 
 As of 2026-08-14, after using Stop That Shit locally, the maintainer has not

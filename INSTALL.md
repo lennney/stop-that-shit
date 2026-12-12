@@ -453,7 +453,7 @@ These steps are not required every time the plugin is used. Restart the
 corresponding Hermes process only after enabling, disabling, updating, rolling
 back, or reinstalling the plugin.
 
-For Telegram groups and topics on Hermes 0.23.5, send a plain
+**Unreleased checkout.** For Telegram groups and topics on Hermes 0.23.5, send a plain
 `$stop-that-shit review` or `$stop-that-shit change` on the first non-empty
 line. Check the Gateway allowlist and session sharing settings first. A
 group-wide grant may admit several people to the same session. See the
