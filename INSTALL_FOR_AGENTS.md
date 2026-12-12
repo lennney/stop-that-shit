@@ -158,7 +158,14 @@ Interactive TUI checks also passed the tested control and task paths with a
 deterministic local provider. Git-source installation remains unverified.
 See [INSTALL.md](INSTALL.md#oh-my-pi).
 
-## DeepSeek Harness preview
+## DeepSeek Harness
+
+For a [source build](INSTALL.md#deepseek-harness-source-build), verify DSH
+`0.3.0-rc.1` and install the local Guard archive from `dist/` with version
+checks enabled. Restart the `web` profile and [check the Guard](INSTALL.md#deepseek-harness-checks)
+using the Standard preset.
+
+### DeepSeek Harness preview
 
 Use the DSH `0.2.2-rc.3` executable with the `web` profile and the Standard
 preset. Follow [the DSH install steps](INSTALL.md#deepseek-harness-preview)

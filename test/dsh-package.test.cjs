@@ -7,7 +7,6 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const { version } = require('../package.json');
-const { engines } = require('../dsh/package.json');
 
 test('the packed DSH bundle runs its bridge outside the STS checkout', async (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-dsh-package-'));
@@ -28,7 +27,8 @@ test('the packed DSH bundle runs its bridge outside the STS checkout', async (t)
   const installed = path.join(temporary, 'package');
   const manifest = JSON.parse(fs.readFileSync(path.join(installed, 'package.json'), 'utf8'));
   assert.equal(manifest.version, version);
-  assert.deepEqual(manifest.engines, engines);
+  // Check the external compatibility contract, independently of the build inputs.
+  assert.deepEqual(manifest.engines, { dsh: '0.3.0-rc.1', node: '^24.22.3 || >=26.13.1' });
   for (const field of ['private', 'dependencies', 'peerDependencies', 'scripts']) {
     assert.equal(manifest[field], undefined, `bundle has no ${field} field`);
   }

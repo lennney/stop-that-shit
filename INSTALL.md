@@ -433,12 +433,33 @@ budgeting for the documented optional `subagent` tool, but does not claim that
 separate child Pi processes inherit the contract. Remove the same source with
 `pi remove <source>`.
 
+## DeepSeek Harness source build
+
+This checkout builds a standalone Guard for DeepSeek Harness
+[`0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)
+on Windows x64 and Linux x86_64. Use the `web` profile with the Standard
+preset, Node.js `^24.22.3 || >=26.13.1` and pnpm on your path. Check
+`dsh --version` and `pnpm --version` in the same terminal. The default
+npm tag can refer to an older version of `@deepseek-ai/dsh`.
+
+Build and install from the source root with version checks enabled.
+
+```sh
+npm ci
+npm run dsh:build
+dsh plugin --profile web add ./dist/stop-that-shit-dsh-0.2.6.tgz
+```
+
+Use the archive from `dist/`. The published preview below has the same
+filename and targets a different host version.
+Follow the [restart, checks and removal steps](#deepseek-harness-checks).
+The archive contains the Guard only. The Skills and the `sts` CLI are separate.
+
 ## DeepSeek Harness preview
 
 Use Node.js 24.9.0 or later and DeepSeek Harness `0.2.2-rc.3` with the `web`
 profile and the Standard preset. Download `stop-that-shit-dsh-0.2.6.tgz` from the
-`0.2.6` release, or run `npm ci` and `npm run dsh:build` in this checkout.
-The build writes the archive to `dist/`.
+`0.2.6` release. For a local build, see [the source target above](#deepseek-harness-source-build).
 
 The standalone DSH CLI uses pnpm for plugin installation. Before continuing,
 check that `pnpm --version` runs in the same terminal as `dsh --version`.
@@ -449,6 +470,8 @@ Install the archive with the DSH executable for that version:
 ```sh
 dsh plugin --profile web add ./stop-that-shit-dsh-0.2.6.tgz
 ```
+
+### DeepSeek Harness checks
 
 Restart DSH and open a fresh session. Set the contract on the first line of your
 prompt. Use a disposable workspace to try both examples:

@@ -412,11 +412,17 @@ hooks. The generated runtime ships together with the adapter.
 
 ## DeepSeek Harness
 
-The [Cordis bridge](dsh/lib/bridge.cjs) targets DSH `0.2.2-rc.3`. It maps
-session lifecycle, `agent/pre-step`, the tool execution waterfalls, and
+The [Cordis bridge](dsh/lib/bridge.cjs) targets
+[DSH `0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)
+with the Standard preset in the `web` profile on Windows x64 and Linux x86_64.
+The [bundle manifest](dsh/package.json) pins this version and matches the
+[CLI's Node.js requirement](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/apps/cli/package.json).
+The bridge maps session lifecycle, `agent/pre-step`, tool execution and
 subagent lifecycle to the same controller as the other adapters.
 [`fromNativeEvent`](src/adapters/dsh-hooks.cjs) translates native payloads.
-See [the install guide](INSTALL.md#deepseek-harness-preview) for the preview bundle.
+See [the source build instructions](INSTALL.md#deepseek-harness-source-build)
+for the standalone Guard archive. Verify the newest upstream release, including
+prereleases, and repeat both platform checks before distributing a new archive.
 
 | DSH event | Control event |
 | --- | --- |
@@ -443,8 +449,8 @@ See [the install guide](INSTALL.md#deepseek-harness-preview) for the preview bun
   `runId` can distinguish runs, but does not identify the controller's
   delegation reservation. DSH therefore retains capacity when completion is
   uncertain.
-- The preview targets the native Standard preset. The `run_code` transport
-  stays unproven unless a deployment establishes binding-only execution.
+- The `run_code` transport stays unproven unless a deployment establishes
+  binding-only execution.
 
 ## Pi
 
