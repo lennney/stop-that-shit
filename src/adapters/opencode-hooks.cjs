@@ -38,6 +38,8 @@ function toPromptEvent(input, output, context = {}) {
     protocolVersion: PROTOCOL_VERSION,
     lifecycleVersion: 2,
     kind: 'prompt.submit',
+    ...(input?.sessionID === sessionId && context.userMessageId === host.messageId
+      && optionalIdentifier(host.messageId) && prompt.trim() ? { userMessageId: host.messageId } : {}),
     sessionId, prompt, host
   };
 }

@@ -881,3 +881,87 @@ test('an unreachable agent list fails open and advances the review contract', as
   assert.equal(readState('root', dataDir).contract.mode, 'change');
   assert.ok(client.logs.length >= 1);
 });
+
+test('V1 admits identified root user parts, keeps committed switches through reload and delivers repeated queries', async t => {
+  const sessions = { root: { id: 'root' }, child: { id: 'child', parentID: 'root' } };
+  const start = '$stop-that-shit new review';
+  const messages = {
+    start: message('root', 'start', start),
+    repeat: message('root', 'repeat', start),
+    synthetic: message('root', 'synthetic', [textPart('root', 'synthetic', '$stop-that-shit new change', { synthetic: true })]),
+    mismatch: message('root', 'not-the-request', '$stop-that-shit new change'),
+    wrongPart: message('root', 'wrongPart', [textPart('other', 'foreign', '$stop-that-shit new change')]),
+    child: message('child', 'child', '$stop-that-shit new change'),
+    history: message('root', 'history', '$stop-that-shit timeline'),
+    latest: message('root', 'latest', '$stop-that-shit explain latest'),
+    again: message('root', 'again', '$stop-that-shit explain latest')
+  };
+  const first = await plugin(t, sessions, messages);
+  const state = () => readState('root', first.dataDir);
+  first.client.session.prompt = async () => { throw new Error('lost after commit'); };
+  await sendPartEvent(first.hooks, messages.start.parts[0]);
+  const initial = state().contract;
+  assert.equal(initial.mode, 'review');
+  assert.ok(initial.taskId);
+  const { hooks, client } = await plugin(t, sessions, messages, { dataDir: first.dataDir });
+  for (const id of ['start', 'synthetic', 'mismatch', 'wrongPart', 'child']) {
+    await sendPartEvent(hooks, textPart(id === 'child' ? 'child' : 'root', id, 'trigger'));
+    assert.deepEqual(state().contract, initial);
+  }
+  await sendPartEvent(hooks, messages.repeat.parts[0]);
+  assert.notEqual(state().contract.taskId, initial.taskId);
+  await assert.rejects(hooks['tool.execute.before']({ sessionID: 'root', callID: 'edit', tool: 'write' },
+    { args: { filePath: '/repo/a.txt', content: 'no' } }), /MODE_FORBIDS_MUTATION/);
+  const before = client.prompts.length;
+  await Promise.all(['history', 'latest', 'latest', 'again'].map(id => sendPartEvent(hooks, messages[id].parts[0])));
+  const delivered = client.prompts.slice(before).map(body => body.parts[0].text);
+  assert.equal(delivered.length, 3);
+  assert.match(delivered[0], /Stop That Shit timeline/);
+  assert.match(delivered[1], /latest Guard intervention/);
+  assert.equal(delivered[1], delivered[2]);
+  const journal = path.join(first.dataDir, 'runtime', 'mode-changes', sessionKey('root') + '.jsonl');
+  assert.equal(readJsonl(journal).records.filter(row => row.newTask).length, 2);
+});
+
+test('V1 keeps the prior writable or read-only authority when a root switch is refused', async t => {
+  for (const mode of ['review', 'change']) {
+    const to = mode === 'review' ? 'change' : 'review';
+    const sessions = { root: { id: 'root' }, child: { id: 'child', parentID: 'root' } };
+    const messages = {
+      first: message('root', 'first', '$stop-that-shit new ' + mode + ' agents=1'),
+      rejected: message('root', 'rejected', '$stop-that-shit new ' + to),
+      retry: message('root', 'retry', '$stop-that-shit new ' + to)
+    };
+    const { hooks, dataDir, client } = await plugin(t, sessions, messages);
+    await sendPartEvent(hooks, messages.first.parts[0]);
+    const task = { tool: 'task', sessionID: 'root', callID: 'run' };
+    await hooks['tool.execute.before'](task, { args: { prompt: 'inspect', subagent_type: 'explore' } });
+    await hooks['tool.execute.after'](task, { output: 'running', metadata: { sessionId: 'child', background: true } });
+    const previous = readState('root', dataDir);
+    await sendPartEvent(hooks, messages.rejected.parts[0]);
+    assert.match(client.prompts.at(-1).parts[0].text, /existing permissions remain in effect/);
+    assert.equal(client.calls.appAgents, 0);
+    assert.deepEqual(readState('root', dataDir).contract, previous.contract);
+    assert.deepEqual(readState('root', dataDir).delegation, previous.delegation);
+    const write = hooks['tool.execute.before']({ sessionID: 'root', callID: 'edit', tool: 'write' },
+      { args: { filePath: '/repo/a.txt', content: 'test' } });
+    if (mode === 'review') await assert.rejects(write, /MODE_FORBIDS_MUTATION/);
+    else await write;
+    await hooks.event({ event: { type: 'session.idle', properties: { sessionID: 'child' } } });
+    const next = await plugin(t, sessions, messages, { dataDir });
+    await sendPartEvent(next.hooks, messages.rejected.parts[0]);
+    assert.deepEqual(readState('root', dataDir).contract, previous.contract);
+    await sendPartEvent(next.hooks, messages.retry.parts[0]);
+    assert.equal(readState('root', dataDir).contract.mode, to);
+  }
+});
+
+test('V1 reports a committed task switch even when its audit cannot be written', async t => {
+  const messages = { switch: message('root', 'switch', '$stop-that-shit new review') };
+  const { hooks, dataDir, client } = await plugin(t, { root: { id: 'root' } }, messages);
+  fs.mkdirSync(path.join(dataDir, 'runtime'));
+  fs.writeFileSync(path.join(dataDir, 'runtime', 'mode-changes'), 'not a directory');
+  await sendPartEvent(hooks, messages.switch.parts[0]);
+  assert.match(client.prompts[0].parts[0].text, /mode=review[\s\S]*MODE_AUDIT_UNAVAILABLE/);
+  assert.ok(readState('root', dataDir).contract.taskId);
+});

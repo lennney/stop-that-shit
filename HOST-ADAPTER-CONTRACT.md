@@ -286,6 +286,13 @@ messages cannot feed back into contract parsing. Per-session processing is
 serialized, and `tool.execute.before` waits for in-flight message processing
 before it evaluates the contract.
 
+V1 checks that the fetched user message and its text parts match the
+triggering session and message IDs. Only a resolved root user message supplies
+the native identity for task switches and history queries. The saved switch
+receipt survives plugin reloads and lost acknowledgments, including refusals.
+Repeated text with a fresh ID can start another task or request another copy
+of a query reply. A context delivery failure leaves the message retryable.
+
 The existing host-mode path treats editable-agent messages as authorization.
 When a root-session user message containing no `$stop-that-shit` mention arrives
 under an edit-capable agent (resolved through `client.app.agents()`; unknown agents fail
@@ -347,6 +354,13 @@ Session metadata is refreshed after acquiring the permit. Pending runtime
 query replies and commit or audit notices stay in delivery order across other
 hooks and plugin reloads until the root context consumes them. Child context
 cannot consume those replies.
+
+V2 uses the ID from each delivered root user message. It stores pending
+replies with their source IDs before updating the processed-message list.
+If a checkpoint fails after a reply was queued, recovery reuses that reply
+without issuing the command again. If the interruption precedes both host
+writes, the controller's saved switch receipt still prevents another reset.
+An earlier pending plain-text reply remains readable during upgrade.
 
 The adapter normalizes `shell` to shell analysis, `patch.patchText` to patch
 analysis, and `write/edit.path` to the shared file classifier. File paths use
