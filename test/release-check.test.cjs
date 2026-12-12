@@ -26,6 +26,12 @@ test('release text checks cover packaged formats and Windows path separators', a
   const previewTag = '0.2.7-dsh.1';
   const previewAsset = 'stop-that-shit-dsh-0.2.7-dsh.1.tgz';
   for (const [relative, reference] of [
+    ['README.md', 'Run `codex plugin marketplace add lennney/stop-that-shit --ref 0.2.6`'],
+    ['README_EN.md', '"stop-that-shit@0.2.6"'],
+    ['README.md', '[Former preview](' + preview + '/tag/' + previewTag + ')'],
+    ['README_EN.md', '[Old archive](' + preview + '/download/' + previewTag + '/' + previewAsset + ')'],
+    ['README_KO.md', 'dsh plugin --profile web add ./' + previewAsset],
+    ['INSTALL.md', '[Mismatched file](' + preview + '/download/' + require('../package.json').version + '/' + previewAsset + ')'],
     ['README.md', '[Next preview](' + preview + '/tag/0.2.7-dsh.2)'],
     ['README_EN.md', '[Other asset](' + preview + '/download/' + previewTag + '/stop-that-shit-0.2.7-dsh.1.zip)'],
     ['README_KO.md', '[Different source](https://example.invalid/releases/download/' + previewTag + '/' + previewAsset + ')'],

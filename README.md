@@ -5,10 +5,10 @@
 <h1 align="center">Stop That Shit（别再造史了）</h1>
 
 <p align="center">
-  <a href="https://github.com/lennney/stop-that-shit/releases"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?include_prereleases&sort=semver&style=flat-square&color=111111&label=release" alt="最新版本"></a>
+  <a href="https://github.com/lennney/stop-that-shit/releases/latest"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?sort=semver&style=flat-square&color=111111&label=release" alt="最新正式版"></a>
   <a href="https://github.com/lennney/stop-that-shit/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lennney/stop-that-shit/ci.yml?branch=main&style=flat-square&label=build" alt="构建状态"></a>
   <img src="https://img.shields.io/github/license/lennney/stop-that-shit?style=flat-square&color=111111" alt="MIT 许可证">
-  <a href="#dsh-preview"><img src="https://img.shields.io/badge/DSH-Web_Standard_preview-555?style=flat-square" alt="DSH Web Standard 兼容预览"></a>
+  <a href="#deepseek-harness"><img src="https://img.shields.io/badge/DSH-Web_Standard-555?style=flat-square" alt="DSH Web Standard"></a>
 </p>
 
 <p align="center">
@@ -17,8 +17,8 @@
 
 <p align="center">
 <!-- sts:stable-summary:start -->
-  <strong>正式版 0.2.6</strong> — 用 Skill、Guard 和 STSS，帮助 AI 完成当前任务，删去没有用途的额外工作和防御性文字。<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi<br>
+  <strong>STS 0.3.0</strong> — 用 Skill、Guard 和 STSS，帮助 AI 完成当前任务，删去没有用途的额外工作和防御性文字。<br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
 <!-- sts:stable-summary:end -->
   <a href="#shit-是哪四种">SHIT 哲学</a> ·
   <a href="#前后对比">看个例子</a> ·
@@ -76,7 +76,7 @@ await writeFile("report.csv", csv);
 
 ## 验证到了什么
 
-公开的 18 个 Bad/Good 判定用例，检查规则能否停下多余动作、保留必要工作，覆盖只读审查、必要调用方、已发布数据迁移、发布校验和，以及文件、依赖和 subagent 边界。模型在真实任务中的表现另看对照运行。
+公开的 12 组 Bad/Good 对照共 24 个用例，检查规则能否停下多余动作、保留必要工作，覆盖只读审查、必要调用方、已发布数据迁移、发布校验和，以及文件、依赖和 subagent 边界。模型在真实任务中的表现另看对照运行。
 
 [完整证据](EVIDENCE.md)记录测试、历史 Codex / GPT-5.6 运行和没有差异的结果；复现方法见[对照测试说明](evals/codex-paired/README.md)。
 
@@ -100,14 +100,16 @@ await writeFile("report.csv", csv);
 
 ## 快速安装
 
-一般宿主需要 Node.js 18+；Pi 0.84.4 自身要求 Node.js 22.19+。完整安装说明见 [INSTALL.md](INSTALL.md)。
+以下步骤适用于 STS `0.3.0`。使用版本标签和下载链接前，请先在 [Releases](https://github.com/lennney/stop-that-shit/releases) 确认该版本已发布。
+
+STS 核心需要 Node.js 18+，Pi 0.84.4 需要 Node.js 22.19+。[DeepSeek Harness](#deepseek-harness) 有单独的版本要求。完整安装说明见 [INSTALL.md](INSTALL.md)。
 
 展开你使用的宿主。只想用规则、不需要执行拦截，可以[只装 Skill](INSTALL.md#optional-skill-only)。
 
 <details>
 <summary>Claude Code</summary>
 
-下载并解压 [0.2.6 源码](https://github.com/lennney/stop-that-shit/archive/refs/tags/0.2.6.zip)，在仓库根目录执行：
+解压 [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)，进入包含 `.claude-plugin` 的目录后执行以下命令。
 
 ```bash
 claude plugin validate .
@@ -127,7 +129,7 @@ claude plugin install stop-that-shit@stop-that-shit
 <summary>Codex</summary>
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.2.6
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -138,13 +140,13 @@ codex plugin add stop-that-shit@stop-that-shit
 <details>
 <summary>OpenCode V1 / V2</summary>
 
-OpenCode V1 1.18.18 或更高版本可以全局安装这个仓库，无需 clone：
+OpenCode V1 从 1.18.18 起可直接安装仓库默认分支。要固定使用 STS `0.3.0`，请按[本地包安装步骤](INSTALL.md#opencode-install-from-github)操作。
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
 ```
 
-重启 OpenCode 后用 `$stop-that-shit review -- ...` 设置契约。该命令安装 Guard；内置 Skill 和可选 `/sts` 别名不会自动注册。详见 [INSTALL.md](INSTALL.md#opencode-install-from-github)。
+重启 OpenCode 后用 `$stop-that-shit review -- ...` 设置任务边界。该命令安装 Guard，两个 Skill 和可选的 `/sts` 别名需要单独配置。
 
 OpenCode V2 使用不同的安装命令，见 [V2 安装步骤](INSTALL.md#opencode-v2)。
 
@@ -153,7 +155,7 @@ OpenCode V2 使用不同的安装命令，见 [V2 安装步骤](INSTALL.md#openc
 <details>
 <summary>Hermes Agent CLI</summary>
 
-需要 Node.js 18+。
+需要 Node.js 18+。以下 GitHub 安装命令没有指定版本，请按[安装说明](INSTALL.md#hermes-agent-cli)核对插件版本。
 
 ```fish
 hermes plugins install lennney/stop-that-shit/.hermes-plugin --no-enable
@@ -175,11 +177,10 @@ hermes gateway restart
 <details>
 <summary>Pi Coding Agent</summary>
 
-当前适配固定验证 `@earendil-works/pi-coding-agent` `0.84.4`。从包含该
-Adapter 的本地 checkout 安装：
+适配器已在 `@earendil-works/pi-coding-agent` `0.84.4` 上验证。以下命令按版本标签安装适配器和两个 Skill。
 
 ```bash
-pi install /absolute/path/to/stop-that-shit
+pi install git:github.com/lennney/stop-that-shit@0.3.0
 ```
 
 启动新的 Pi 进程，或修改资源后在 TUI 执行 `/reload`。然后使用：
@@ -188,7 +189,7 @@ pi install /absolute/path/to/stop-that-shit
 /skill:stop-that-shit review -- Review 这个 diff，只报告问题，不要修改。
 ```
 
-从上述固定 tag 安装即可获得 Pi Adapter 和两个 Skill。详见 [INSTALL.md](INSTALL.md#pi-coding-agent)。
+从本地安装的步骤见 [INSTALL.md](INSTALL.md#pi-coding-agent)。
 
 </details>
 
@@ -196,7 +197,7 @@ pi install /absolute/path/to/stop-that-shit
 <summary>Oh My Pi</summary>
 
 已在 `@oh-my-pi/pi-coding-agent` `18.4.4` 验证独立 Extension。
-0.2.6 包含 OMP 独立 Extension；从该版本源码或解压后的发布包启动：
+将以下路径替换为 `0.3.0` 源码或发布包解压后的实际路径。
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
@@ -210,17 +211,17 @@ omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute
 
 <a name="dsh-preview"></a>
 
-### DeepSeek Harness（预览）
+### DeepSeek Harness
 
-[STS 的 DSH 独立预览版 `0.2.7-dsh.1`](https://github.com/lennney/stop-that-shit/releases/tag/0.2.7-dsh.1)适用于 DeepSeek Harness `0.2.2-rc.5` 和 `0.2.2-rc.3`，限定 `web` profile 的 Standard 预设。两个版本均已在 Linux x86_64 的干净 profile 中通过原生验证，rc.5 另验证了可选 `apply_patch`。未验证 Windows rc.5、Desktop、其他预设或原位升级。
+DSH 独立包只提供 Guard，不含 `stop-that-shit` 和 `stss` 两个 Skill。仅支持 Windows x64 和 Linux x86_64 上的 DSH `0.3.0-rc.1`，使用 `web` 配置的 Standard 预设。
 
-[下载预览安装包（TGZ）](https://github.com/lennney/stop-that-shit/releases/download/0.2.7-dsh.1/stop-that-shit-dsh-0.2.7-dsh.1.tgz)。使用 Node.js 24.9+，确认同一终端的 `pnpm --version` 可运行。在下载目录执行：
+需要 Node.js `^24.22.3 || >=26.13.1`。在同一终端确认 `dsh --version` 和 `pnpm --version`，下载 [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)，在下载目录执行以下命令。
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.2.7-dsh.1.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
 ```
 
-随后重启 DSH 并开启一个新会话，无需兼容性豁免。STS 最新正式版仍为 `0.2.6`；[其 DSH 安装包](https://github.com/lennney/stop-that-shit/releases/download/0.2.6/stop-that-shit-dsh-0.2.6.tgz)仍仅适用于 `rc.3`，见[原版安装说明](INSTALL.md#deepseek-harness-preview)。
+重启 DSH 并开启新会话。验证和卸载步骤见 [DSH 安装说明](INSTALL.md#deepseek-harness)。
 
 ## 使用
 
@@ -241,6 +242,13 @@ Claude Code 插件用 `/stop-that-shit:stop-that-shit`，Pi Skill 用 `/skill:st
 | `change` | 允许完成任务需要的修改 |
 | `watch` | 观察动作，不阻断 |
 | `status` / `runtime` | 查看当前状态和本地记录 |
+| `new <mode>` | 在同一会话里按新模式的默认设置开始另一项任务 |
+| `timeline` | 查看最近 30 条任务边界变更和 Guard 介入记录 |
+| `explain latest` | 查看 Guard 最近一次介入的原因，记录可能来自上一项任务 |
+
+例如，等主会话空闲后发送 `$stop-that-shit new review -- 检查迁移脚本`。需要沿用的限制请重新写明。切换成功后，旧任务的一次性授权失效。如果子任务还在运行或无法确认已结束，Guard 会拒绝切换。**旧权限继续生效，可能仍允许写入。**
+
+`$stop-that-shit timeline` 和 `$stop-that-shit explain latest` 都是只读查询，请单独发送。[这三条指令](INSTALL.md#task-commands)都需要 Guard，在 Hermes 中请使用 CLI。
 
 需要更具体的边界时，加上参数：
 

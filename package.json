@@ -1,8 +1,8 @@
 {
   "name": "stop-that-shit",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "private": true,
-  "description": "Keep agent work bounded and reduce defensive wording in Codex, Claude Code, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi",
+  "description": "Task boundaries, Guard history and writing guidance for coding agents. DeepSeek Harness uses a separate Web Standard Guard package.",
   "keywords": [
     "pi-package"
   ],

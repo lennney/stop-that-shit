@@ -1,34 +1,41 @@
 # Evidence
 
-## Unreleased task and history commands
+## Task switching and Guard history
 
-The candidate keeps the existing version fields during development.
-Identify a test run by its Git revision, lockfile and installed bytes.
-Each of the seven integrations needs its own installed user-input check.
-OpenCode V1 and V2 are separate runs, as are Windows and Linux x86_64 for
-DeepSeek Harness Web Standard. A missing result keeps all three commands
-out of a release.
+Version: 0.3.0 Task switching and Guard history
+Release target: https://github.com/lennney/stop-that-shit/releases/tag/0.3.0
 
-A local model endpoint can demonstrate context delivery. Check denials
-against unchanged files, follow them with a successful read, then verify
-the exact bytes of an authorized write. CLI output provides a separate
-comparison of the same history. These checks do not measure model quality,
-elapsed work or avoided retries. The published observations below cover
-their original versions.
+The defensible 0.3.0 claim is: on the installed paths below, a main-session
+user can start a separate task, inspect recent changes and ask why Guard
+last intervened. A successful switch expires the old one-time grants.
+If delegation prevents a switch, the old permissions remain in force.
 
-## Unreleased compatibility checks
+The same candidate is checked in Codex, Claude Code, OpenCode V1 and V2,
+Hermes CLI, Pi, Oh My Pi and DeepSeek Harness 0.3.0-rc.1 Web Standard
+on Windows and Linux x86_64. These nine paths cover seven integrations.
+The two OpenCode paths share an npm archive. The two DeepSeek Harness
+paths share a standalone Guard archive.
 
-The command-hook regression uses child processes with the input pipe still
-open. It checks the response, process exit, split UTF-8 and both outcomes of
-a write request. The mail regression pairs a conditional reply instruction
-with an independent user restriction.
+Local model endpoints record what reached the model. The checks also inspect
+the file system after a denied write, require a subsequent read to succeed,
+compare the bytes of an authorized write and compare history with the CLI.
+A denial response alone does not establish what the host did. These checks
+do not measure model quality, elapsed work or avoided retries.
 
-An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
-the native plugin loader, admission callbacks and the file tool dispatcher.
-It included direct messages, shared groups, topics, rejected senders, quoted
-history, and the queue's event serialization and restoration. It used a
-stand-in for the model. Live delivery and recovery after a Gateway restart
-remain unverified.
+### Compatibility checks
+
+- The Codex and Claude Code command-hook tests keep the input pipe open.
+  They check process exit, split UTF-8 and both outcomes of a write request.
+- The Orca mail cases pair a conditional reply instruction with an independent
+  user restriction. The Codex chat checks run under Linux. The original
+  macOS environment remains untested.
+- An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
+  the native plugin loader, admission callbacks and file tools. It covered
+  direct messages, shared groups, topics, rejected senders, quoted history
+  and queue event serialization and restoration. Live Telegram delivery
+  and recovery after a Gateway restart remain unverified.
+
+The observations below apply to their original versions.
 
 ## Personal field observation
 

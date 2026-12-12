@@ -1,7 +1,7 @@
 # Host Adapter Contract
 
-Stop That Shit has seven implemented host adapters in this candidate: Codex,
-Claude Code, DeepSeek Harness, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi.
+Stop That Shit supports seven hosts through adapters for Codex, Claude Code,
+DeepSeek Harness Web Standard, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi.
 Each adapter translates host input into the same `ControlEvent v2` and reuses
 the same contract parser, controller, decisions, state, and runtime evidence.
 
@@ -471,7 +471,7 @@ The [bundle manifest](dsh/package.json) pins this version and matches the
 The bridge maps session lifecycle, `agent/pre-step`, tool execution and
 subagent lifecycle to the same controller as the other adapters.
 [`fromNativeEvent`](src/adapters/dsh-hooks.cjs) translates native payloads.
-See [the source build instructions](INSTALL.md#deepseek-harness-source-build)
+See [the installation instructions](INSTALL.md#deepseek-harness)
 for the standalone Guard archive. Verify the newest upstream release, including
 prereleases, and repeat both platform checks before distributing a new archive.
 

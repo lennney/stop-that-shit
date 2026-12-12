@@ -9,6 +9,18 @@ const root = path.resolve(__dirname, '..');
 const content = JSON.parse(fs.readFileSync(path.join(root, 'project-content/stable.json'), 'utf8'));
 const proof = JSON.parse(fs.readFileSync(path.join(root, 'project-content/release-proof.json'), 'utf8'));
 
+test('checkout summaries identify the package and all supported hosts independently of the published baseline', () => {
+  const { version } = require('../package.json');
+  const { HOSTS } = require('../scripts/host-doctor.cjs');
+  for (const file of ['README.md', 'README_EN.md', 'README_KO.md']) {
+    const text = fs.readFileSync(path.join(root, file), 'utf8');
+    const summary = text.split('<!-- sts:stable-summary:start -->')[1].split('<!-- sts:stable-summary:end -->')[0];
+    assert.ok(summary.includes(`<strong>STS ${version}</strong>`), file);
+    for (const { name } of HOSTS.values()) assert.ok(summary.includes(name), file + ' ' + name);
+    assert.match(summary, /DeepSeek Harness \(Web Standard\)/);
+  }
+});
+
 test('the multilingual stable baseline has a complete release record', () => {
   validateContent(content);
   validateRelease(content, proof);

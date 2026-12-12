@@ -5,10 +5,10 @@
 <h1 align="center">Stop That Shit（别再造史了）</h1>
 
 <p align="center">
-  <a href="https://github.com/lennney/stop-that-shit/releases"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?include_prereleases&sort=semver&style=flat-square&color=111111&label=release" alt="Latest release"></a>
+  <a href="https://github.com/lennney/stop-that-shit/releases/latest"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?sort=semver&style=flat-square&color=111111&label=release" alt="Latest stable release"></a>
   <a href="https://github.com/lennney/stop-that-shit/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lennney/stop-that-shit/ci.yml?branch=main&style=flat-square&label=build" alt="Build status"></a>
   <img src="https://img.shields.io/github/license/lennney/stop-that-shit?style=flat-square&color=111111" alt="MIT license">
-  <a href="#dsh-preview"><img src="https://img.shields.io/badge/DSH-Web_Standard_preview-555?style=flat-square" alt="DSH Web Standard compatibility preview"></a>
+  <a href="#deepseek-harness"><img src="https://img.shields.io/badge/DSH-Web_Standard-555?style=flat-square" alt="DSH Web Standard"></a>
 </p>
 
 <p align="center">
@@ -17,8 +17,8 @@
 
 <p align="center">
 <!-- sts:stable-summary:start -->
-  <strong>Stable release 0.2.6</strong> — A Skill, Guard, and STSS for completing the current task and removing unused work and defensive prose.<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi<br>
+  <strong>STS 0.3.0</strong> — A Skill, Guard, and STSS for completing the current task and removing unused work and defensive prose.<br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
 <!-- sts:stable-summary:end -->
   <a href="#the-shit-philosophy">SHIT philosophy</a> ·
   <a href="#before--after">See an example</a> ·
@@ -97,7 +97,7 @@ compatibility, even if the diff grows. Do not leave broken callers behind.
 
 ## What we have checked
 
-The 18 public Bad/Good decision cases check whether rules stop unnecessary
+The 12 public Bad/Good pairs (24 cases) check whether rules stop unnecessary
 actions and allow required work. They cover read-only review, affected callers,
 shipped-data migrations, release checksums, and file, dependency, and subagent
 boundaries. Model behavior on real tasks is evaluated separately.
@@ -132,15 +132,20 @@ Line counts, file counts, and check counts cannot replace this judgment.
 
 ## Quick install
 
-Most hosts require Node.js 18 or newer; Pi 0.84.4 itself requires Node.js
-22.19 or newer. See [INSTALL.md](INSTALL.md) for the full setup.
+These instructions target STS `0.3.0`. Before using the tag or download links,
+check that the version is available on [GitHub Releases](https://github.com/lennney/stop-that-shit/releases).
+
+The STS core requires Node.js 18 or newer. Pi 0.84.4 requires Node.js 22.19
+or newer. [DeepSeek Harness](#deepseek-harness) has separate requirements.
+See [INSTALL.md](INSTALL.md) for the full setup.
 
 Expand your host. For guidance without runtime enforcement, [install only the Skill](INSTALL.md#optional-skill-only).
 
 <details>
 <summary>Claude Code</summary>
 
-Download and extract the [0.2.6 source](https://github.com/lennney/stop-that-shit/archive/refs/tags/0.2.6.zip), then run from the checkout root:
+Extract [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)
+and run these commands in the directory that contains `.claude-plugin`.
 
 ```bash
 claude plugin validate .
@@ -160,7 +165,7 @@ Restart Claude Code or run `/reload-plugins`, then invoke:
 <summary>Codex</summary>
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.2.6
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -176,16 +181,15 @@ non-interactive steps.
 <details>
 <summary>OpenCode V1 / V2</summary>
 
-OpenCode V1 1.18.18 or newer can install this repository globally without cloning it:
+OpenCode V1 (1.18.18 and later in the 1.x series) can install the repository's
+default branch globally. To pin STS `0.3.0`, use the [local package instructions](INSTALL.md#opencode-install-from-github).
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
 ```
 
 Restart OpenCode and use `$stop-that-shit review -- ...`. The command installs
-the Guard; the bundled Skill and optional `/sts` alias are not registered
-automatically. See [INSTALL.md](INSTALL.md#opencode-install-from-github) for
-details.
+the Guard. Configure the two Skills and the optional `/sts` alias separately.
 
 OpenCode V2 uses a different install command. See the [V2 install steps](INSTALL.md#opencode-v2).
 
@@ -194,7 +198,8 @@ OpenCode V2 uses a different install command. See the [V2 install steps](INSTALL
 <details>
 <summary>Hermes Agent CLI</summary>
 
-Requires Node.js 18+.
+Requires Node.js 18+. This GitHub command leaves the version unpinned.
+Check the plugin version as described in the [Hermes guide](INSTALL.md#hermes-agent-cli).
 
 ```fish
 hermes plugins install lennney/stop-that-shit/.hermes-plugin --no-enable
@@ -218,12 +223,11 @@ rolling back, or reinstalling the plugin.
 <details>
 <summary>Pi Coding Agent</summary>
 
-The current adapter is pinned and tested against
-`@earendil-works/pi-coding-agent` `0.84.4`. Install a checkout that contains the
-adapter:
+The adapter was tested with `@earendil-works/pi-coding-agent` `0.84.4`.
+Use the pinned tag to install the adapter and both Skills.
 
 ```bash
-pi install /absolute/path/to/stop-that-shit
+pi install git:github.com/lennney/stop-that-shit@0.3.0
 ```
 
 Start a new Pi process, or run `/reload` in the TUI after resource changes. Then
@@ -233,7 +237,7 @@ invoke:
 /skill:stop-that-shit review -- Review this diff. Report findings; do not edit.
 ```
 
-The pinned tag includes the Pi adapter and both Skills. See [INSTALL.md](INSTALL.md#pi-coding-agent).
+For a local installation, see [INSTALL.md](INSTALL.md#pi-coding-agent).
 
 </details>
 
@@ -241,8 +245,8 @@ The pinned tag includes the Pi adapter and both Skills. See [INSTALL.md](INSTALL
 <summary>Oh My Pi</summary>
 
 The separate Extension was checked with `@oh-my-pi/pi-coding-agent` `18.4.4`.
-Version `0.2.6` includes the separate OMP Extension. Start from the tagged
-checkout or extracted release package:
+Replace the paths below with the path to your `0.3.0` checkout or extracted
+release package.
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
@@ -257,17 +261,22 @@ See [INSTALL.md](INSTALL.md#oh-my-pi).
 
 <a name="dsh-preview"></a>
 
-### DeepSeek Harness (preview)
+### DeepSeek Harness
 
-The [standalone STS DSH prerelease `0.2.7-dsh.1`](https://github.com/lennney/stop-that-shit/releases/tag/0.2.7-dsh.1) supports DeepSeek Harness `0.2.2-rc.5` and `0.2.2-rc.3` with the Standard preset in the `web` profile. Both passed native tests in clean Linux x86_64 profiles; the rc.5 tests also covered the optional `apply_patch` tool. Windows rc.5, Desktop, other presets, and in-place upgrades were not tested.
+The standalone DSH package contains only the Guard. It omits the
+`stop-that-shit` and `stss` Skills. Support is limited to DSH `0.3.0-rc.1`
+on Windows x64 and Linux x86_64 with the Standard preset in the `web` profile.
 
-[Download the preview archive (TGZ)](https://github.com/lennney/stop-that-shit/releases/download/0.2.7-dsh.1/stop-that-shit-dsh-0.2.7-dsh.1.tgz). Use Node.js 24.9+ and confirm that `pnpm --version` works in the same terminal. From the download directory, run:
+Use Node.js `^24.22.3 || >=26.13.1`. Check `dsh --version` and `pnpm --version`
+in the same terminal. Download [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)
+and run this command from the download directory.
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.2.7-dsh.1.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
 ```
 
-Restart DSH and open a fresh session. No compatibility exemption is needed. STS `0.2.6` is still the latest stable release; [its DSH archive](https://github.com/lennney/stop-that-shit/releases/download/0.2.6/stop-that-shit-dsh-0.2.6.tgz) remains rc.3-only. See the [stable install guide](INSTALL.md#deepseek-harness-preview).
+Restart DSH and open a fresh session. See the [DSH installation guide](INSTALL.md#deepseek-harness)
+for verification and removal steps.
 
 ## Use it
 
@@ -290,6 +299,19 @@ The Pi Skill uses `/skill:stop-that-shit`.
 | `change` | Permit changes needed to complete the task |
 | `watch` | Observe actions without blocking |
 | `status` / `runtime` | Inspect the current state and local records |
+| `new <mode>` | Start another task in the same session with the new mode's defaults |
+| `timeline` | Show the last 30 boundary changes and Guard interventions |
+| `explain latest` | Explain the last Guard intervention, even if it was on a previous task |
+
+When the main session is idle, try `$stop-that-shit new review -- Inspect the migration`.
+Restate any limits you want to keep. Once the switch succeeds, the old task's
+one-time approvals expire. If delegated work is still running or its completion
+is uncertain, the Guard refuses the switch. **The old permissions still apply
+and may allow writes.**
+
+Send `$stop-that-shit timeline` and `$stop-that-shit explain latest` as separate
+messages. Both queries are read-only. [All three commands](INSTALL.md#task-commands)
+require the Guard. In Hermes, use the CLI.
 
 Add parameters when the task needs a more specific boundary:
 

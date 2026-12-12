@@ -4,7 +4,7 @@
 
 const __modules = {
 "package.json": function(module, exports, __require) {
-module.exports = {"version":"0.2.6"};
+module.exports = {"version":"0.3.0"};
 },
 "src/adapters/hermes-hooks.cjs": function(module, exports, __require) {
 'use strict';

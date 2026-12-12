@@ -55,6 +55,7 @@ test('doctor finds shared and packaged Skills without running a host or claiming
   assert.equal(all.status, 0, all.stderr);
   const { hosts } = JSON.parse(all.stdout);
   assert.equal(hosts.length, 7);
+  assert.equal(hosts.find(host => host.id === 'dsh').guide, 'INSTALL.md#deepseek-harness');
   const codex = hosts.find(host => host.id === 'codex');
   const opencode = hosts.find(host => host.id === 'opencode');
   assert.deepEqual(codex.skills['stop-that-shit'], [packaged]);

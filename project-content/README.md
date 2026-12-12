@@ -1,8 +1,9 @@
 # Reviewed project content
 
-`stable.json` is the shared source for the README summaries and the STS website
-introductions. It contains reviewed facts about a published release, with Chinese,
-English, and Korean copy. Host IDs and names are maintained once.
+`stable.json` supplies reviewed Chinese, English and Korean introductions
+for the STS website. The READMEs reuse its short descriptions. They take
+the version from `package.json` and host names from the CLI's host directory
+so a new checkout can document its own installation before its tag exists.
 
 The current baseline describes release `0.2.6`, published on November 19, 2026.
 Its annotated tag resolves to commit
@@ -10,13 +11,14 @@ Its annotated tag resolves to commit
 that commit. Reviewed content is maintained after publication without changing
 the release tag.
 
-The six Host integrations remain separate from the DeepSeek Harness preview.
-The preview targets DSH `0.2.2-rc.3`, the `web` profile and Standard preset,
-requires Node.js 24.9.0+, and uses a separate TGZ release asset. Its Windows
+In that published baseline, six host integrations were separate from the
+DeepSeek Harness preview. That preview targeted DSH `0.2.2-rc.3`,
+the `web` profile and Standard preset,
+required Node.js 24.9.0+, and used a separate TGZ release asset. Its Windows
 local-probe checks include optional `apply_patch`; they do not establish model
 effectiveness or other DSH presets. Codex parent-boundary inheritance and
-single-use dependency approval are released in 0.2.6. PR #143's proposed
-workflow guidance is not included. Core Node requirements, Pi requirements,
+single-use dependency approval shipped in 0.2.6. PR #143's proposed
+workflow guidance was not included in that release. Core Node requirements, Pi requirements,
 and the runtime used for OMP verification remain described separately.
 
 ## Update after review

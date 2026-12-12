@@ -11,7 +11,7 @@ const HOSTS = new Map([
   ['hermes', { name: 'Hermes Agent CLI', binary: 'hermes', guide: 'hermes-agent-cli', review: 'Check hermes plugins list and verify Guard in the installed CLI.' }],
   ['pi', { name: 'Pi', binary: 'pi', guide: 'pi-coding-agent', review: 'Check pi list, reload the extension and Skills, then verify Guard.' }],
   ['omp', { name: 'Oh My Pi', binary: 'omp', guide: 'oh-my-pi', review: 'Start with the explicit Extension and Skills paths, then verify /sts status and Guard.' }],
-  ['dsh', { name: 'DeepSeek Harness', binary: 'dsh', guide: 'deepseek-harness-source-build', review: 'Check the Web Standard profile and restart before testing Guard.' }]
+  ['dsh', { name: 'DeepSeek Harness', binary: 'dsh', guide: 'deepseek-harness', review: 'Check the Web Standard profile and restart before testing Guard.' }]
 ]);
 
 function configuredDataDir(id, env = process.env, home = os.homedir()) {

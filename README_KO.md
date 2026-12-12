@@ -5,14 +5,14 @@
 <h1 align="center">Stop That Shit</h1>
 
 <p align="center">
-  <a href="#dsh-preview"><img src="https://img.shields.io/badge/DSH-Web_Standard_preview-555?style=flat-square" alt="DSH Web Standard 호환성 미리보기"></a>
+  <a href="#deepseek-harness"><img src="https://img.shields.io/badge/DSH-Web_Standard-555?style=flat-square" alt="DSH Web Standard"></a>
 </p>
 
 <p align="center">
   <strong>수정은 끝났는데, AI는 아직도 확인 중인가요?</strong><br>
 <!-- sts:stable-summary:start -->
-  <strong>안정 릴리스 0.2.6</strong> — Skill, Guard, STSS로 현재 작업을 완성하고 불필요한 추가 작업과 방어적인 문장을 줄입니다.<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi<br>
+  <strong>STS 0.3.0</strong> — Skill, Guard, STSS로 현재 작업을 완성하고 불필요한 추가 작업과 방어적인 문장을 줄입니다.<br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
 <!-- sts:stable-summary:end -->
   <a href="#설치">설치</a> · <a href="#사용법">사용법</a> ·
   <a href="EVIDENCE.md">평가 기록</a> · <a href="README.md">中文</a> ·
@@ -72,8 +72,11 @@ Event: evt_...
 
 ## 설치
 
-아래 명령은 고정된 버전 tag를 기준으로 합니다. 대부분의 호스트에는 Node.js 18 이상이 필요하며,
-Pi 0.84.4에는 Node.js 22.19 이상이 필요합니다.
+아래 안내는 STS `0.3.0` 기준입니다. 태그나 다운로드 링크를 사용하기 전에
+[GitHub 릴리스](https://github.com/lennney/stop-that-shit/releases)에서 해당 버전이 공개되었는지 확인하세요.
+
+STS 코어에는 Node.js 18 이상, Pi 0.84.4에는 Node.js 22.19 이상이 필요합니다.
+[DeepSeek Harness](#deepseek-harness)는 별도의 버전 요건이 있습니다.
 호스트별 설정은 [설치 문서](INSTALL.md), 업데이트 절차는 [업그레이드 안내](INSTALL.md#upgrade)를 확인하세요.
 
 ### Claude Code
@@ -83,10 +86,11 @@ Anthropic 공식 플러그인이 아닌 커뮤니티 오픈 소스입니다.
 팀에서 외부 플러그인을 허용하는지 확인하세요. Hook은 실행 시점에 호출되는 스크립트이고,
 Skill은 에이전트가 참고하는 작업 지침입니다.
 
-**1. 저장소 받기.** 터미널에서 실행합니다.
+**1. 설치 파일 받기.** [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)의
+압축을 풀고 `.claude-plugin`이 있는 폴더로 이동하세요. Git으로 받으려면 아래 명령을 실행하세요.
 
 ```bash
-git clone --branch 0.2.6 https://github.com/lennney/stop-that-shit.git
+git clone --branch 0.3.0 https://github.com/lennney/stop-that-shit.git
 cd stop-that-shit
 ```
 
@@ -115,7 +119,7 @@ claude plugin install stop-that-shit@stop-that-shit
 ### Codex
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.2.6
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -127,26 +131,29 @@ Codex를 다시 시작하고 새 CLI TUI에서 `/hooks`를 엽니다.
 
 | 호스트 | 설치 안내 |
 | --- | --- |
-| OpenCode V1 | [GitHub에서 설치](INSTALL.md#opencode-install-from-github) — 1.18.18 이상. Guard 설치 후 Skill 등록은 별도로 확인하세요. |
+| OpenCode V1 | [설치 안내](INSTALL.md#opencode-install-from-github) — 1.18.18 이상에서 STS `0.3.0`으로 고정하려면 로컬 패키지를 사용하세요. Guard 설치 후 두 Skill의 등록 여부도 확인하세요. |
 | OpenCode V2 | [V2 설치 안내](INSTALL.md#opencode-v2) — 검증 대상은 2.0.18입니다. |
-| Hermes Agent CLI | [플러그인 설치·활성화](INSTALL.md#hermes-agent-cli) — 활성화 후 CLI 또는 Gateway를 다시 시작합니다. |
+| Hermes Agent CLI | [플러그인 설치·활성화](INSTALL.md#hermes-agent-cli) — GitHub 설치 명령은 버전을 고정하지 않습니다. 설치 버전을 확인하고 활성화 후 CLI 또는 Gateway를 다시 시작하세요. |
 | Oh My Pi | [OMP 설치 안내](INSTALL.md#oh-my-pi) — 독립 Extension의 검증 대상은 18.4.4입니다. |
 | Pi Coding Agent | [Pi 설치 안내](INSTALL.md#pi-coding-agent) — 현재 어댑터의 검증 대상은 0.84.4입니다. |
-| DeepSeek Harness (미리 보기) | DeepSeek Harness `0.2.2-rc.3`의 Web Standard 프리셋을 지원합니다. [미리보기 패키지 다운로드](https://github.com/lennney/stop-that-shit/releases/download/0.2.6/stop-that-shit-dsh-0.2.6.tgz) · [DSH 설치 안내](INSTALL.md#deepseek-harness-preview) |
+| DeepSeek Harness | [독립형 Guard 설치](#deepseek-harness) — DSH `0.3.0-rc.1`의 Web Standard 프리셋만 지원합니다. |
 
 <a name="dsh-preview"></a>
 
-### DeepSeek Harness (DSH) 호환성
+### DeepSeek Harness
 
-[STS DSH 독립 시험판 `0.2.7-dsh.1`](https://github.com/lennney/stop-that-shit/releases/tag/0.2.7-dsh.1)은 DeepSeek Harness `0.2.2-rc.5`와 `0.2.2-rc.3`의 `web` 프로필 Standard 프리셋을 지원합니다. Linux x86_64에서 두 버전을 새 프로필로 검증했으며, rc.5에서는 선택 기능인 `apply_patch`도 확인했습니다. Windows rc.5, Desktop, 다른 프리셋 및 기존 프로필에서의 업그레이드는 검증하지 않았습니다.
+DSH 전용 패키지에는 Guard만 들어 있습니다. `stop-that-shit`과 `stss` 두 Skill은 포함되지 않습니다.
+Windows x64와 Linux x86_64에서 DSH `0.3.0-rc.1`의 `web` 프로필과 Standard 프리셋 조합만 지원합니다.
 
-[미리보기 패키지 다운로드 (TGZ)](https://github.com/lennney/stop-that-shit/releases/download/0.2.7-dsh.1/stop-that-shit-dsh-0.2.7-dsh.1.tgz). Node.js 24.9 이상을 사용하고 같은 터미널에서 `pnpm --version`이 실행되는지 확인하세요. 파일을 내려받은 폴더에서 다음 명령을 실행하세요.
+Node.js `^24.22.3 || >=26.13.1`이 필요합니다. 같은 터미널에서 `dsh --version`과 `pnpm --version`을 확인하세요.
+[stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)를
+내려받은 폴더에서 다음 명령을 실행하세요.
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.2.7-dsh.1.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
 ```
 
-DSH를 다시 시작하고 새 세션을 여세요. 호환성 예외는 필요하지 않습니다. 최신 안정 릴리스는 여전히 STS `0.2.6`이며, [이 버전의 DSH 패키지](https://github.com/lennney/stop-that-shit/releases/download/0.2.6/stop-that-shit-dsh-0.2.6.tgz)는 rc.3만 지원합니다. [안정 릴리스 설치 안내](INSTALL.md#deepseek-harness-preview)를 참고하세요.
+DSH를 다시 시작하고 새 세션을 여세요. 동작 확인과 제거 방법은 [DSH 설치 안내](INSTALL.md#deepseek-harness)를 참고하세요.
 
 ## 사용법
 
@@ -174,6 +181,18 @@ $stop-that-shit change -- 실패하는 설정 테스트를 고쳐 주세요.
 Claude Code 플러그인에서는 `$stop-that-shit` 대신
 `/stop-that-shit:stop-that-shit`을 사용합니다.
 Pi에서는 `/skill:stop-that-shit`을 사용합니다.
+
+같은 세션에서 새 작업을 시작할 때는 `new <mode>`를 사용하세요.
+예를 들어 메인 세션에서 작업이 끝나면 `$stop-that-shit new review -- 마이그레이션 스크립트를 검토해 주세요`를 보냅니다.
+새 모드의 기본 설정이 적용되므로 유지할 제한은 다시 지정하세요. 전환에 성공하면 이전 작업의 일회성 승인은 만료됩니다.
+하위 작업이 진행 중이거나 종료 여부를 확인할 수 없으면 전환이 거부됩니다.
+**기존 권한이 유지되므로 파일을 쓸 수 있는 상태일 수도 있습니다.**
+
+아래 두 명령은 읽기 전용입니다. 한 번에 하나씩 보내세요.
+[새 작업 시작과 기록 조회](INSTALL.md#task-commands)에는 Guard가 필요합니다. Hermes에서는 CLI를 사용하세요.
+
+- `$stop-that-shit timeline`으로 작업 범위 변경과 Guard 개입 내역을 최근 30건까지 확인합니다.
+- `$stop-that-shit explain latest`로 Guard가 마지막으로 개입한 이유를 확인합니다. 이전 작업의 기록일 수도 있습니다.
 
 변경 범위를 미리 알고 있다면 파일을 제한할 수 있습니다.
 
@@ -210,7 +229,7 @@ $stop-that-shit change hash=allow -- 배포에 필요한 체크섬을 생성해 
 
 ## 불필요한 설명도 줄이고 싶다면
 
-0.2.0부터 **Stop That Shit Slop(STSS)**을 별도 Skill로 제공합니다.
+**Stop That Shit Slop(STSS)**은 별도로 설치할 수 있는 Skill입니다.
 요청하지 않은 변명, 반복되는 단서, 가상의 반론에 대한 방어 문구를 살펴보고,
 독자의 판단에 필요한 문장은 남기면서 나머지는 삭제하거나 다듬도록 안내합니다.
 [STSS 안내](skills/stss/SKILL.md)를 참고하세요.
@@ -219,6 +238,7 @@ $stop-that-shit change hash=allow -- 배포에 필요한 체크섬을 생성해 
 
 STS는 모델의 추론 능력이나 서비스의 사용량 한도를 바꾸지 않습니다.
 토큰 절감률이나 모든 작업에서의 품질 향상을 보장하지도 않습니다.
+공개된 Bad/Good 사례 12쌍(총 24건)은 규칙이 불필요한 동작을 막고 필요한 작업을 허용하는지 확인합니다.
 프로젝트는 Codex와 GPT-5.6 사용 경험에서 시작했으며,
 공개 평가 환경과 결과는 [EVIDENCE.md](EVIDENCE.md)에 기록되어 있습니다.
 

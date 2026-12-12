@@ -141,6 +141,18 @@ reused by a child. If the host does not provide its child-state API, scoped
 approval questions and child contract changes are refused; ordinary child
 clarification and non-approval tools keep their normal path.
 
+With Guard installed, send `$stop-that-shit new review` (or another mode)
+as a separate message in the idle main session to start a separate task.
+Restate any limits you still need. A successful switch uses the new mode's
+defaults and expires old one-time approvals. If delegated work is active or
+uncertain, the switch fails and the old permissions may still allow writes.
+Check status before assuming the task changed. On Hermes, use the CLI for
+task switching and history.
+
+`timeline` shows the last 30 setting changes and Guard interventions.
+`explain latest` explains the last intervention, even from an earlier task.
+Both queries are read-only. Send each separately while the host is idle.
+
 The following inspection commands do not change the current task contract. In
 Claude Code, pass the text after the namespaced slash command; in Codex, use the
 `$stop-that-shit` form shown below.
@@ -148,6 +160,8 @@ Claude Code, pass the text after the namespaced slash command; in Codex, use the
 ```text
 $stop-that-shit status
 $stop-that-shit runtime
+$stop-that-shit timeline
+$stop-that-shit explain latest
 $stop-that-shit explain evt_...
 $stop-that-shit label evt_... correct|incorrect|inconclusive
 ```

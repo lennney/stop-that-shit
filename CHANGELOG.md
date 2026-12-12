@@ -1,30 +1,40 @@
 # Changelog
 
-## Unreleased candidate
+## 0.3.0 — Switch tasks and inspect Guard history / 切换任务与查看 Guard 记录
 
-- Start a separate task with `new <mode>`. The current task keeps its
-  permissions when delegated work prevents the switch. Old one-time
-  approvals expire on a successful switch.
-- Inspect scoped changes with `timeline` and the last Guard intervention
-  with `explain latest`. Both commands are read-only.
-- Diagnose installations by host, report an intervention by event ID and
-  check the writing cases shipped with the CLI.
-- Target the latest verified DeepSeek Harness Web Standard package for
-  the standalone Guard. See the [candidate requirements](INSTALL.md#deepseek-harness-source-build).
+- Start a separate task with `new <mode>`. A successful switch uses the new
+  mode's defaults and expires old one-time approvals. If delegated work is
+  active or its state is unknown, the switch fails and **previous permissions
+  still apply**, including any write access.
+- Use `timeline` to see the last 30 changes and interventions. Use
+  `explain latest` to see why Guard last intervened, even on an earlier task.
+  Both queries are read-only. The first successful switch upgrades the session
+  to v5. [Read the downgrade notes](INSTALL.md#downgrade) before switching.
+- Add [DeepSeek Harness Web Standard](INSTALL.md#deepseek-harness) as the
+  seventh supported integration. The standalone package contains Guard only.
+- Share task rules, history and tool analysis across adapters. Each host
+  still maps its own tools and completion signals. Add per-host diagnostics,
+  sanitized case reports and offline writing checks to the CLI.
+- Let Codex and Claude Code hooks return a complete response while the host
+  keeps stdin open (#165). Preserve task permissions when an agent mail
+  instruction only describes how to reply (#164).
+- Verify Telegram directives against the admitted message on Hermes Gateway
+  0.23.5 (#154). Clarify when existing authorization and checks can be reused
+  and when a job or service is ready for the next step (#143).
 
-- Codex and Claude Code command hooks can now return after receiving a
-  complete JSON event even when the host keeps its input pipe open (#165).
-- An instruction about how to answer agent mail no longer puts the whole
-  task in answer mode. A standalone stop line or read-only request still applies (#164).
-- On Hermes Gateway 0.23.5, verify Telegram group and topic directives
-  against the admitted message. Ignore commands in quoted history, forwards
-  and code examples. Telegram events without a verifiable source leave the
-  previous permissions in place (#154).
-- Clarify when to reuse authorization and evidence, and when a dependent
-  step can proceed after a job or service starts (#143).
+### 中文
 
-Release the three shared commands together after the same candidate passes
-all nine installed-host checks.
+- 用 `new <模式>` 另开任务。成功后按新模式的默认权限执行，旧的一次性批准失效。
+  子任务仍在运行或状态不明时切换失败，**旧权限继续生效，仍有可能写入**。
+- 用 `timeline` 查看最近 30 条任务设置变更和 Guard 介入记录，用
+  `explain latest` 查看最近一次介入的原因，可能来自上一个任务。两项查询只读。
+  首次成功切换会将会话升级到 v5，回退前请看[降级说明](INSTALL.md#downgrade)。
+- 正式支持第七个宿主 DeepSeek Harness 的 Web Standard，独立包只含 Guard。
+- 共用任务规则、历史记录和工具分析。工具识别和完成信号仍由各宿主处理。
+  命令行新增分宿主诊断、脱敏案例报告和离线写作检查。
+- 修复宿主保持输入管道打开时 Codex 和 Claude Code 钩子等待不退出的问题，
+  以及代理邮件里的条件回复说明误改任务权限的问题。Hermes Gateway 0.23.5
+  会核对 Telegram 实际获准的消息。补充授权复用、验收结果复用和服务就绪的说明。
 
 ## 0.2.6 — Task boundaries and DeepSeek Harness / 任务边界与 DeepSeek Harness
 

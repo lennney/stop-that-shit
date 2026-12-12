@@ -2,19 +2,23 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { HOSTS } = require('./host-doctor.cjs');
+const { version } = require('../package.json');
 const { validateContent, validateRelease } = require('../project-content/validate.cjs');
 const root = path.resolve(__dirname, '..');
 const content = validateContent(JSON.parse(fs.readFileSync(path.join(root, 'project-content/stable.json'), 'utf8')));
 validateRelease(content, JSON.parse(fs.readFileSync(path.join(root, 'project-content/release-proof.json'), 'utf8')));
 const start = '<!-- sts:stable-summary:start -->';
 const end = '<!-- sts:stable-summary:end -->';
-const hosts = content.hosts.map(host => host.name).join(' · ');
+// The website tracks a published tag. An installation guide describes the
+// package beside it, which may already target the next release.
+const hosts = [...HOSTS].map(([id, host]) =>
+  id === 'dsh' ? host.name + ' (Web Standard)' : host.name).join(' · ');
 let stale = false;
 for (const [locale, file] of [['zh', 'README.md'], ['en', 'README_EN.md'], ['ko', 'README_KO.md']]) {
   const target = path.join(root, file);
   const source = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n');
-  const label = { zh: '正式版', en: 'Stable release', ko: '안정 릴리스' }[locale];
-  const block = `${start}\n  <strong>${label} ${content.release.version}</strong> — ${content.locales[locale].shortDescription}<br>\n  ${hosts}<br>\n${end}`;
+  const block = `${start}\n  <strong>STS ${version}</strong> — ${content.locales[locale].shortDescription}<br>\n  ${hosts}<br>\n${end}`;
   if (!source.includes(start) || !source.includes(end)) throw new Error(`Missing summary markers in ${file}`);
   let updated = source.slice(0, source.indexOf(start)) + block + source.slice(source.indexOf(end) + end.length);
   if (locale === 'ko') {
@@ -30,4 +34,4 @@ for (const [locale, file] of [['zh', 'README.md'], ['en', 'README_EN.md'], ['ko'
   else { console.error(`${file} is stale; run npm run content:build`); stale = true; }
 }
 if (stale) process.exitCode = 1;
-else console.log(`PASS reviewed project content and README summaries (${content.release.tag})`);
+else console.log(`PASS reviewed project content (${content.release.tag}) and README summaries (${version})`);
