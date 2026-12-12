@@ -6,7 +6,7 @@ const { sessionKey } = require('../state.cjs');
 const { handleControlEvent } = require('../controller.cjs');
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleOmpPrompt, handleOmpTool, handleOmpToolAfter, handleOmpLifecycle, PARENT_LINK_ERROR } = require('./omp-hooks.cjs');
-const { isControlInput } = require('../extension-prompt.cjs');
+const { isControlInput, submissionId, promptContexts } = require('../extension-prompt.cjs');
 
 // OMP initializes ordinary children in the same module graph. Record authority
 // before persistence: its event bus logs listener I/O errors and keeps going.
@@ -15,7 +15,7 @@ const parents = new Map();
 function registerOmpExtension(pi, options) {
   const calls = new Map();
   const watch = new Map();
-  const promptContext = new Map();
+  const promptContext = promptContexts();
   function feedback(ctx, content, customType = 'stop-that-shit-error') {
     try {
       pi.sendMessage({ customType, content, display: true }, { triggerTurn: false });
@@ -59,7 +59,10 @@ function registerOmpExtension(pi, options) {
         return feedback(ctx, 'Stop That Shit child commands cannot change root authority.');
       }
       if (!ctx.isIdle()) return feedback(ctx, 'Submit /sts again after OMP is idle.');
-      promptContext.delete(current.sessionId);
+      // OMP creates a command context per dispatch. The RPC request ID
+      // correlates protocol replies and is not exposed as a message ID.
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') current.userMessageId = submissionId(ctx);
+      promptContext.save(current.sessionId, null);
       const result = handleOmpPrompt({ text: `$stop-that-shit ${args}` }, current, options);
       if (result.kind === 'prompt-error') feedback(ctx, `Stop That Shit directive rejected (${result.error.code}): ${result.message}`);
       if (result.kind === 'context') feedback(ctx, result.text, 'stop-that-shit-context');
@@ -85,13 +88,15 @@ function registerOmpExtension(pi, options) {
         feedback(ctx, 'Stop That Shit contract changes are not applied mid-turn. Submit the instruction again after OMP is idle.');
         return { handled: true };
       }
-      promptContext.delete(current.sessionId);
+      if (ctx.mode === 'tui' && event.source === 'interactive' || ctx.mode === 'rpc' && event.source === 'rpc') {
+        current.userMessageId = submissionId(event);
+      }
       const result = handleOmpPrompt(event, current, options);
+      promptContext.save(current.sessionId, result);
       if (result.kind === 'prompt-error') {
         feedback(ctx, `Stop That Shit directive rejected (${result.error.code}): ${result.message} The previous contract is unchanged.`);
         return { handled: true };
       }
-      if (result.kind === 'context') promptContext.set(current.sessionId, result.text);
     }
     return {};
   });
@@ -100,8 +105,7 @@ function registerOmpExtension(pi, options) {
     if (current.parentLinkDamaged) return {
       message: { customType: 'stop-that-shit-context', content: PARENT_LINK_ERROR, display: false }
     };
-    const pending = promptContext.get(current.sessionId);
-    promptContext.delete(current.sessionId);
+    const pending = promptContext.take(current.sessionId);
     if (pending) return { message: { customType: 'stop-that-shit-context', content: pending, display: false } };
     const result = handleControlEvent({ protocolVersion: PROTOCOL_VERSION, lifecycleVersion: 2,
       kind: 'session.start', sessionId: current.rootSessionId }, options);

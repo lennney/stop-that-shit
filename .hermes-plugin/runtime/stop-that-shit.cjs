@@ -70,6 +70,14 @@ function toControlEvent(input) {
 
   if (kind === 'prompt.submit') {
     event.prompt = String(extra.user_message || '');
+    // Hermes supplies a fresh turn ID to the main CLI callback. A parent
+    // fallback, delegated prompt or tool callback cannot identify that user.
+    if (extra.platform === 'cli' && !extra.is_subagent && !extra.synthetic
+        && !extra.parent_session_id && !extra.parent_turn_id && !extra.parent_subagent_id
+        && typeof input.session_id === 'string' && input.session_id.trim()
+        && typeof extra.user_message === 'string' && typeof extra.turn_id === 'string' && extra.turn_id.trim()) {
+      event.userMessageId = extra.turn_id;
+    }
   }
 
   if (kind === 'action.before') {

@@ -239,6 +239,46 @@ print('behavior-ok')
   assert.equal(result.stdout.trim(), 'behavior-ok');
 });
 
+test('packaged Hermes CLI binds switches and history to main user turns, including repeated delivery', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-cli-turn-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const script = `
+import importlib.util, json, os
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('sts_plugin', os.environ['STS_PLUGIN_ENTRY'])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+def prompt(text, turn='first', platform='cli', **extra):
+    return mod._prompt(session_id='native', turn_id=turn, platform=platform,
+                      user_message='$stop-that-shit ' + text, **extra)
+def state():
+    return json.loads(file.read_bytes())
+assert 'Started a new task' in prompt('new review')['context']
+file, = (Path(os.environ['HERMES_HOME'])/'stop-that-shit'/'sessions').glob('*.json')
+first = state()['contract']['taskId']
+assert 'already started' in prompt('new review')['context']
+assert state()['contract']['taskId'] == first
+assert 'Started a new task' in prompt('new review', 'second')['context']
+second = state()['contract']['taskId']
+assert second != first
+for args in [dict(platform='subagent'), dict(platform='telegram'), dict(platform='kanban'),
+             dict(parent_session_id='another'), dict(synthetic=True), dict(turn='')]:
+    assert 'Only an identified' in prompt('new change', **args)['context']
+    assert prompt('timeline', **args) is None
+assert state()['contract']['taskId'] == second
+assert mod._tool(session_id='native',tool_name='write_file',args={'path':'file','content':'x'})['action']=='block'
+before = file.read_bytes()
+for query in ('timeline', 'explain latest'):
+    result = prompt(query, query)['context']
+    assert 'MODE_FORBIDS_MUTATION' in result and second not in result
+assert file.read_bytes() == before
+`;
+  const result = spawnSync(pythonCommand, ['-B', '-c', script], {
+    encoding: 'utf8', env: pythonPluginEnv({ HERMES_HOME: home }), timeout: 20000
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('packaged Hermes hooks preserve damaged legacy locks and enforce read-only recovery', (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-lock-recovery-'));
   t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));

@@ -24,7 +24,8 @@ function handleOmpPrompt(input, context, options = {}) {
   };
   if (context.rootSessionId && context.rootSessionId !== context.sessionId) return { kind: 'none' };
   return handleControlEvent({
-    ...eventBase('prompt.submit', context), prompt: normalizeSkillPrompt(input.text)
+    ...eventBase('prompt.submit', context), prompt: normalizeSkillPrompt(input.text),
+    ...(context.userMessageId ? { userMessageId: context.userMessageId } : {})
   }, options);
 }
 
