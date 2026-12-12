@@ -124,6 +124,10 @@ test('OpenCode patch paths and Windows paths normalize without host guessing', (
     patchText: '*** Begin Patch\n*** Update File: src/a.cjs\n*** Move to: src/b.cjs\n*** End Patch'
   }, '/repo'), ['src/a.cjs', 'src/b.cjs']);
   assert.equal(normalizePath('C:\\repo\\src\\a.cjs', 'C:\\repo'), 'src/a.cjs');
+  assert.deepEqual(extractAffectedPaths('apply_patch', {
+    patchText: '*** Update File: C:\\repo\\src\\a.cjs\n*** Move to: /repo/b.cjs'
+  }, 'C:\\repo'), ['src/a.cjs', '/repo/b.cjs']);
+  assert.equal(normalizePath('repo/src/a.js', 'repo'), 'repo/src/a.js');
 });
 
 test('OpenCode detects dependency and hash intent in native fields', () => {
@@ -135,6 +139,18 @@ test('OpenCode detects dependency and hash intent in native fields', () => {
     filePath: '/repo/src/hash.cjs',
     newString: "createHash('sha256').update(value).digest('hex')"
   }), true);
+});
+
+test('OpenCode shell writes retain explicit path precedence and only bash reports intent', () => {
+  const args = { command: 'npm install example', filePath: '/repo/src/a.js', file_path: 'b.js', path: 'c.js' };
+  for (const name of ['bash', 'exec_command', 'shell_command']) {
+    const { action } = toActionEvent(...tool('session', name, args), { directory: '/repo' });
+    assert.equal(action.name, name);
+    assert.equal(action.mutability, 'write');
+    assert.deepEqual(action.affectedPaths, ['src/a.js']);
+    assert.equal(action.dependencyIntent, name === 'bash');
+  }
+  assert.deepEqual(extractAffectedPaths('bash', { ...args, command: 'git status' }), []);
 });
 
 test('task continuations do not consume a new agent budget', () => {

@@ -1,18 +1,13 @@
 'use strict';
 
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
-const { parseContractPrompt } = require('../contracts.cjs');
 const { handleControlEvent } = require('../controller.cjs');
-const { readState } = require('../state.cjs');
+const { isControlInput, normalizeSkillPrompt } = require('../extension-prompt.cjs');
 const {
   analyzePiTool,
   piDelegationShape
 } = require('./pi-tool-classifier.cjs');
 const { optionalIdentifier, readAsyncLaunched } = require('./lifecycle-fields.cjs');
-
-function normalizePiPrompt(text) {
-  return String(text || '').replace(/\/skill:stop-that-shit\b/gi, '$stop-that-shit');
-}
 
 function hostMetadata(context = {}) {
   const model = context.model;
@@ -30,7 +25,7 @@ function toPromptEvent(input, context = {}) {
     lifecycleVersion: 2,
     kind: 'prompt.submit',
     sessionId: String(context.sessionId || ''),
-    prompt: normalizePiPrompt(input && input.text),
+    prompt: normalizeSkillPrompt(input && input.text),
     host: hostMetadata(context)
   };
 }
@@ -120,21 +115,13 @@ function handlePiSessionEnd(input, context = {}, options = {}) {
   return handleControlEvent(toSessionEndEvent(input, context), controllerOptions(options));
 }
 
-function isPiControlInput(text, context = {}, options = {}) {
-  const prompt = normalizePiPrompt(text);
-  if (/\$stop-that-shit\b/i.test(prompt)) return true;
-  const state = readState(String(context.sessionId || ''), options.dataDir);
-  const parsed = parseContractPrompt(prompt, state.contract);
-  return parsed.changed || parsed.correction;
-}
-
 module.exports = {
   handlePiPrompt,
   handlePiTool,
   handlePiToolAfter,
   handlePiSessionEnd,
-  isPiControlInput,
-  normalizePiPrompt,
+  isPiControlInput: isControlInput,
+  normalizePiPrompt: normalizeSkillPrompt,
   toActionAfterEvent,
   toActionEvent,
   toSessionEndEvent,
