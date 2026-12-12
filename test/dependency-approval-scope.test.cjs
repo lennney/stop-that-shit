@@ -8,8 +8,8 @@ const path = require('node:path');
 const { handleHook } = require('../src/hook-policy.cjs');
 const stateStore = require('../src/state.cjs');
 const contracts = require('../src/contracts.cjs');
-const approvalScope = require('../src/approval-scope.cjs');
-const { policyDigest } = approvalScope;
+const scopedState = require('../src/scoped-state.cjs');
+const { policyDigest } = require('../src/action-approval.cjs');
 const { spawnSync } = require('node:child_process');
 const { readRuntime } = require('../src/runtime-audit.cjs');
 
@@ -42,6 +42,11 @@ function testWithoutScopedState(name, run) {
       stateStore.childStatePath = (sessionId, agentId, dataDir) => stateStore.statePath(sessionId, dataDir);
     }
   };
+  if (process.platform === 'win32') {
+    variants['Windows case alias'] = () => {
+      stateStore.childStatePath = (sessionId, agentId, dataDir) => stateStore.statePath(sessionId, dataDir).toUpperCase();
+    };
+  }
   for (const [variant, setup] of Object.entries(variants)) {
     test(`${name} (${variant})`, t => {
       const { childStatePath } = stateStore;
@@ -71,7 +76,7 @@ test('approval policy digest binds only decision-relevant effective contract fie
   assert.equal(policyDigest({ ...contract, allowedPaths: ['test', 'src'] }), initial);
   const childWithPartialDirective = { ...contract, mode: 'unconfirmed', dependencyPolicy: 'deny', source: 'directive' };
   const parent = { ...contract, mode: 'change', dependencyPolicy: 'allow' };
-  assert.deepEqual(approvalScope.effectiveChildContract(parent, childWithPartialDirective),
+  assert.deepEqual(scopedState.effectiveChildContract(parent, childWithPartialDirective),
     contracts.narrowContract(parent, childWithPartialDirective),
     'effective child policy uses the host contract API without special defaults');
 });
@@ -134,7 +139,7 @@ testWithoutScopedState('without scoped APIs, child contracts fail closed but ord
   fs.utimesSync(parentFile, aged, aged);
   const originalMtime = fs.statSync(parentFile).mtimeMs;
   const child = { ...base, agent_id: 'child-without-scope' };
-  assert.equal(approvalScope.resolve({ sessionId, agent: { agentId: child.agent_id } }, options).available, false);
+  assert.equal(scopedState.resolve({ sessionId, agent: { agentId: child.agent_id } }, options).available, false);
   const childPrompt = handleHook({ ...child, hook_event_name: 'UserPromptSubmit',
     prompt: '$stop-that-shit review deps=deny -- child install' }, options);
   assert.equal(childPrompt?.decision, 'block', 'unsupported child contract changes fail closed');
@@ -287,7 +292,7 @@ test('a fresh child partial directive preserves PR109 raw child defaults and sta
   assert.equal(child.contract.allowedPaths, null, 'parent file bounds stay effective-only, not copied into child raw state');
   assert.equal(child.contract.dependencyPolicy, 'deny');
   const parentContract = stateStore.readState(session_id, dataDir).contract;
-  assert.deepEqual(approvalScope.effectiveChildContract(parentContract, child.contract),
+  assert.deepEqual(scopedState.effectiveChildContract(parentContract, child.contract),
     contracts.narrowContract(parentContract, child.contract));
   assert.equal(stateStore.readState(session_id, dataDir).contract.dependencyPolicy, 'allow',
     'the child directive does not mutate parent state');
@@ -318,7 +323,7 @@ test('an uninitialized child enforces parent deps=ask with an independent approv
   const parentContract = stateStore.readState(session_id, dataDir).contract;
   const hostEffective = contracts.narrowContract(parentContract, childRaw);
   const childResult = childAction();
-  assert.deepEqual(approvalScope.effectiveChildContract(parentContract, childRaw), hostEffective);
+  assert.deepEqual(scopedState.effectiveChildContract(parentContract, childRaw), hostEffective);
   assert.equal(childResult?.hookSpecificOutput?.permissionDecision, 'deny',
     'an unconfirmed child must not deactivate parent deps=ask enforcement');
   assert.equal(stateStore.readState(session_id, dataDir).contract.dependencyPolicy, 'ask');

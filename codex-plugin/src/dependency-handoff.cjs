@@ -2,8 +2,9 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { canonicalPath, validHandoffMetadata } = require('./approval-record.cjs');
+const { approvalTempRoot, systemTempRoot } = require('./state.cjs');
 const createdHandoffs = new Set();
 
 function canonical(value) {
@@ -60,31 +61,8 @@ function statHasIdentity(stat, identity) {
     && stat.birthtimeNs.toString() === identity.birthtimeNs;
 }
 
-function canonicalPath(value) {
-  return process.platform === 'win32' ? value.toLowerCase() : value;
-}
-
 function validMetadata(handoff) {
-  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)
-      || handoff.version !== 1 || typeof handoff.path !== 'string' || !path.isAbsolute(handoff.path)
-      || typeof handoff.tempRoot !== 'string' || !path.isAbsolute(handoff.tempRoot)
-      || !/^[a-f0-9]{64}$/.test(handoff.sha256 || '')
-      || !handoff.identity || typeof handoff.identity !== 'object' || Array.isArray(handoff.identity)
-      || !['dev', 'ino', 'birthtimeNs'].every(key => typeof handoff.identity[key] === 'string' && /^\d+$/.test(handoff.identity[key]))) return false;
-  const root = path.resolve(handoff.tempRoot);
-  const file = path.resolve(handoff.path);
-  let expectedRoot;
-  try { expectedRoot = path.join(fs.realpathSync(os.tmpdir()), 'stop-that-shit-handoffs'); }
-  catch { return false; }
-  return canonicalPath(root) === canonicalPath(expectedRoot)
-    && canonicalPath(path.dirname(file)) === canonicalPath(root)
-    && /^\.sts-dependency-[a-f0-9]{64}\.handoff$/.test(path.basename(file));
-}
-
-function systemTempRoot() {
-  const root = fs.realpathSync(os.tmpdir());
-  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
-  return root;
+  return validHandoffMetadata(handoff, approvalTempRoot());
 }
 
 function handoffTempRoot() {
@@ -268,28 +246,6 @@ function bindingForRecord(sessionId, record, ticket = record?.ticket) {
     argv: record.argv, targetCwd: record.targetCwd, manager: record.manager };
 }
 
-function withCoordinationLock(sessionId, dataDir, callback) {
-  const { dataRoot, withSessionLock } = require('./state.cjs');
-  const root = systemTempRoot();
-  const requestedRoot = path.resolve(dataRoot(dataDir));
-  let existing = requestedRoot;
-  const missing = [];
-  let realRoot;
-  while (!realRoot) {
-    try { realRoot = fs.realpathSync(existing); }
-    catch (error) {
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      const parent = path.dirname(existing);
-      if (parent === existing) throw error;
-      missing.unshift(path.basename(existing));
-      existing = parent;
-    }
-  }
-  const canonicalDataRoot = path.resolve(realRoot, ...missing);
-  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
-  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
-}
-
 function cleanupCreatedHandoffs() {
   for (const file of createdHandoffs) {
     try {
@@ -301,4 +257,4 @@ function cleanupCreatedHandoffs() {
 }
 
 module.exports = { bindingForRecord, createHandoff, consumeHandoff, discardHandoff, handoffAvailable,
-  validMetadata, withCoordinationLock, cleanupCreatedHandoffs };
+  validMetadata, cleanupCreatedHandoffs };

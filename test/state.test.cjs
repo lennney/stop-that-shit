@@ -8,6 +8,95 @@ const test = require('node:test');
 const { readState, statePath, freshState, writeState, updateSession } = require('../src/state.cjs');
 const { parseContractPrompt } = require('../src/contracts.cjs');
 
+test('a child update persists its own restrictions and ledger without copying the effective contract', t => {
+  const scopedState = require('../src/scoped-state.cjs');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-scoped-state-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sessionId = 'parent';
+  const agent = { agentId: 'worker' };
+  const event = { sessionId, agent };
+  const parent = freshState();
+  parent.contract = parseContractPrompt('$stop-that-shit review agents=1').contract;
+  const child = freshState();
+  child.contract = parseContractPrompt('$stop-that-shit change agents=3 files=src/**').contract;
+  writeState(sessionId, parent, dataDir);
+  writeState(sessionId, child, dataDir, agent);
+  const parentBytes = fs.readFileSync(statePath(sessionId, dataDir));
+  const result = scopedState.update(event, { dataDir }, state => {
+    assert.equal(state.contract.mode, 'review');
+    assert.equal(state.contract.agentBudget, 1);
+    assert.equal(state.childContract.mode, 'change');
+    state.contract.allowedPaths.push('unrelated');
+    state.delegation = require('../src/delegation-state.cjs').applyDelegationFact(state.delegation,
+      { kind: 'accepted', id: 'one', count: 1 });
+    return state;
+  });
+  assert.equal(result.contract.mode, 'review');
+  assert.deepEqual(fs.readFileSync(statePath(sessionId, dataDir)), parentBytes);
+  const saved = JSON.parse(fs.readFileSync(statePath(sessionId, dataDir, agent)));
+  assert.deepEqual(Object.keys(saved).sort(), Object.keys(child).sort());
+  assert.deepEqual(saved.contract, child.contract);
+  assert.equal(saved.delegation.reservations['reservation:one'].pendingCount, 1);
+  scopedState.update({ sessionId }, { dataDir }, state => {
+    state.contract = parseContractPrompt('$stop-that-shit change agents=4', state.contract).contract;
+  });
+  const latest = scopedState.read(event, { dataDir });
+  assert.equal(latest.contract.mode, 'change');
+  assert.equal(latest.contract.agentBudget, 3);
+  assert.deepEqual(latest.contract.allowedPaths, ['src/**']);
+  assert.equal(latest.delegation.reservations['reservation:one'].pendingCount, 1);
+});
+
+test('a failed temporary-file cleanup preserves the original save error and previous ledger', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-failed-save-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const file = statePath('failed-save', dataDir);
+  writeState('failed-save', freshState(), dataDir);
+  const before = fs.readFileSync(file);
+  const failure = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === file) throw failure;
+    return rename(from, to);
+  });
+  t.mock.method(fs, 'unlinkSync', target => {
+    if (target.startsWith(file) && target.endsWith('.tmp')) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return unlink(target);
+  });
+  assert.throws(() => updateSession('failed-save', dataDir, state => { state.contract.mode = 'review'; }),
+    error => error === failure);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(fs.existsSync(`${file}.lock`), false);
+});
+
+test('Windows retries a busy atomic replacement with the previous file and lock intact', {
+  skip: process.platform !== 'win32'
+}, t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-busy-save-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const file = statePath('busy-save', dataDir);
+  writeState('busy-save', freshState(), dataDir);
+  const before = fs.readFileSync(file);
+  const rename = fs.renameSync;
+  let busy = true;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === file) {
+      assert.deepEqual(fs.readFileSync(file), before);
+      assert.ok(fs.statSync(`${file}.lock`).isDirectory());
+      if (busy) {
+        busy = false;
+        throw Object.assign(new Error('busy'), { code: 'EPERM' });
+      }
+    }
+    return rename(from, to);
+  });
+  updateSession('busy-save', dataDir, state => { state.contract.mode = 'review'; });
+  assert.equal(busy, false);
+  assert.equal(readState('busy-save', dataDir).contract.mode, 'review');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+});
+
 test('a partial state write preserves the contract and ledger, cleans up, and releases the lock', (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-state-write-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));

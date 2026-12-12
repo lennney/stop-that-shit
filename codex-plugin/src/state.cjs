@@ -25,6 +25,17 @@ function statePath(sessionId, override, scope = {}) {
   return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
 }
 
+function approvalTempRoot() {
+  // A record from an unverified temporary root is no longer a live permit.
+  // The runner separately verifies file identity and contents at claim time.
+  try { return fs.realpathSync(os.tmpdir()); }
+  catch { return null; }
+}
+
+function readApprovalFacts(record, now = Date.now()) {
+  return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
+}
+
 function readState(sessionId, override, scope = {}) {
   const file = statePath(sessionId, override, scope);
   // Ordinary tool checks do not acquire the session lock. They must still
@@ -42,7 +53,7 @@ function readState(sessionId, override, scope = {}) {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     // Reads may run without the session lock. Normalize in memory only;
     // the next locked mutation persists the current schema and latest ledger.
-    return decodeState(parsed);
+    return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
   } catch (error) {
     if (error && error.code === 'ENOENT') return freshState();
     if (error && error.name === 'SyntaxError') {
@@ -69,10 +80,12 @@ function writeState(sessionId, state, override, scope = {}) {
         sleepSync(10);
       }
     }
+  } catch (error) {
+    // A busy temporary file must not hide the actual write or rename failure.
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
   }
-  finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
 }
-
 
 function lockPath(sessionId, override, scope = {}) {
   return `${statePath(sessionId, override, scope)}.lock`;
@@ -161,23 +174,24 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
     try { fs.mkdirSync(file, { mode: 0o700 }); created = true; }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (created) {
-      let acquired = false;
+      let markerError;
       try {
         fs.writeFileSync(path.join(file, owner), '', { flag: 'wx', mode: 0o600 });
         // If this process paused after mkdir, recovery may have replaced the
         // empty directory. Only the sole marker owner may enter. Winners keep
         // their marker until release, so a delayed initializer cannot also win.
         const owners = fs.readdirSync(file);
-        acquired = owners.length === 1 && owners[0] === owner;
-        if (acquired) return () => removeLockOwner(file, owner);
+        if (owners.length === 1 && owners[0] === owner) return () => removeLockOwner(file, owner);
       } catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      } finally {
-        if (!acquired) {
-          removeLockOwner(file, owner);
-          removeEmptyLock(file);
-        }
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) markerError = error;
       }
+      try {
+        removeLockOwner(file, owner);
+        removeEmptyLock(file);
+      } catch (error) {
+        if (!markerError) throw error;
+      }
+      if (markerError) throw markerError;
     }
     reclaimSessionLock(file, staleMs);
     if (Date.now() - started >= timeoutMs) {
@@ -190,7 +204,10 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
 }
 
 function withSessionLock(sessionId, override, fn, options, scope = {}) {
-  const release = acquireSessionLock(sessionId, override, options, scope);
+  return whileLocked(acquireSessionLock(sessionId, override, options, scope), fn);
+}
+
+function whileLocked(release, fn) {
   try {
     return fn();
   } finally {
@@ -198,6 +215,35 @@ function withSessionLock(sessionId, override, fn, options, scope = {}) {
     // (or its original error); a leftover owner still blocks future writers.
     try { release(); } catch {}
   }
+}
+
+function systemTempRoot() {
+  const root = fs.realpathSync(os.tmpdir());
+  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
+  return root;
+}
+
+// All hook writes and runner claims share this lock. Its identity must match
+// older runners, even when parts of the private data path do not exist yet.
+function withCoordinationLock(sessionId, dataDir, callback) {
+  const root = systemTempRoot();
+  const requestedRoot = path.resolve(dataRoot(dataDir));
+  let existing = requestedRoot;
+  const missing = [];
+  let realRoot;
+  while (!realRoot) {
+    try { realRoot = fs.realpathSync(existing); }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) throw error;
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+  const canonicalDataRoot = path.resolve(realRoot, ...missing);
+  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
+  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
 }
 
 function updateSession(sessionId, override, update, scope = {}) {
@@ -208,17 +254,13 @@ function updateSession(sessionId, override, update, scope = {}) {
     if (error.code !== 'STS_LOCK_DAMAGED') throw error;
     return update(recoveryState({ code: error.code, message: error.message }));
   }
-  try {
+  return whileLocked(release, () => {
     const state = readState(sessionId, override, scope);
     const damaged = Boolean(state.storageError);
     const result = update(state);
     if (!damaged) writeState(sessionId, state, override, scope);
     return result;
-  } finally {
-    // Cleanup cannot undo a completed critical section. Preserve its result
-    // (or its original error); a leftover owner still blocks future writers.
-    try { release(); } catch {}
-  }
+  });
 }
 
 function childStatePath(sessionId, agentId, override) {
@@ -235,14 +277,18 @@ function removeChildState(sessionId, agentId, override) {
 module.exports = {
   updateSession,
   acquireSessionLock,
+  approvalTempRoot,
   childStatePath,
   dataRoot,
   freshState,
   recoveryState,
+  readApprovalFacts,
   readState,
   removeChildState,
   sessionKey,
   statePath,
+  systemTempRoot,
+  withCoordinationLock,
   withSessionLock,
   writeState
 };

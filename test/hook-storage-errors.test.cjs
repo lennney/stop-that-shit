@@ -218,7 +218,7 @@ test('a retained live lock owner blocks retries without undoing its committed la
 });
 
 for (const damagedScope of ['parent', 'child']) {
-  for (const damage of ['json', 'legacy-lock']) {
+  for (const damage of ['json', 'future-schema', 'legacy-lock']) {
     test(`the public hook denies child delegation with damaged ${damagedScope} ${damage}`, t => {
       const { childStatePath } = require('../src/state.cjs');
       const { dataDir, sessionId } = fixture(t, `child-${damagedScope}-${damage}`, {
@@ -231,7 +231,11 @@ for (const damagedScope of ['parent', 'child']) {
       const childPath = childStatePath(sessionId, 'child-agent', dataDir);
       const file = damagedScope === 'parent' ? parentPath : childPath;
       if (damage === 'json') fs.writeFileSync(file, '{broken');
-      else {
+      else if (damage === 'future-schema') {
+        const future = JSON.parse(fs.readFileSync(file));
+        future.schemaVersion = Number.MAX_SAFE_INTEGER;
+        fs.writeFileSync(file, JSON.stringify(future));
+      } else {
         fs.writeFileSync(`${file}.lock`, 'damaged-owner');
         const old = new Date(Date.now() - 20000);
         fs.utimesSync(`${file}.lock`, old, old);
@@ -251,7 +255,7 @@ for (const damagedScope of ['parent', 'child']) {
       const event = readRuntime({ sessionId }, { dataDir }).events.find(event =>
         event.decision.reasonCode === 'SESSION_STATE_UNAVAILABLE');
       assert.ok(event);
-      assert.equal(event.decision.storageErrorCode, damage === 'json' ? 'STATE_DAMAGED' : 'STS_LOCK_DAMAGED');
+      assert.equal(event.decision.storageErrorCode, damage === 'legacy-lock' ? 'STS_LOCK_DAMAGED' : 'STATE_DAMAGED');
     });
   }
 }
@@ -276,20 +280,15 @@ test('healthy scoped state permits a child delegation within the parent limit', 
 });
 
 test('unexpected scoped updater errors still propagate instead of being treated as storage failures', t => {
-  const scope = require('../src/approval-scope.cjs');
   const { handleControlEvent } = require('../src/controller.cjs');
   const { dataDir, sessionId } = fixture(t, 'scoped-programmer-error', {
     mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
   });
-  const original = scope.update;
   const failure = new Error('unexpected callback bug');
-  scope.update = () => { throw failure; };
-  try {
-    assert.throws(() => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2,
-      kind: 'action.before', sessionId, agent: { agentId: 'child-agent' },
-      action: { id: 'A', name: 'Agent', mutability: 'delegate' }
-    }, { dataDir }), error => error === failure);
-  } finally {
-    scope.update = original;
-  }
+  const agent = { agentId: 'child-agent' };
+  assert.throws(() => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2,
+    kind: 'action.before', sessionId, agent,
+    action: { id: 'A', name: 'Agent', mutability: 'delegate', get affectedPaths() { throw failure; } }
+  }, { dataDir }), error => error === failure);
+  assert.equal(fs.existsSync(statePath(sessionId, dataDir, agent)), false);
 });

@@ -3,6 +3,7 @@
 const {
   defaultContract, normalizeContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES
 } = require('./contracts.cjs');
+const { isLiveApproval } = require('./approval-record.cjs');
 
 const CURRENT_SCHEMA_VERSION = 4;
 
@@ -82,7 +83,7 @@ function normalizeDelegation(value) {
   };
 }
 
-function normalizeState(parsed) {
+function normalizeState(parsed, facts) {
   const source = parsed && typeof parsed === 'object' ? parsed : {};
   const legacyContract = source.contract && typeof source.contract === 'object' ? source.contract : {};
   const contract = normalizeContract(legacyContract);
@@ -119,12 +120,13 @@ function normalizeState(parsed) {
     || !hasCurrentDelegation
     || directiveWarning === null && source.directiveWarning !== null
     || directiveError === null && source.directiveError !== null;
+  const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     contract,
     delegation,
-    actionApproval: require('./action-approval.cjs').live(source.actionApproval) ? source.actionApproval : null,
-    expiredApprovalEventId: !require('./action-approval.cjs').live(source.actionApproval)
+    actionApproval: live ? source.actionApproval : null,
+    expiredApprovalEventId: !live
       && /^evt_[0-9a-f-]{36}$/.test(source.actionApproval?.eventId || '') ? source.actionApproval.eventId
       : /^evt_[0-9a-f-]{36}$/.test(source.expiredApprovalEventId || '') ? source.expiredApprovalEventId : null,
     directiveWarning,
@@ -166,7 +168,7 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
-function decodeState(parsed) {
+function decodeState(parsed, facts = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
       || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
         || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
@@ -175,7 +177,7 @@ function decodeState(parsed) {
       || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }
-  return normalizeState(parsed);
+  return normalizeState(parsed, facts);
 }
 
 module.exports = { decodeState, freshState, recoveryState };
