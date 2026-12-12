@@ -21,6 +21,7 @@
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { dshLifecycle } = require('../../src/adapters/dsh-lifecycle.cjs');
 
 const {
   applyDshDecision,
@@ -46,6 +47,8 @@ function plugin(ctx, config = {}) {
       throw error;
     }
   }
+
+  const lifecycle = dshLifecycle(ctx, rootSession);
 
   // ---- message helpers ----
 
@@ -110,23 +113,33 @@ function plugin(ctx, config = {}) {
       contractCwd: root?.header.cwd,
       cwd: ctx.workingDirectory.get(exec.agent.session)
     });
-    return applyDshDecision('tools/pre-execute', result, next);
+    const decision = await applyDshDecision('tools/pre-execute', result, next);
+    if (decision?.kind !== 'deny' && decision?.kind !== 'cancel') lifecycle.before(exec);
+    return decision;
   });
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (!exec.agent) return next();
     const root = rootSession(exec.agent);
-    if (root) dispatch('tools/post-execute', exec, { result, rootSessionId: root.id });
+    if (root) {
+      const runKey = await lifecycle.receipt(exec, result, root);
+      dispatch('tools/post-execute', exec, { result, rootSessionId: root.id, runKey });
+    }
     return next();
   });
 
-  observe('subagent/start');
-  observe('subagent/end');
+  ctx.on('subagent/start', info => {
+    lifecycle.start(info, run => dispatch('subagent/start', info, run));
+  });
+  ctx.on('subagent/end', info => {
+    const run = lifecycle.end(info);
+    if (run) dispatch('subagent/end', info, run);
+  });
 }
 
 const bridgeExports = {
   name: 'stop-that-shit',
-  inject: ['subagents', 'workingDirectory'],
+  inject: ['agents', 'subagents', 'workingDirectory'],
   apply: plugin
 };
 module.exports = bridgeExports;

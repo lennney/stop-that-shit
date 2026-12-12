@@ -361,7 +361,8 @@ function handleAfterAction(event, options) {
     const kind = event.action.lifecycle || (event.action.completed === true ? 'joined'
       : event.action.asyncLaunched === true ? 'running' : 'unknown');
     state.delegation = applyDelegationFact(state.delegation, {
-      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases
+      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases,
+      runKey: event.runKey
     });
     for (const agentId of event.action.endedAgentIds || []) {
       state.delegation = applyDelegationFact(state.delegation, { kind: 'child_stopped', agentId });
@@ -380,8 +381,11 @@ function handleLifecycleContext(event, options) {
       ? { kind: 'child_started', agentId: event.agentId, agentAlias: event.agentAlias, reservationId: event.reservationId }
       : event.kind === 'subagent.stop' ? { kind: 'child_stopped', agentId: event.agentId }
       : { kind: event.allDelegationsStopped === true ? 'all_stopped' : 'unknown' };
-    state.delegation = applyDelegationFact(state.delegation, fact);
-    return context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError));
+    const prior = state.delegation;
+    state.delegation = applyDelegationFact(prior, { ...fact, runKey: event.runKey });
+    const reply = context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError));
+    if (event.runKey && event.kind === 'subagent.start') reply.newRun = state.delegation !== prior;
+    return reply;
   };
   // Ordinary session end carries no completion fact. Keep its context response
   // without waiting for another writer or rewriting state during shutdown.

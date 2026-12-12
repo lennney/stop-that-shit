@@ -186,6 +186,7 @@ function fromNativeEvent(hookPoint, native, context) {
       // A delegated call whose root cannot be verified is refused rather than
       // silently keyed by the child.
       requiresVerifiedRoot: key === null,
+      sourceSessionId: nativeToolSessionId(exec),
       exec: { name: exec.name, arguments: exec.arguments, callId: exec.callId },
       cwd: extra.cwd ?? exec.cwd ?? nativeSessionCwd(exec),
       ...(extra.contractCwd !== undefined ? { contractCwd: extra.contractCwd } : {})
@@ -200,22 +201,21 @@ function fromNativeEvent(hookPoint, native, context) {
     return {
       session: key || { id: '' },
       requiresVerifiedRoot: key === null,
+      sourceSessionId: nativeToolSessionId(exec),
       exec: { callId: exec.callId },
+      ...(extra.runKey ? { runKey: extra.runKey } : {}),
       result: extra.result !== undefined ? extra.result : (native && native.result)
     };
   }
 
   if (hookPoint === 'subagent/start' || hookPoint === 'subagent/end') {
-    // `runId` is the only correlator the harness provides for pairing a start
-    // with its end, and the child `id` repeats across runs of the same agent.
-    // It is carried on the normalized payload so a future consumer never has
-    // to fall back to arrival order. `ControlEvent` has no field for it, so it
-    // does not reach the event today: the adapter emits no completion facts and
-    // capacity stays reserved.
+    // Preserve the raw native fields for callers of this translator. Only
+    // a run verified by the bridge may change a root reservation.
     const info = native || {};
-    const parent = optionalIdentifier(info.parentSessionId, extra.sessionId, extra.session?.id);
+    const parent = optionalIdentifier(extra.rootSessionId, info.parentSessionId, extra.sessionId, extra.session?.id);
     const payload = {
       session: { id: parent },
+      ...(extra.runKey ? { runKey: extra.runKey } : {}),
       agentId: optionalIdentifier(info.id, info.agentId) || undefined
     };
     const runId = optionalIdentifier(info.runId);
@@ -277,14 +277,6 @@ function resultLifecycle(payload) {
   return 'unknown';
 }
 
-function responseAgentId(payload) {
-  const result = payload && payload.result;
-  if (!result || typeof result !== 'object') return null;
-  const value = result.value;
-  if (!value || typeof value !== 'object') return null;
-  return optionalIdentifier(value.agentId, value.agent_id, value.target, value.name);
-}
-
 function executionPathApi(cwd) {
   return /^[A-Za-z]:[\\/]|^\\\\/.test(cwd || '') ? nodePath.win32 : nodePath;
 }
@@ -335,12 +327,17 @@ function toControlEvent(hookPoint, payload) {
   };
 
   if (!event.sessionId) return null;
+  if (payload.sourceSessionId && payload.sourceSessionId !== event.sessionId) {
+    event.sourceSessionId = payload.sourceSessionId;
+  }
 
   if (kind === 'prompt.submit') {
     event.prompt = String((payload && payload.prompt) || (payload && payload.content) || '');
   }
 
   if (kind === 'subagent.start' || kind === 'subagent.stop') {
+    if (payload.runKey) event.runKey = payload.runKey;
+    else if (kind === 'subagent.stop') return event;
     event.agentId = optionalIdentifier(
       payload && payload.agentId,
       payload && payload.child && payload.child.id,
@@ -358,9 +355,8 @@ function toControlEvent(hookPoint, payload) {
     const actionId = toolCallId(payload);
     if (!actionId) return null;
     event.action = { id: actionId };
-    const agentId = responseAgentId(payload);
-    if (agentId) event.action.agentId = agentId;
-    event.action.lifecycle = resultLifecycle(payload);
+    if (payload.runKey) event.runKey = payload.runKey;
+    event.action.lifecycle = payload.runKey ? 'running' : resultLifecycle(payload);
     return event;
   }
 
@@ -404,7 +400,7 @@ function fromControlResult(hookPoint, result) {
     // Post-dispatch points have no way to fold text back into the settled
     // result without replacing tool output, so context is not offered there.
     if (['tools/post-execute', 'subagent/end', 'session/disposed'].includes(hookPoint)) return null;
-    return { kind: 'context', text: result.text };
+    return { kind: 'context', text: result.text, ...(result.newRun ? { newRun: true } : {}) };
   }
 
   if (result.kind === 'deny') {

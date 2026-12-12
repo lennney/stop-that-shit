@@ -445,10 +445,15 @@ prereleases, and repeat both platform checks before distributing a new archive.
   The pre-step listener can reject a malformed directive or add the contract
   acknowledgment to the downstream messages. After-tool and lifecycle
   listeners observe results and preserve downstream decisions.
-- Subagent lifecycle uses the event's direct creator and child ID. A residency
-  `runId` can distinguish runs, but does not identify the controller's
-  delegation reservation. DSH therefore retains capacity when completion is
-  uncertain.
+- Each verified local start reserves capacity in the live root, even when
+  DSH resumes a child without another tool call. The bridge derives `runKey`
+  from the direct creator, child session and `runId`. A matching local
+  `completed` event releases only that run. A stale end cannot stop a
+  resumed run in the same child.
+- While a launch awaits its result, the tool and observed run keep separate
+  slots. A successful activation links them once, after the returned name
+  resolves to the child observed during the call. Ambiguous results,
+  unverified names and execution errors leave the launch reserved.
 - The `run_code` transport stays unproven unless a deployment establishes
   binding-only execution.
 
