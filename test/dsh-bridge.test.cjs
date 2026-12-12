@@ -28,7 +28,7 @@ function setup(t) {
   }, { dataDir: path.join(temp, 'state') });
 
   return {
-    workspace, docs, nested,
+    workspace, docs, nested, listeners,
     arm(agent, directive) {
       const messages = [{ source: { kind: 'user' }, content: [{ text: directive }] }];
       return listeners.get('agent/pre-step')({ agent, messages, turn: 1 }, () => ({ kind: 'enter', messages }));
@@ -80,4 +80,54 @@ test('DSH bridge compares tool paths against the contract workspace after a dire
   const target = path.join(docs, 'note.md');
   await tool(root, 'write', '../docs/note.md', () => fs.writeFileSync(target, 'inside'));
   assert.equal(fs.readFileSync(target, 'utf8'), 'inside');
+});
+
+test('DSH dispatches each permitted step and tool once and never dispatches a refused patch', async (t) => {
+  const { workspace, nested, listeners } = setup(t);
+  const root = agent('root', workspace);
+  const messages = [{ source: { kind: 'user' }, content: '$stop-that-shit change files=docs/**' }];
+  const calls = [];
+  const step = await listeners.get('agent/pre-step')({ agent: root, messages, turn: 1 }, () => {
+    calls.push('step');
+    return { kind: 'enter', messages };
+  });
+  assert.match(step.messages.at(-1).content[0].text, /mode=change/);
+  root.session.cwd = nested;
+  const run = (callId, name, args) => listeners.get('tools/pre-execute')({
+    agent: root, callId, name, arguments: args
+  }, () => { calls.push(callId); return 'continued'; });
+  const patch = '*** Update File: ../docs/note.md\n*** Move to: docs/moved.md\n@@\n+hello';
+  const denied = await run('outside', 'apply_patch', { input: patch });
+  assert.match(denied.reason, /PATH_OUTSIDE_CONTRACT/);
+  assert.equal(await run('read', 'read', { file_path: '../docs/note.md' }), 'continued');
+  const output = { command: 'git diff --output=note.md', workdir: '../docs', file_path: 'note.md' };
+  assert.equal(await run('inside', 'bash', output), 'continued');
+  assert.equal((await run('wrong-directory', 'bash', { ...output, workdir: '.' })).kind, 'deny');
+  assert.deepEqual(calls, ['step', 'read', 'inside']);
+});
+
+test('DSH retains a delegation after execution errors and similar child IDs, but releases a denied launch', async (t) => {
+  const { workspace, arm, listeners } = setup(t);
+  for (const [id, result, retained] of [
+    ['error', { kind: 'error' }, true],
+    ['accepted', { kind: 'accept', value: { agentId: 'worker-1' } }, true],
+    ['denied', { kind: 'deny' }, false]
+  ]) {
+    const root = agent(id, workspace);
+    await arm(root, '$stop-that-shit change agents=1');
+    const first = { agent: root, callId: 'first', name: 'subagent', arguments: {} };
+    const before = listeners.get('tools/pre-execute');
+    assert.equal(await before(first, () => 'started'), 'started');
+    let settled = 0;
+    const observed = await listeners.get('tools/post-execute')(first, result, () => {
+      settled += 1;
+      return result;
+    });
+    assert.equal(observed, result);
+    assert.equal(settled, 1);
+    listeners.get('subagent/end')({ parentSessionId: id, id: 'worker-11', runId: 'other-run' });
+    const next = await before({ ...first, callId: 'second' }, () => 'continued');
+    if (retained) assert.match(next.reason, /AGENT_BUDGET_EXHAUSTED/, id);
+    else assert.equal(next, 'continued');
+  }
 });

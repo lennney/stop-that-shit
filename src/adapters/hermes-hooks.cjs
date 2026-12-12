@@ -18,6 +18,26 @@ const EVENT_KIND = {
   on_session_end: 'session.end'
 };
 
+// Timeout and interruption can both be reported while a worker is alive.
+const SETTLED_CHILD_STATUSES = new Set(['completed', 'failed', 'error']);
+
+function delegationResult(id, result) {
+  if (typeof result === 'string') {
+    try { result = JSON.parse(result); } catch { return { id, lifecycle: 'unknown' }; }
+  }
+  if (result?.status === 'dispatched' && result.mode === 'background') {
+    const action = { id, lifecycle: 'running' };
+    if (Array.isArray(result.subagent_ids)) {
+      action.agentAliases = result.subagent_ids.filter(alias => typeof alias === 'string' && alias);
+    }
+    return action;
+  }
+  const entries = result?.results;
+  const joined = Array.isArray(entries) && entries.length
+    && entries.every(entry => SETTLED_CHILD_STATUSES.has(entry?.status));
+  return { id, lifecycle: joined ? 'joined' : 'unknown' };
+}
+
 function toControlEvent(input) {
   if (!input || typeof input !== 'object') return null;
   const kind = EVENT_KIND[input.hook_event_name];
@@ -47,7 +67,7 @@ function toControlEvent(input) {
     const analysis = analyzeHermesTool(input.tool_name, input.tool_input, input.cwd);
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (analysis.mutability === 'delegate' && !actionId) return null;
-    const action = {
+    event.action = {
       id: actionId,
       name: String(input.tool_name || 'unknown'),
       input: input.tool_input,
@@ -56,35 +76,17 @@ function toControlEvent(input) {
       cwd: input.cwd,
       unboundedDelegation: false
     };
-    event.action = {
-      ...action
-    };
   }
 
   if (kind === 'action.after') {
     if (input.tool_name !== 'delegate_task') return null;
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (!actionId) return null;
-    event.action = { id: String(actionId) };
-    event.action.lifecycle = 'unknown';
-    if (input.tool_name === 'delegate_task') {
-      let result = extra.result;
-      if (typeof result === 'string') { try { result = JSON.parse(result); } catch { result = null; } }
-      if (result && result.status === 'dispatched' && result.mode === 'background') {
-        event.action.lifecycle = 'running';
-        if (Array.isArray(result.subagent_ids)) {
-          event.action.agentAliases = result.subagent_ids.filter(id => typeof id === 'string' && id);
-        }
-      } else if (result && Array.isArray(result.results) && result.results.length
-          && result.results.every(entry => entry && ['completed', 'failed', 'error'].includes(entry.status))) {
-        event.action.lifecycle = 'joined';
-      }
-    }
+    event.action = delegationResult(actionId, extra.result);
   }
 
   if (kind === 'subagent.start' || kind === 'subagent.stop') {
-    // timeout/interrupted hooks can fire while a worker is still alive.
-    if (kind === 'subagent.stop' && !['completed', 'failed', 'error'].includes(extra.child_status)) return null;
+    if (kind === 'subagent.stop' && !SETTLED_CHILD_STATUSES.has(extra.child_status)) return null;
     if (kind === 'subagent.start') {
       const alias = optionalIdentifier(extra.child_subagent_id, input.child_subagent_id);
       if (alias) event.agentAlias = alias;

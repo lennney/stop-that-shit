@@ -1,11 +1,11 @@
 'use strict';
 
-const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = require('../manifest-dependencies.cjs');
-
 const nodePath = require('node:path');
+const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = require('../manifest-dependencies.cjs');
+const { analyzeFile, inputText, isWindowsAbsolute } = require('../tool-facts.cjs');
 const { analyzeShellInput, classifyShell } = require('../shell-analysis.cjs');
-const { detectDependencyIntent: detectCodexDependencyIntent } = require('./codex-tool-classifier.cjs');
-const { detectHashIntent: detectToolHashIntent } = require('../hash-intent.cjs');
+const { isLegacyShellName } = require('../legacy-tool-names.cjs');
+const { detectHashIntent: detectToolHashIntent, patchHashIntent } = require('../hash-intent.cjs');
 
 const READ_TOOLS = new Set([
   'read_file',
@@ -51,10 +51,6 @@ function classifyHermesTool(toolName, toolInput) {
   return 'unknown';
 }
 
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
-}
-
 function normalizePath(value, cwd) {
   const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
   if (!raw) return '';
@@ -76,18 +72,12 @@ function extractAffectedPaths(toolName, toolInput, cwd) {
   const name = String(toolName || '');
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
 
-  if (name === 'write_file') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (name !== 'patch') return [];
-
   const mode = input.mode || 'replace';
-  if (mode === 'replace') {
+  if (name === 'write_file' || (name === 'patch' && mode === 'replace')) {
     const target = normalizePath(input.path, cwd);
     return target ? [target] : [];
   }
-  if (mode !== 'patch') return [];
+  if (name !== 'patch' || mode !== 'patch') return [];
 
   const paths = [];
   for (const line of String(input.patch || '').split(/\r?\n/)) {
@@ -102,43 +92,53 @@ function extractAffectedPaths(toolName, toolInput, cwd) {
   return [...new Set(paths.filter(Boolean))];
 }
 
-function codexIntentInput(toolName, toolInput) {
+function analyzeHermesTool(toolName, toolInput, cwd) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
-  return { path: input.path, content: input.new_string };
-}
+  if (toolName === 'terminal') return { ...analyzeShellInput(input), affectedPaths: [] };
 
-function codexToolName(toolName, toolInput) {
-  if (toolName === 'terminal') return 'exec_command';
-  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
-  if (toolName === 'write_file') return 'Write';
-  return String(toolName || '');
+  const affectedPaths = extractAffectedPaths(toolName, input, cwd);
+  if (toolName === 'write_file') {
+    return analyzeFile({
+      filePath: input.file_path || input.path, content: inputText(input), affectedPath: affectedPaths[0],
+      dependencyIntent: manifestDependencyIntent(input.path, input.content)
+    });
+  }
+  if (toolName === 'patch' && input.mode !== 'patch') {
+    return analyzeFile({
+      filePath: input.path, content: input.new_string, affectedPath: affectedPaths[0],
+      dependencyIntent: manifestEditDependencyIntent(input.path, toolInput.old_string, input.new_string)
+    });
+  }
+
+  // Legacy names provide intent only. They never confer a Hermes tool's
+  // mutability, path evidence, or delegation authority.
+  const name = String(toolName || '');
+  const mutability = classifyHermesTool(name, input);
+  if (isLegacyShellName(name)) {
+    const { hashIntent, dependencyIntent } = analyzeShellInput(input);
+    return { mutability, hashIntent, dependencyIntent, affectedPaths };
+  }
+  if (toolName === 'patch' || name === 'apply_patch') {
+    // Hash evidence follows the legacy text precedence. Manifest edits
+    // and native move targets come only from the patch field.
+    return {
+      mutability, hashIntent: patchHashIntent(inputText(input)),
+      dependencyIntent: patchDependencyIntent(input.patch), affectedPaths
+    };
+  }
+  return {
+    mutability, hashIntent: detectToolHashIntent(name, input),
+    dependencyIntent: name === 'Write' && manifestDependencyIntent(input.path, input.content),
+    affectedPaths
+  };
 }
 
 function detectDependencyIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
-  const name = codexToolName(toolName, toolInput);
-  const input = codexIntentInput(toolName, toolInput);
-  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
-  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
-  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
-  return detectCodexDependencyIntent(name, input);
+  return analyzeHermesTool(toolName, toolInput).dependencyIntent;
 }
 
 function detectHashIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
-  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
-}
-
-function analyzeHermesTool(toolName, toolInput, cwd) {
-  const analysis = toolName === 'terminal'
-    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
-    : {
-      mutability: classifyHermesTool(toolName, toolInput),
-      hashIntent: detectHashIntent(toolName, toolInput),
-      dependencyIntent: detectDependencyIntent(toolName, toolInput)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
+  return analyzeHermesTool(toolName, toolInput ?? {}).hashIntent;
 }
 
 module.exports = {

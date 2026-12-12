@@ -178,6 +178,35 @@ test('classifies only the explicit Hermes tool table and reuses shell evidence',
   assert.equal(classifyHermesTool('execute_code', { code: 'print(1)' }), 'unknown');
 });
 
+test('Hermes uses legacy tool names for intent only, even for a proven shell read', (t) => {
+  const { handleHermesHook, toControlEvent } = adapter();
+  const session = 'hermes-legacy-tools';
+  const options = workspace(t);
+  const manifest = '{"dependencies":{"demo":"1"}}';
+  const code = 'createHash("sha256")';
+  for (const [name, input, hash, dependency] of [
+    ['Bash', { command: 'git status' }, false, false],
+    ['exec_command', { command: 'npm install demo' }, false, true],
+    ['shell_command', { content: 'sha256sum artifact' }, true, false],
+    ['Write', { path: 'package.json', content: manifest }, false, true],
+    ['Edit', { file_path: 'sample.js', new_string: code }, true, false],
+    ['apply_patch', { patch: '*** Add File: package.json\n+' + manifest }, false, true],
+    ['mcp__files__write', { path: 'sample.js', content: code }, false, false]
+  ]) {
+    const { action } = toControlEvent(pre(session, name, input));
+    assert.equal(action.name, name);
+    assert.equal(action.mutability, 'unknown', name);
+    assert.deepEqual(action.affectedPaths, [], name);
+    assert.equal(action.hashIntent, hash, name);
+    assert.equal(action.dependencyIntent, dependency, name);
+    assert.equal(action.analysisReason, undefined, name);
+  }
+  handleHermesHook(prompt(session, '$stop-that-shit review'), options);
+  const status = { command: 'git status' };
+  assert.match(handleHermesHook(pre(session, 'Bash', status), options).message, /MUTABILITY_UNPROVEN/);
+  assert.equal(handleHermesHook(pre(session, 'terminal', status), options), null);
+});
+
 test('maps Hermes delegate_task inputs to the number of new child agents', () => {
   const { toControlEvent } = adapter();
   const single = toControlEvent(pre('count-session', 'delegate_task', { goal: 'Inspect the controller' }));
@@ -476,6 +505,24 @@ for (const mode of ['sync', 'background']) {
     });
   }
 }
+
+test('Hermes keeps a batch reserved on missing or timed-out results and releases a settled batch', (t) => {
+  const { handleHermesHook } = adapter();
+  const options = workspace(t);
+  const session = 'mixed-batch';
+  const tasks = { tasks: [{ goal: 'Inspect input' }, { goal: 'Inspect output' }] };
+  const submit = event => handleHermesHook(event, options);
+  submit(prompt(session, '$stop-that-shit change agents=2'));
+  assert.equal(submit(pre(session, 'delegate_task', tasks)), null);
+  const result = value => submit(post(session, 'delegate_task', tasks, 'delegate_task-call', { result: value }));
+  const next = id => submit({ ...pre(session, 'delegate_task', { goal: 'Inspect another file' }), tool_call_id: id });
+  result('unavailable');
+  assert.match(next('after-error').message, /AGENT_BUDGET_EXHAUSTED/);
+  result({ results: [{ status: 'completed' }, { status: 'timeout' }] });
+  assert.match(next('after-timeout').message, /AGENT_BUDGET_EXHAUSTED/);
+  result({ results: [{ status: 'completed' }, { status: 'failed' }] });
+  assert.equal(next('after-join'), null);
+});
 
 test('Hermes delegation control actions do not reserve agent slots', (t) => {
   const { handleHermesHook } = adapter();

@@ -24,6 +24,26 @@ const EVENT_KIND = {
   on_session_end: 'session.end'
 };
 
+// Timeout and interruption can both be reported while a worker is alive.
+const SETTLED_CHILD_STATUSES = new Set(['completed', 'failed', 'error']);
+
+function delegationResult(id, result) {
+  if (typeof result === 'string') {
+    try { result = JSON.parse(result); } catch { return { id, lifecycle: 'unknown' }; }
+  }
+  if (result?.status === 'dispatched' && result.mode === 'background') {
+    const action = { id, lifecycle: 'running' };
+    if (Array.isArray(result.subagent_ids)) {
+      action.agentAliases = result.subagent_ids.filter(alias => typeof alias === 'string' && alias);
+    }
+    return action;
+  }
+  const entries = result?.results;
+  const joined = Array.isArray(entries) && entries.length
+    && entries.every(entry => SETTLED_CHILD_STATUSES.has(entry?.status));
+  return { id, lifecycle: joined ? 'joined' : 'unknown' };
+}
+
 function toControlEvent(input) {
   if (!input || typeof input !== 'object') return null;
   const kind = EVENT_KIND[input.hook_event_name];
@@ -53,7 +73,7 @@ function toControlEvent(input) {
     const analysis = analyzeHermesTool(input.tool_name, input.tool_input, input.cwd);
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (analysis.mutability === 'delegate' && !actionId) return null;
-    const action = {
+    event.action = {
       id: actionId,
       name: String(input.tool_name || 'unknown'),
       input: input.tool_input,
@@ -62,35 +82,17 @@ function toControlEvent(input) {
       cwd: input.cwd,
       unboundedDelegation: false
     };
-    event.action = {
-      ...action
-    };
   }
 
   if (kind === 'action.after') {
     if (input.tool_name !== 'delegate_task') return null;
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (!actionId) return null;
-    event.action = { id: String(actionId) };
-    event.action.lifecycle = 'unknown';
-    if (input.tool_name === 'delegate_task') {
-      let result = extra.result;
-      if (typeof result === 'string') { try { result = JSON.parse(result); } catch { result = null; } }
-      if (result && result.status === 'dispatched' && result.mode === 'background') {
-        event.action.lifecycle = 'running';
-        if (Array.isArray(result.subagent_ids)) {
-          event.action.agentAliases = result.subagent_ids.filter(id => typeof id === 'string' && id);
-        }
-      } else if (result && Array.isArray(result.results) && result.results.length
-          && result.results.every(entry => entry && ['completed', 'failed', 'error'].includes(entry.status))) {
-        event.action.lifecycle = 'joined';
-      }
-    }
+    event.action = delegationResult(actionId, extra.result);
   }
 
   if (kind === 'subagent.start' || kind === 'subagent.stop') {
-    // timeout/interrupted hooks can fire while a worker is still alive.
-    if (kind === 'subagent.stop' && !['completed', 'failed', 'error'].includes(extra.child_status)) return null;
+    if (kind === 'subagent.stop' && !SETTLED_CHILD_STATUSES.has(extra.child_status)) return null;
     if (kind === 'subagent.start') {
       const alias = optionalIdentifier(extra.child_subagent_id, input.child_subagent_id);
       if (alias) event.agentAlias = alias;
@@ -2873,12 +2875,12 @@ module.exports = { ScopedStateUnavailableError, resolve, read, update, effective
 "src/adapters/hermes-tool-classifier.cjs": function(module, exports, __require) {
 'use strict';
 
-const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-
 const nodePath = require('node:path');
+const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+const { analyzeFile, inputText, isWindowsAbsolute } = __require("src/tool-facts.cjs");
 const { analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
-const { detectDependencyIntent: detectCodexDependencyIntent } = __require("src/adapters/codex-tool-classifier.cjs");
-const { detectHashIntent: detectToolHashIntent } = __require("src/hash-intent.cjs");
+const { isLegacyShellName } = __require("src/legacy-tool-names.cjs");
+const { detectHashIntent: detectToolHashIntent, patchHashIntent } = __require("src/hash-intent.cjs");
 
 const READ_TOOLS = new Set([
   'read_file',
@@ -2924,10 +2926,6 @@ function classifyHermesTool(toolName, toolInput) {
   return 'unknown';
 }
 
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
-}
-
 function normalizePath(value, cwd) {
   const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
   if (!raw) return '';
@@ -2949,18 +2947,12 @@ function extractAffectedPaths(toolName, toolInput, cwd) {
   const name = String(toolName || '');
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
 
-  if (name === 'write_file') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (name !== 'patch') return [];
-
   const mode = input.mode || 'replace';
-  if (mode === 'replace') {
+  if (name === 'write_file' || (name === 'patch' && mode === 'replace')) {
     const target = normalizePath(input.path, cwd);
     return target ? [target] : [];
   }
-  if (mode !== 'patch') return [];
+  if (name !== 'patch' || mode !== 'patch') return [];
 
   const paths = [];
   for (const line of String(input.patch || '').split(/\r?\n/)) {
@@ -2975,43 +2967,53 @@ function extractAffectedPaths(toolName, toolInput, cwd) {
   return [...new Set(paths.filter(Boolean))];
 }
 
-function codexIntentInput(toolName, toolInput) {
+function analyzeHermesTool(toolName, toolInput, cwd) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
-  return { path: input.path, content: input.new_string };
-}
+  if (toolName === 'terminal') return { ...analyzeShellInput(input), affectedPaths: [] };
 
-function codexToolName(toolName, toolInput) {
-  if (toolName === 'terminal') return 'exec_command';
-  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
-  if (toolName === 'write_file') return 'Write';
-  return String(toolName || '');
+  const affectedPaths = extractAffectedPaths(toolName, input, cwd);
+  if (toolName === 'write_file') {
+    return analyzeFile({
+      filePath: input.file_path || input.path, content: inputText(input), affectedPath: affectedPaths[0],
+      dependencyIntent: manifestDependencyIntent(input.path, input.content)
+    });
+  }
+  if (toolName === 'patch' && input.mode !== 'patch') {
+    return analyzeFile({
+      filePath: input.path, content: input.new_string, affectedPath: affectedPaths[0],
+      dependencyIntent: manifestEditDependencyIntent(input.path, toolInput.old_string, input.new_string)
+    });
+  }
+
+  // Legacy names provide intent only. They never confer a Hermes tool's
+  // mutability, path evidence, or delegation authority.
+  const name = String(toolName || '');
+  const mutability = classifyHermesTool(name, input);
+  if (isLegacyShellName(name)) {
+    const { hashIntent, dependencyIntent } = analyzeShellInput(input);
+    return { mutability, hashIntent, dependencyIntent, affectedPaths };
+  }
+  if (toolName === 'patch' || name === 'apply_patch') {
+    // Hash evidence follows the legacy text precedence. Manifest edits
+    // and native move targets come only from the patch field.
+    return {
+      mutability, hashIntent: patchHashIntent(inputText(input)),
+      dependencyIntent: patchDependencyIntent(input.patch), affectedPaths
+    };
+  }
+  return {
+    mutability, hashIntent: detectToolHashIntent(name, input),
+    dependencyIntent: name === 'Write' && manifestDependencyIntent(input.path, input.content),
+    affectedPaths
+  };
 }
 
 function detectDependencyIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
-  const name = codexToolName(toolName, toolInput);
-  const input = codexIntentInput(toolName, toolInput);
-  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
-  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
-  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
-  return detectCodexDependencyIntent(name, input);
+  return analyzeHermesTool(toolName, toolInput).dependencyIntent;
 }
 
 function detectHashIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
-  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
-}
-
-function analyzeHermesTool(toolName, toolInput, cwd) {
-  const analysis = toolName === 'terminal'
-    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
-    : {
-      mutability: classifyHermesTool(toolName, toolInput),
-      hashIntent: detectHashIntent(toolName, toolInput),
-      dependencyIntent: detectDependencyIntent(toolName, toolInput)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
+  return analyzeHermesTool(toolName, toolInput ?? {}).hashIntent;
 }
 
 module.exports = {
@@ -3174,6 +3176,137 @@ function patchDependencyIntent(patch) {
 }
 
 module.exports = { manifestDependencyIntent, manifestEditDependencyIntent, patchDependencyIntent };
+
+},
+"src/tool-facts.cjs": function(module, exports, __require) {
+'use strict';
+
+const nodePath = require('node:path');
+const { fileHashIntent, patchHashIntent } = __require("src/hash-intent.cjs");
+const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+
+function normalizeNativePath(value, cwd) {
+  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  if (cwd && nodePath.isAbsolute(normalized)) {
+    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
+  }
+  return normalized.replace(/^\.\//, '');
+}
+
+function isWindowsAbsolute(value) {
+  return /^[A-Za-z]:[\\/]/.test(String(value || '')) || /^\\\\[^\\]+\\[^\\]+/.test(String(value || ''));
+}
+
+// Used by adapters that accept Windows paths even on a non-Windows runtime.
+// Literal paths and native-only paths have different normalization rules.
+function normalizeToolPath(value, cwd) {
+  const raw = String(value || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!raw) return '';
+
+  const windowsStyle = isWindowsAbsolute(raw) || isWindowsAbsolute(cwd);
+  const pathApi = windowsStyle ? nodePath.win32 : nodePath;
+  let normalized = raw.replace(/\\/g, '/');
+  const normalizedCwd = String(cwd || '').replace(/\\/g, '/');
+
+  if (cwd && (pathApi.isAbsolute(raw) || isWindowsAbsolute(raw))) {
+    try {
+      normalized = pathApi.relative(String(cwd), raw).replace(/\\/g, '/');
+    } catch {
+      normalized = raw.replace(/\\/g, '/');
+    }
+  } else if (normalizedCwd && normalized.startsWith(normalizedCwd.replace(/\/+$/, '') + '/')) {
+    normalized = normalized.slice(normalizedCwd.replace(/\/+$/, '').length + 1);
+  }
+
+  return normalized.replace(/^\.\//, '');
+}
+
+function inputText(input, fallback = '') {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return '';
+  return String(input.command || input.patch || input.content || input.new_string || fallback || '');
+}
+
+// The raw file extension determines hash intent. Scope checks use the
+// adapter's normalized target, which can differ even for the same write.
+function analyzeFile({ filePath, content, affectedPath, dependencyIntent = false }) {
+  return {
+    mutability: 'write',
+    hashIntent: fileHashIntent(filePath, content),
+    dependencyIntent,
+    affectedPaths: affectedPath ? [affectedPath] : []
+  };
+}
+
+// Only for the Add/Update/Delete and Move to grammar. Each host owns the
+// selection and validation of its paths, including alternate rename syntaxes.
+function patchAffectedPaths(text, cwd, normalize = normalizeNativePath) {
+  const paths = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
+      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (match) paths.push(normalize(match[1], cwd));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+function analyzePatch(text, affectedPaths) {
+  return {
+    mutability: 'write',
+    hashIntent: patchHashIntent(text),
+    dependencyIntent: patchDependencyIntent(text),
+    affectedPaths
+  };
+}
+
+module.exports = {
+  analyzeFile, analyzePatch, inputText, isWindowsAbsolute,
+  normalizeNativePath, normalizeToolPath, patchAffectedPaths
+};
+
+},
+"src/hash-intent.cjs": function(module, exports, __require) {
+'use strict';
+
+const { analyzeShell } = __require("src/shell-analysis.cjs");
+
+const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
+const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
+
+function containsHashApi(text) {
+  return HASH_API.test(String(text || ''));
+}
+
+function fileHashIntent(filePath, content) {
+  return CODE_PATH.test(String(filePath || '')) && containsHashApi(content);
+}
+
+function patchHashIntent(patch) {
+  const added = String(patch || '').split(/\r?\n/)
+    .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
+  return containsHashApi(added);
+}
+
+// Preserve the original tool-input API for callers using these common shapes.
+// Native adapters can pass file content or patches directly to the helpers.
+function detectHashIntent(toolName, toolInput) {
+  const name = String(toolName || '');
+  const text = typeof toolInput === 'string' ? toolInput
+    : toolInput && typeof toolInput === 'object'
+      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '')
+      : '';
+  if (!text) return false;
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    return analyzeShell(text).hashIntent;
+  }
+  if (name === 'apply_patch') return patchHashIntent(text);
+  if (name === 'Edit' || name === 'Write') {
+    return fileHashIntent(toolInput && (toolInput.file_path || toolInput.path), text);
+  }
+  return false;
+}
+
+module.exports = { containsHashApi, fileHashIntent, patchHashIntent, detectHashIntent };
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -3524,213 +3657,6 @@ function analyzeShellInput(toolInput) {
 }
 
 module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
-
-},
-"src/adapters/codex-tool-classifier.cjs": function(module, exports, __require) {
-'use strict';
-
-const { analyzeShell, analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
-const { analyzeFile, analyzePatch, inputText, normalizeNativePath, patchAffectedPaths } = __require("src/tool-facts.cjs");
-const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-const { detectHashIntent } = __require("src/hash-intent.cjs");
-const { classifyToolName } = __require("src/legacy-tool-names.cjs");
-
-const CONTROL_TOOLS = new Set(['send_input', 'update_plan', 'request_user_input', 'request_user_input_async', 'wait', 'wait_agent', 'interrupt_agent', 'close_agent']);
-// Match the host's known flattened namespaces exactly; do not strip arbitrary
-// prefixes from MCP or third-party tool names.
-const CODEX_TOOL_NAMES = new Map([
-  ...['send_input', 'resume_agent', 'wait_agent', 'close_agent']
-    .map(name => [`multi_agent_v1${name}`, name]),
-  ...['spawn_agent', 'followup_task', 'send_message', 'list_agents', 'wait_agent', 'interrupt_agent']
-    .map(name => [`collaboration${name}`, name])
-]);
-
-function extractAffectedPaths(toolName, toolInput, cwd) {
-  const name = String(toolName || '');
-  if (name === 'Edit' || name === 'Write') {
-    const filePath = normalizeNativePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
-    return filePath ? [filePath] : [];
-  }
-  return name === 'apply_patch' ? patchAffectedPaths(inputText(toolInput), cwd) : [];
-}
-
-function detectDependencyIntent(toolName, toolInput) {
-  const name = String(toolName || '');
-  const text = inputText(toolInput);
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return analyzeShell(text).dependencyIntent;
-  }
-  if (name === 'apply_patch') return patchDependencyIntent(text);
-  return false;
-}
-
-function canonicalCodexToolName(toolName) {
-  const name = String(toolName || '');
-  return CODEX_TOOL_NAMES.get(name) || name;
-}
-
-function classifyCodexTool(toolName, toolInput) {
-  const name = canonicalCodexToolName(toolName);
-  if (name === 'apply_patch' || name === 'Edit' || name === 'Write') return 'write';
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return classifyShell(toolInput && toolInput.command);
-  }
-  if (name === 'Agent' || name === 'spawn_agent') return 'delegate';
-  if (name === 'mcp__codex_app__wait_threads') return 'read';
-  if (CONTROL_TOOLS.has(name)) return 'control';
-  return classifyToolName(name);
-}
-
-function analyzeCodexTool(toolName, toolInput, cwd) {
-  const name = canonicalCodexToolName(toolName);
-  if (name === 'apply_patch') {
-    const text = inputText(toolInput);
-    return analyzePatch(text, patchAffectedPaths(text, cwd));
-  }
-  if (name === 'Edit' || name === 'Write') {
-    const filePath = toolInput && (toolInput.file_path || toolInput.path);
-    return analyzeFile({ filePath, content: inputText(toolInput), affectedPath: normalizeNativePath(filePath, cwd) });
-  }
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return { ...analyzeShellInput(toolInput), affectedPaths: [] };
-  }
-  return {
-    mutability: classifyCodexTool(name, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: []
-  };
-}
-
-module.exports = { analyzeCodexTool, analyzeShell, canonicalCodexToolName, classifyCodexTool, classifyShell, detectDependencyIntent, detectHashIntent, extractAffectedPaths };
-
-},
-"src/tool-facts.cjs": function(module, exports, __require) {
-'use strict';
-
-const nodePath = require('node:path');
-const { fileHashIntent, patchHashIntent } = __require("src/hash-intent.cjs");
-const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-
-function normalizeNativePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
-  if (cwd && nodePath.isAbsolute(normalized)) {
-    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
-  }
-  return normalized.replace(/^\.\//, '');
-}
-
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(String(value || '')) || /^\\\\[^\\]+\\[^\\]+/.test(String(value || ''));
-}
-
-// Used by adapters that accept Windows paths even on a non-Windows runtime.
-// Literal paths and native-only paths have different normalization rules.
-function normalizeToolPath(value, cwd) {
-  const raw = String(value || '').trim().replace(/^['"]|['"]$/g, '');
-  if (!raw) return '';
-
-  const windowsStyle = isWindowsAbsolute(raw) || isWindowsAbsolute(cwd);
-  const pathApi = windowsStyle ? nodePath.win32 : nodePath;
-  let normalized = raw.replace(/\\/g, '/');
-  const normalizedCwd = String(cwd || '').replace(/\\/g, '/');
-
-  if (cwd && (pathApi.isAbsolute(raw) || isWindowsAbsolute(raw))) {
-    try {
-      normalized = pathApi.relative(String(cwd), raw).replace(/\\/g, '/');
-    } catch {
-      normalized = raw.replace(/\\/g, '/');
-    }
-  } else if (normalizedCwd && normalized.startsWith(normalizedCwd.replace(/\/+$/, '') + '/')) {
-    normalized = normalized.slice(normalizedCwd.replace(/\/+$/, '').length + 1);
-  }
-
-  return normalized.replace(/^\.\//, '');
-}
-
-function inputText(input, fallback = '') {
-  if (typeof input === 'string') return input;
-  if (!input || typeof input !== 'object') return '';
-  return String(input.command || input.patch || input.content || input.new_string || fallback || '');
-}
-
-// The raw file extension determines hash intent. Scope checks use the
-// adapter's normalized target, which can differ even for the same write.
-function analyzeFile({ filePath, content, affectedPath, dependencyIntent = false }) {
-  return {
-    mutability: 'write',
-    hashIntent: fileHashIntent(filePath, content),
-    dependencyIntent,
-    affectedPaths: affectedPath ? [affectedPath] : []
-  };
-}
-
-// Only for the Add/Update/Delete and Move to grammar. Each host owns the
-// selection and validation of its paths, including alternate rename syntaxes.
-function patchAffectedPaths(text, cwd, normalize = normalizeNativePath) {
-  const paths = [];
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
-      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
-    if (match) paths.push(normalize(match[1], cwd));
-  }
-  return [...new Set(paths.filter(Boolean))];
-}
-
-function analyzePatch(text, affectedPaths) {
-  return {
-    mutability: 'write',
-    hashIntent: patchHashIntent(text),
-    dependencyIntent: patchDependencyIntent(text),
-    affectedPaths
-  };
-}
-
-module.exports = {
-  analyzeFile, analyzePatch, inputText, isWindowsAbsolute,
-  normalizeNativePath, normalizeToolPath, patchAffectedPaths
-};
-
-},
-"src/hash-intent.cjs": function(module, exports, __require) {
-'use strict';
-
-const { analyzeShell } = __require("src/shell-analysis.cjs");
-
-const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
-const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
-
-function containsHashApi(text) {
-  return HASH_API.test(String(text || ''));
-}
-
-function fileHashIntent(filePath, content) {
-  return CODE_PATH.test(String(filePath || '')) && containsHashApi(content);
-}
-
-function patchHashIntent(patch) {
-  const added = String(patch || '').split(/\r?\n/)
-    .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
-  return containsHashApi(added);
-}
-
-// Preserve the original tool-input API for callers using these common shapes.
-// Native adapters can pass file content or patches directly to the helpers.
-function detectHashIntent(toolName, toolInput) {
-  const name = String(toolName || '');
-  const text = typeof toolInput === 'string' ? toolInput
-    : toolInput && typeof toolInput === 'object'
-      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '')
-      : '';
-  if (!text) return false;
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return analyzeShell(text).hashIntent;
-  }
-  if (name === 'apply_patch') return patchHashIntent(text);
-  if (name === 'Edit' || name === 'Write') {
-    return fileHashIntent(toolInput && (toolInput.file_path || toolInput.path), text);
-  }
-  return false;
-}
-
-module.exports = { containsHashApi, fileHashIntent, patchHashIntent, detectHashIntent };
 
 },
 "src/legacy-tool-names.cjs": function(module, exports, __require) {

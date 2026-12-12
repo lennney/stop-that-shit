@@ -244,26 +244,15 @@ function dshTurnId(payload) {
 // The harness reports the caller agent on a tool execution. Subagent-scoped
 // children inherit the parent session identity unless the host supplies its
 // own, which keeps one contract per session instead of one per agent.
-function dshHost(payload, event) {
+function dshHost(payload, turnId) {
   return {
     family: 'deepseek-harness',
     model: (payload && payload.model) || null,
     permissionMode: (payload && payload.permissionMode) || null,
     agentId: (payload && payload.agentId) || null,
     agentType: (payload && payload.agentType) || (payload && payload.agent && payload.agent.type) || null,
-    turnId: event.turnId
+    turnId
   };
-}
-
-function toolName(payload) {
-  const exec = payload && payload.exec;
-  return String((exec && exec.name) || (payload && payload.toolName) || '');
-}
-
-function toolInput(payload) {
-  const exec = payload && payload.exec;
-  if (exec && exec.arguments !== undefined) return exec.arguments;
-  return payload && payload.toolInput;
 }
 
 function toolCallId(payload) {
@@ -300,17 +289,49 @@ function executionPathApi(cwd) {
   return /^[A-Za-z]:[\\/]|^\\\\/.test(cwd || '') ? nodePath.win32 : nodePath;
 }
 
+function beforeToolAction(payload) {
+  const { exec, cwd } = payload;
+  const name = String(exec?.name || payload.toolName || '');
+  const input = exec?.arguments !== undefined ? exec.arguments : payload.toolInput;
+  const contractCwd = payload.contractCwd ?? cwd;
+  const pathApi = executionPathApi(cwd);
+  const toolCwd = cwd && isShellTool(name) && typeof input?.workdir === 'string'
+    ? pathApi.resolve(cwd, input.workdir)
+    : cwd;
+  const analysis = analyzeDshTool(name, input, toolCwd);
+  const id = toolCallId(payload);
+  if (analysis.mutability === 'delegate' && !id) return null;
+
+  // Resolve each target where the tool runs, then compare it with the
+  // original workspace of the root session.
+  const affectedPaths = toolCwd && toolCwd !== contractCwd
+    ? analysis.affectedPaths.map(file => pathApi.resolve(toolCwd, file))
+    : analysis.affectedPaths;
+  const action = {
+    id, name: name || 'unknown', input,
+    ...analysis,
+    affectedPaths,
+    cwd: contractCwd,
+    unboundedDelegation: isUnboundedDelegation(name)
+  };
+  // A message can wake a teammate. A delayed end from a previous run cannot
+  // confirm that the new run has also finished.
+  if (name === 'send_message') action.delegationLifecycleUnproven = true;
+  return action;
+}
+
 function toControlEvent(hookPoint, payload) {
   const kind = EVENT_KIND[hookPoint];
   if (!kind) return null;
 
+  const turnId = dshTurnId(payload);
   const event = {
     protocolVersion: PROTOCOL_VERSION,
     lifecycleVersion: 2,
     kind,
     sessionId: dshSessionId(payload),
-    turnId: dshTurnId(payload),
-    host: dshHost(payload, { turnId: dshTurnId(payload) })
+    turnId,
+    host: dshHost(payload, turnId)
   };
 
   if (!event.sessionId) return null;
@@ -329,36 +350,8 @@ function toControlEvent(hookPoint, payload) {
   }
 
   if (kind === 'action.before') {
-    const name = toolName(payload);
-    const input = toolInput(payload);
-    const cwd = payload && payload.cwd;
-    const contractCwd = (payload && payload.contractCwd) ?? cwd;
-    const pathApi = executionPathApi(cwd);
-    const toolCwd = cwd && isShellTool(name) && typeof input?.workdir === 'string'
-      ? pathApi.resolve(cwd, input.workdir)
-      : cwd;
-    const analysis = analyzeDshTool(name, input, toolCwd);
-    // Classifiers return paths relative to where the tool runs. The contract
-    // must still compare them against the root session's original workspace.
-    const affectedPaths = toolCwd && toolCwd !== contractCwd
-      ? analysis.affectedPaths.map((file) => pathApi.resolve(toolCwd, file))
-      : analysis.affectedPaths;
-    const actionId = toolCallId(payload);
-    if (analysis.mutability === 'delegate' && !actionId) return null;
-    event.action = {
-      id: actionId,
-      name: name || 'unknown',
-      input,
-      ...analysis,
-      affectedPaths,
-      cwd: contractCwd,
-      unboundedDelegation: isUnboundedDelegation(name)
-    };
-    // The harness `send_message` tool can wake a teammate that already stopped.
-    // `subagent/end` carries no run identity that separates that new run from a
-    // delayed report about the previous one.
-    if (name === 'send_message') event.action.delegationLifecycleUnproven = true;
-    return event;
+    event.action = beforeToolAction(payload);
+    if (!event.action) return null;
   }
 
   if (kind === 'action.after') {
