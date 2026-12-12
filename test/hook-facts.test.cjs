@@ -116,7 +116,7 @@ for (const [family, hook, directive] of [
       fs.cpSync(path.join(source, file), path.join(cwd, file), {
         recursive: true,
         filter: from => path.basename(path.dirname(from)) !== 'adapters'
-          || path.basename(from) === 'lifecycle-fields.cjs'
+          || ['lifecycle-fields.cjs', 'hook-submission.cjs'].includes(path.basename(from))
           || path.basename(from).startsWith(family + '-')
       });
     }
@@ -155,5 +155,10 @@ for (const [family, hook, directive] of [
       ['Write', 1, 'WITHIN_CONTRACT', 'none', 'unobserved']
     ]);
     assert.ok(denied.permissionDecisionReason.includes(events[0].eventId));
+    const submit = (id, text) => invoke({ hook_event_name: 'UserPromptSubmit', session_id: sessionId,
+      [family === 'codex' ? 'turn_id' : 'prompt_id']: id, cwd, prompt: directive + ' ' + text }).hookSpecificOutput;
+    assert.match(submit('reset', 'new review').additionalContext, /Started a new task/);
+    assert.ok(submit('query', 'explain latest').additionalContext.includes(events[0].eventId));
+    assert.match(submit('history', 'timeline').additionalContext, /New task/);
   });
 }
