@@ -965,3 +965,111 @@ test('V1 reports a committed task switch even when its audit cannot be written',
   assert.match(client.prompts[0].parts[0].text, /mode=review[\s\S]*MODE_AUDIT_UNAVAILABLE/);
   assert.ok(readState('root', dataDir).contract.taskId);
 });
+
+for (const followUp of ['explain latest', 'new review']) {
+  test('V1 retries a failed timeline before ' + followUp + ' without reapplying user input', async t => {
+    const messages = {
+      timeline: message('root', 'timeline', '$stop-that-shit timeline'),
+      next: message('root', 'next', '$stop-that-shit ' + followUp)
+    };
+    const { hooks, client, dataDir } = await plugin(t, { root: { id: 'root' } }, messages);
+    const original = client.session.prompt;
+    let attempts = 0;
+    client.session.prompt = async input => {
+      if (++attempts === 1) return { error: { message: 'injection unavailable' } };
+      return original(input);
+    };
+    const send = key => sendPartEvent(hooks, messages[key].parts[0]);
+    await send('timeline');
+    assert.equal(client.prompts.length, 0);
+    await send('next');
+    const current = readState('root', dataDir).contract;
+    await Promise.all([send('timeline'), send('timeline'), send('next')]);
+    const text = client.prompts.map(p => p.parts[0].text).join('\n');
+    assert.equal(text.match(/Stop That Shit timeline/g)?.length, 1);
+    const later = followUp === 'new review' ? 'Started a new task.' : 'no recorded Guard intervention';
+    assert.ok(text.indexOf('Stop That Shit timeline') < text.indexOf(later), text);
+    assert.equal(text.split(later).length, 2);
+    assert.match(text, /No contract changes or Guard interventions recorded/);
+    assert.deepEqual(readState('root', dataDir).contract, current);
+    if (followUp === 'new review') {
+      assert.equal(current.mode, 'review');
+      const journal = path.join(dataDir, 'runtime', 'mode-changes', sessionKey('root') + '.jsonl');
+      assert.equal(readJsonl(journal).records.length, 1);
+    }
+  });
+}
+
+test('V1 can recover an unfetched query after newer input without reopening earlier write authority', async t => {
+  const requests = {};
+  const { client, hooks, dataDir } = await plugin(t, { root: { id: 'root' } }, requests);
+  const send = id => sendPartEvent(hooks, textPart('root', id, 'trigger'));
+  await send('missing');
+  await send('older');
+  requests.newer = message('root', 'newer', '$stop-that-shit new review');
+  await send('newer');
+  const current = readState('root', dataDir).contract;
+  requests.missing = message('root', 'missing', '$stop-that-shit timeline');
+  requests.older = message('root', 'older', '$stop-that-shit new change');
+  await send('missing');
+  await send('older');
+  assert.match(client.prompts.at(-1).parts[0].text, /Stop That Shit timeline/);
+  assert.deepEqual(readState('root', dataDir).contract, current);
+});
+
+test('V1 keeps pending history isolated from other roots and children', async t => {
+  const sessions = { root: { id: 'root' }, child: { id: 'child', parentID: 'root' }, other: { id: 'other' } };
+  const messages = {
+    timeline: message('root', 'timeline', '$stop-that-shit timeline'),
+    latest: message('root', 'latest', '$stop-that-shit explain latest'),
+    child: message('child', 'child', 'child work'),
+    other: message('other', 'other', '$stop-that-shit new review')
+  };
+  const { hooks, client } = await plugin(t, sessions, messages);
+  const original = client.session.prompt;
+  let remaining = 2;
+  client.session.prompt = async input => {
+    if (remaining-- > 0) throw new Error('temporary delivery failure');
+    return original(input);
+  };
+  const send = id => sendPartEvent(hooks, messages[id].parts[0]);
+  await send('timeline');
+  await send('latest');
+  await send('child');
+  await send('other');
+  assert.doesNotMatch(JSON.stringify(client.prompts), /Stop That Shit timeline|no recorded Guard/);
+  await Promise.all([send('timeline'), send('latest')]);
+  const delivered = client.prompts.map(p => p.parts[0].text).join('\n');
+  assert.match(delivered, /Stop That Shit timeline[\s\S]*no recorded Guard/);
+  assert.equal(delivered.match(/Stop That Shit timeline/g).length, 1);
+  assert.equal(delivered.match(/no recorded Guard/g).length, 1);
+});
+
+for (const next of ['start', 'query', 'review']) {
+  test('V1 delivers a pending task notice with the current mode on ' + next, async t => {
+    const messages = {
+      start: message('root', 'start', '$stop-that-shit new change'),
+      query: message('root', 'query', '$stop-that-shit timeline'),
+      review: message('root', 'review', '$stop-that-shit new review')
+    };
+    const { client, hooks, dataDir } = await plugin(t, { root: { id: 'root' } }, messages);
+    const prompt = client.session.prompt;
+    client.session.prompt = async () => { throw new Error('temporary delivery failure'); };
+    const send = id => sendPartEvent(hooks, messages[id].parts[0]);
+    await send('start');
+    const initial = readState('root', dataDir).contract;
+    client.session.prompt = prompt;
+    await send(next);
+    await send('start');
+    assert.equal(client.prompts.length, 1);
+    const text = client.prompts[0].parts[0].text;
+    assert.match(text, /Started a new task/);
+    if (next === 'review') {
+      assert.match(text, /mode=review/);
+      assert.doesNotMatch(text, /mode=change/);
+    } else {
+      assert.match(text, /mode=change/);
+      assert.deepEqual(readState('root', dataDir).contract, initial);
+    }
+  });
+}

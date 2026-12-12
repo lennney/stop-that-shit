@@ -444,3 +444,42 @@ test('V2 carries an older pending text and a new switch audit warning through re
   assert.match(input.system[0].text, /Previously queued text[\s\S]*MODE_AUDIT_UNAVAILABLE[\s\S]*mode=review/);
   assert.ok(readState('root', h.dataDir).contract.taskId);
 });
+
+for (const failure of ['session read', 'context append']) {
+  test('V2 retains queued replies across a failed ' + failure + ' and reload', async t => {
+    const h = await host(t);
+    const ready = { sessionID: 'root', system: [] };
+    const users = h.messages.get('root');
+    users.push(user('first', '$stop-that-shit new review'));
+    await h.run(h.hooks.session.context(ready));
+    const previous = readState('root', h.dataDir).contract;
+    users.push(user('summary', '$stop-that-shit timeline'), user('latest', '$stop-that-shit explain latest'));
+    const rejected = { sessionID: 'root', system: [] };
+    const file = statePath('root', h.dataDir);
+    const read = fs.readFileSync;
+    if (failure === 'session read') {
+      fs.readFileSync = (name, ...args) => {
+        if (name === file) throw Object.assign(new Error('session read failed'), { code: 'EIO' });
+        return read(name, ...args);
+      };
+    } else rejected.system.push = () => { throw new Error('context append failed'); };
+    try {
+      await assert.rejects(h.run(h.hooks.session.context(rejected)), new RegExp(failure + ' failed'));
+    } finally {
+      fs.readFileSync = read;
+    }
+    assert.equal(rejected.system.length, 0);
+    await h.run(entry.default.effect(h.ctx));
+    h.sessions.set('child', { id: 'child', parentID: 'root', location: { directory: '/repo' } });
+    const context = async (sessionID = 'root') => {
+      const input = { sessionID, system: [] };
+      await h.run(h.hooks.session.context(input));
+      return input.system[0].text;
+    };
+    assert.doesNotMatch(await context('child'), /Stop That Shit timeline|no recorded Guard/);
+    const recovered = await context();
+    assert.match(recovered, /Stop That Shit timeline[\s\S]*no recorded Guard/);
+    assert.doesNotMatch(await context(), /Stop That Shit timeline|no recorded Guard/);
+    assert.deepEqual(readState('root', h.dataDir).contract, previous);
+  });
+}
