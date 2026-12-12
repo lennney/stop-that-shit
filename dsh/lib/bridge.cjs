@@ -21,6 +21,7 @@
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { dshLifecycle } = require('../../src/adapters/dsh-lifecycle.cjs');
 
 const {
   applyDshDecision,
@@ -47,6 +48,8 @@ function plugin(ctx, config = {}) {
     }
   }
 
+  const lifecycle = dshLifecycle(ctx, rootSession);
+
   // ---- message helpers ----
 
   function contextMessage(text) {
@@ -61,16 +64,15 @@ function plugin(ctx, config = {}) {
   /**
    * Context sink for the pre-step waterfall.
    *
-   * `context` (acknowledgment text the contract parser produced) becomes an
-   * additional user-role message appended after the downstream batch, so the
-   * model sees what the contract absorbed. A downstream rejection survives:
+   * Each acknowledgment or query answer becomes its own user-role context
+   * after the downstream batch, in submission order. A downstream rejection survives:
    * the replacement is withheld and the rejection stands.
    *
    * `reason` (why a step was rejected) is surfaced through the console here;
    * a replacement after a rejection would re-enter the step, so none is
    * returned and the decision stays `{ kind: 'reject' }`.
    */
-  function preStepSink({ kind, text, downstream }) {
+  function preStepSink({ kind, text, texts = [text], downstream }) {
     if (kind === 'reason') {
       console.warn('[stop-that-shit] step rejected:', String(text));
       return undefined;
@@ -78,8 +80,7 @@ function plugin(ctx, config = {}) {
     if (!downstream || downstream.kind === 'reject' || !Array.isArray(downstream.messages)) {
       return undefined;
     }
-    const extra = contextMessage(text);
-    return Object.assign({}, downstream, { messages: downstream.messages.concat(extra) });
+    return { ...downstream, messages: downstream.messages.concat(texts.map(contextMessage)) };
   }
 
   // ---- listeners ----
@@ -110,23 +111,33 @@ function plugin(ctx, config = {}) {
       contractCwd: root?.header.cwd,
       cwd: ctx.workingDirectory.get(exec.agent.session)
     });
-    return applyDshDecision('tools/pre-execute', result, next);
+    const decision = await applyDshDecision('tools/pre-execute', result, next);
+    if (decision?.kind !== 'deny' && decision?.kind !== 'cancel') lifecycle.before(exec);
+    return decision;
   });
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (!exec.agent) return next();
     const root = rootSession(exec.agent);
-    if (root) dispatch('tools/post-execute', exec, { result, rootSessionId: root.id });
+    if (root) {
+      const runKey = await lifecycle.receipt(exec, result, root);
+      dispatch('tools/post-execute', exec, { result, rootSessionId: root.id, runKey });
+    }
     return next();
   });
 
-  observe('subagent/start');
-  observe('subagent/end');
+  ctx.on('subagent/start', info => {
+    lifecycle.start(info, run => dispatch('subagent/start', info, run));
+  });
+  ctx.on('subagent/end', info => {
+    const run = lifecycle.end(info);
+    if (run) dispatch('subagent/end', info, run);
+  });
 }
 
 const bridgeExports = {
   name: 'stop-that-shit',
-  inject: ['subagents', 'workingDirectory'],
+  inject: ['agents', 'subagents', 'workingDirectory'],
   apply: plugin
 };
 module.exports = bridgeExports;

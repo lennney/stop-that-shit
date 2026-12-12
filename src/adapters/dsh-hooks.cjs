@@ -33,13 +33,13 @@ const EVENT_KIND = {
 };
 
 // A user-role message is only human input when its source says so. The harness
-// types the user source as `{ kind: 'user' }` and lets every other producer
+// tags its user source with `kind: 'user'` and lets every other producer
 // (a hook, a bridged Codex config, a system-prompt section) put its own kind on
 // a `role: 'user'` message. Flattening those together would let injected
 // context parse a `$stop-that-shit` directive and arm a contract no human asked
 // for, so only verified user text carries task authority.
 function isVerifiedUserMessage(message) {
-  return Boolean(message && message.source && message.source.kind === 'user');
+  return message?.source?.kind === 'user' && (message.role === undefined || message.role === 'user');
 }
 
 // `agent/pre-step` carries admitted messages rather than a prompt string.
@@ -141,7 +141,8 @@ function nativeSessionCwd(exec) {
 }
 
 /**
- * Normalize one native DSH event into the payload this adapter accepts.
+ * Normalize one native DSH event. A pre-step may carry multiple user
+ * submissions, which handleDshHook processes individually in delivery order.
  *
  * Returns null for an unmapped point, so a caller can pass every listener
  * through the same bridge without pre-filtering.
@@ -169,13 +170,17 @@ function fromNativeEvent(hookPoint, native, context) {
     } else if (session && session.header && session.header.parentSession) {
       return null;
     }
-    return {
-      session: { id: nativeSessionId({ session }) },
-      // Only verified user text may arm a contract; producer-sourced messages
-      // are retained for the model but carry no task authority.
-      prompt: messageText(payload.messages, { userOnly: true }),
-      turnId: payload.turn
-    };
+    const messages = Array.isArray(payload.messages) ? payload.messages.filter(isVerifiedUserMessage) : [];
+    const base = { session: { id: nativeSessionId({ session }) }, turnId: payload.turn };
+    if (!messages.length) return { ...base, prompt: '' };
+    // Web Standard preserves the RPC identity on redelivery. Older prompt
+    // shapes remain usable for ordinary directives but cannot start a task.
+    const submissions = messages.map(message => {
+      const userMessageId = extra.rootSessionId === session?.id && message.role === 'user'
+        && optionalIdentifier(message.id) && optionalIdentifier(message.source.rpcId);
+      return { ...base, prompt: messageText([message]), ...(userMessageId ? { userMessageId } : {}) };
+    });
+    return submissions.length === 1 ? submissions[0] : submissions;
   }
 
   if (hookPoint === 'tools/pre-execute') {
@@ -186,6 +191,7 @@ function fromNativeEvent(hookPoint, native, context) {
       // A delegated call whose root cannot be verified is refused rather than
       // silently keyed by the child.
       requiresVerifiedRoot: key === null,
+      sourceSessionId: nativeToolSessionId(exec),
       exec: { name: exec.name, arguments: exec.arguments, callId: exec.callId },
       cwd: extra.cwd ?? exec.cwd ?? nativeSessionCwd(exec),
       ...(extra.contractCwd !== undefined ? { contractCwd: extra.contractCwd } : {})
@@ -200,22 +206,21 @@ function fromNativeEvent(hookPoint, native, context) {
     return {
       session: key || { id: '' },
       requiresVerifiedRoot: key === null,
+      sourceSessionId: nativeToolSessionId(exec),
       exec: { callId: exec.callId },
+      ...(extra.runKey ? { runKey: extra.runKey } : {}),
       result: extra.result !== undefined ? extra.result : (native && native.result)
     };
   }
 
   if (hookPoint === 'subagent/start' || hookPoint === 'subagent/end') {
-    // `runId` is the only correlator the harness provides for pairing a start
-    // with its end, and the child `id` repeats across runs of the same agent.
-    // It is carried on the normalized payload so a future consumer never has
-    // to fall back to arrival order. `ControlEvent` has no field for it, so it
-    // does not reach the event today: the adapter emits no completion facts and
-    // capacity stays reserved.
+    // Preserve the raw native fields for callers of this translator. Only
+    // a run verified by the bridge may change a root reservation.
     const info = native || {};
-    const parent = optionalIdentifier(info.parentSessionId, extra.sessionId, extra.session?.id);
+    const parent = optionalIdentifier(extra.rootSessionId, info.parentSessionId, extra.sessionId, extra.session?.id);
     const payload = {
       session: { id: parent },
+      ...(extra.runKey ? { runKey: extra.runKey } : {}),
       agentId: optionalIdentifier(info.id, info.agentId) || undefined
     };
     const runId = optionalIdentifier(info.runId);
@@ -277,14 +282,6 @@ function resultLifecycle(payload) {
   return 'unknown';
 }
 
-function responseAgentId(payload) {
-  const result = payload && payload.result;
-  if (!result || typeof result !== 'object') return null;
-  const value = result.value;
-  if (!value || typeof value !== 'object') return null;
-  return optionalIdentifier(value.agentId, value.agent_id, value.target, value.name);
-}
-
 function executionPathApi(cwd) {
   return /^[A-Za-z]:[\\/]|^\\\\/.test(cwd || '') ? nodePath.win32 : nodePath;
 }
@@ -335,12 +332,18 @@ function toControlEvent(hookPoint, payload) {
   };
 
   if (!event.sessionId) return null;
+  if (payload.sourceSessionId && payload.sourceSessionId !== event.sessionId) {
+    event.sourceSessionId = payload.sourceSessionId;
+  }
 
   if (kind === 'prompt.submit') {
     event.prompt = String((payload && payload.prompt) || (payload && payload.content) || '');
+    if (payload.userMessageId) event.userMessageId = payload.userMessageId;
   }
 
   if (kind === 'subagent.start' || kind === 'subagent.stop') {
+    if (payload.runKey) event.runKey = payload.runKey;
+    else if (kind === 'subagent.stop') return event;
     event.agentId = optionalIdentifier(
       payload && payload.agentId,
       payload && payload.child && payload.child.id,
@@ -358,9 +361,8 @@ function toControlEvent(hookPoint, payload) {
     const actionId = toolCallId(payload);
     if (!actionId) return null;
     event.action = { id: actionId };
-    const agentId = responseAgentId(payload);
-    if (agentId) event.action.agentId = agentId;
-    event.action.lifecycle = resultLifecycle(payload);
+    if (payload.runKey) event.runKey = payload.runKey;
+    event.action.lifecycle = payload.runKey ? 'running' : resultLifecycle(payload);
     return event;
   }
 
@@ -404,7 +406,7 @@ function fromControlResult(hookPoint, result) {
     // Post-dispatch points have no way to fold text back into the settled
     // result without replacing tool output, so context is not offered there.
     if (['tools/post-execute', 'subagent/end', 'session/disposed'].includes(hookPoint)) return null;
-    return { kind: 'context', text: result.text };
+    return { kind: 'context', text: result.text, ...(result.newRun ? { newRun: true } : {}) };
   }
 
   if (result.kind === 'deny') {
@@ -415,6 +417,19 @@ function fromControlResult(hookPoint, result) {
 }
 
 function handleDshHook(hookPoint, payload, options = {}) {
+  if (hookPoint === 'agent/pre-step' && Array.isArray(payload)) {
+    const seen = new Set();
+    const texts = [];
+    for (const message of payload) {
+      if (message.userMessageId && seen.has(message.userMessageId)) continue;
+      if (message.userMessageId) seen.add(message.userMessageId);
+      const reply = handleDshHook(hookPoint, message, options);
+      if (reply?.kind === 'reject') return reply;
+      if (reply?.kind === 'context') texts.push(reply.text);
+    }
+    return texts.length ? { kind: 'context', texts, text: texts.join('\n') } : null;
+  }
+  if (hookPoint === 'agent/pre-step' && payload?.prompt === '') return null;
   // Fail closed: a delegated call whose root session the caller did not supply
   // cannot be checked against any real contract, so it is refused with a reason
   // that names the missing field.
@@ -464,7 +479,7 @@ async function applyDshDecision(hookPoint, result, next, onContext) {
     // The sink may deliver the text through its own channel and return nothing.
     // A downstream denial or rejection must survive that, so anything other
     // than an explicit replacement keeps the native decision the loop produced.
-    const replacement = await onContext({ kind: 'context', text: result.text, downstream });
+    const replacement = await onContext({ kind: 'context', text: result.text, texts: result.texts, downstream });
     return replacement === undefined ? downstream : replacement;
   }
 

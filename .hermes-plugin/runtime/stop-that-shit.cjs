@@ -1228,6 +1228,14 @@ function assertControlEvent(event) {
   }
   nonEmptyString(event.sessionId, 'sessionId');
 
+  if (event.runKey !== undefined) {
+    nonEmptyString(event.runKey, 'runKey');
+    if (!['subagent.start', 'subagent.stop'].includes(event.kind)
+        && !(event.kind === 'action.after' && event.action?.lifecycle === 'running')) {
+      throw new TypeError('ControlEvent runKey requires an observed start, stop or launch.');
+    }
+  }
+
   if (event.agent !== undefined && event.agent !== null) {
     if (!event.agent || typeof event.agent !== 'object' || Array.isArray(event.agent)) {
       throw new TypeError('ControlEvent agent must be an object when provided.');
@@ -1698,7 +1706,8 @@ function handleAfterAction(event, options) {
     const kind = event.action.lifecycle || (event.action.completed === true ? 'joined'
       : event.action.asyncLaunched === true ? 'running' : 'unknown');
     state.delegation = applyDelegationFact(state.delegation, {
-      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases
+      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases,
+      runKey: event.runKey
     });
     for (const agentId of event.action.endedAgentIds || []) {
       state.delegation = applyDelegationFact(state.delegation, { kind: 'child_stopped', agentId });
@@ -1717,8 +1726,11 @@ function handleLifecycleContext(event, options) {
       ? { kind: 'child_started', agentId: event.agentId, agentAlias: event.agentAlias, reservationId: event.reservationId }
       : event.kind === 'subagent.stop' ? { kind: 'child_stopped', agentId: event.agentId }
       : { kind: event.allDelegationsStopped === true ? 'all_stopped' : 'unknown' };
-    state.delegation = applyDelegationFact(state.delegation, fact);
-    return context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError));
+    const prior = state.delegation;
+    state.delegation = applyDelegationFact(prior, { ...fact, runKey: event.runKey });
+    const reply = context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError));
+    if (event.runKey && event.kind === 'subagent.start') reply.newRun = state.delegation !== prior;
+    return reply;
   };
   // Ordinary session end carries no completion fact. Keep its context response
   // without waiting for another writer or rewriting state during shutdown.
@@ -2193,7 +2205,31 @@ function bindReportedAliases(state) {
   return next;
 }
 
+// A host can start a run before reporting the tool result, or resume one
+// without a new tool call. Record the run immediately. A proven launch
+// links its one pending slot to that same run, even if it already finished.
+function applyObservedRun(state, fact) {
+  const key = fact.runKey;
+  const observed = 'observed:' + key;
+  if (fact.kind === 'child_started') {
+    if (seenAgentIds(state).includes(key)) return state;
+    return bindSubagent(reserveDelegation(state, observed, observed, 1), key, observed);
+  }
+  if (fact.kind === 'child_stopped') {
+    return isActiveAgent(state, key) ? releaseSubagent(state, key) : state;
+  }
+  if (fact.kind !== 'running' || !seenAgentIds(state).includes(key) ||
+      acceptedActionCount(state, observed) !== 1) return state;
+  const id = reservationForAction(state, fact.id);
+  const slot = reservationsOf(state)[id];
+  const aliases = state.agentAliases || {};
+  if (!slot || slot.pendingCount !== 1 || slot.agentIds.length || slot.completionScope === 'call'
+      || state.unresolved?.[fact.id] || Object.values(aliases).includes(key)) return state;
+  return { ...releaseReservation(state, id), agentAliases: { ...aliases, ['launch:' + fact.id]: key } };
+}
+
 function applyDelegationFact(state, fact) {
+  if (fact.runKey) return applyObservedRun(state, fact);
   const actionId = fact.id;
   const reservationId = reservationForAction(state, actionId);
   if (fact.kind === 'accepted') {

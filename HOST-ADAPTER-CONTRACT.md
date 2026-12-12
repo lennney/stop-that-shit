@@ -448,8 +448,13 @@ prereleases, and repeat both platform checks before distributing a new archive.
 | `tools/pre-execute`, `tools/post-execute` | `action.before`, `action.after` |
 | `subagent/start`, `subagent/end` | `subagent.start`, `subagent.stop` |
 
-- Only verified user messages in a root session can set its contract. The
-  bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
+- Only verified user messages in a root session can set its contract. Web
+  Standard supplies a message ID and `source.rpcId` on native user prompts.
+  The bridge handles each submission in order. It uses the RPC identity
+  for `new`, `timeline` and `explain latest`, preserves separate replies and
+  ignores retries from synthetic sources. A refused switch keeps the current
+  permissions and returns a notice to the model.
+- The bridge uses `ctx.subagents.rootOf(agent)` for prompts and tool calls. Ordinary
   session forks have their own contracts. A delegated tool call with no
   verified live root is refused. Direct host calls without an Agent have no
   session contract.
@@ -462,10 +467,15 @@ prereleases, and repeat both platform checks before distributing a new archive.
   The pre-step listener can reject a malformed directive or add the contract
   acknowledgment to the downstream messages. After-tool and lifecycle
   listeners observe results and preserve downstream decisions.
-- Subagent lifecycle uses the event's direct creator and child ID. A residency
-  `runId` can distinguish runs, but does not identify the controller's
-  delegation reservation. DSH therefore retains capacity when completion is
-  uncertain.
+- Each verified local start reserves capacity in the live root, even when
+  DSH resumes a child without another tool call. The bridge derives `runKey`
+  from the direct creator, child session and `runId`. A matching local
+  `completed` event releases only that run. A stale end cannot stop a
+  resumed run in the same child.
+- While a launch awaits its result, the tool and observed run keep separate
+  slots. A successful activation links them once, after the returned name
+  resolves to the child observed during the call. Ambiguous results,
+  unverified names and execution errors leave the launch reserved.
 - The `run_code` transport stays unproven unless a deployment establishes
   binding-only execution.
 

@@ -84,6 +84,14 @@ function assertControlEvent(event) {
   }
   nonEmptyString(event.sessionId, 'sessionId');
 
+  if (event.runKey !== undefined) {
+    nonEmptyString(event.runKey, 'runKey');
+    if (!['subagent.start', 'subagent.stop'].includes(event.kind)
+        && !(event.kind === 'action.after' && event.action?.lifecycle === 'running')) {
+      throw new TypeError('ControlEvent runKey requires an observed start, stop or launch.');
+    }
+  }
+
   if (event.agent !== undefined && event.agent !== null) {
     if (!event.agent || typeof event.agent !== 'object' || Array.isArray(event.agent)) {
       throw new TypeError('ControlEvent agent must be an object when provided.');
