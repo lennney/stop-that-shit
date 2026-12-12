@@ -2,33 +2,20 @@
 
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
-const { readState } = require('./state.cjs');
+const { withCoordinationLock } = require('./state.cjs');
 const { live, proposalStillAllowed } = require('./action-approval.cjs');
-const { bindingForRecord, consumeHandoff, withCoordinationLock } = require('./dependency-handoff.cjs');
+const { bindingForRecord, consumeHandoff } = require('./dependency-handoff.cjs');
 const { unchanged } = require('./dependency-manager.cjs');
 const { decide } = require('./decision.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
-const approvalScope = require('./approval-scope.cjs');
+const scopedState = require('./scoped-state.cjs');
 
 function claim(sessionId, dataDir, ticket, agentId = '') {
   return withCoordinationLock(sessionId, dataDir, () => {
-    let state;
-    let contract;
-    if (agentId) {
-      const store = require('./state.cjs');
-      const contracts = require('./contracts.cjs');
-      if (typeof store.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function'
-          || store.childStatePath(sessionId, agentId, dataDir) === store.statePath(sessionId, dataDir)) {
-        throw new Error('Child-scoped approval is unavailable');
-      }
-      const parent = readState(sessionId, dataDir);
-      state = readState(sessionId, dataDir, { agentId });
-      if (parent.storageError || state.storageError) throw new Error('Approval policy state is unavailable');
-      contract = approvalScope.effectiveChildContract(parent.contract, state.contract);
-    } else {
-      state = readState(sessionId, dataDir);
-      contract = state.contract;
-    }
+    const state = scopedState.read({ sessionId, agent: agentId ? { agentId } : null }, { dataDir });
+    if (!state.scope.available) throw new Error('Child-scoped approval is unavailable');
+    if (agentId && state.storageError) throw new Error('Approval policy state is unavailable');
+    const { contract } = state;
     const record = state.actionApproval;
     if (state.storageError || !live(record) || record.status !== 'issued' || record.ticket !== ticket
         || (agentId ? record.scopeAgentId !== agentId : record.scopeAgentId !== undefined)

@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { directDependencyArguments } = require('./shell-analysis.cjs');
 const { resolveManager } = require('./dependency-manager.cjs');
-const { validMetadata } = require('./dependency-handoff.cjs');
+const { isLiveApproval, validDecisionAction } = require('./approval-record.cjs');
+const { readApprovalFacts } = require('./state.cjs');
 const { decide } = require('./decision.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 
@@ -34,6 +35,19 @@ function digest(event) {
   if (event.agent?.agentId) bound.agentId = event.agent.agentId;
   const canonicalBound = stable(bound);
   return crypto.createHash('sha256').update(JSON.stringify(canonicalBound)).digest('hex');
+}
+
+function policyDigest(contract) {
+  if (!contract || typeof contract !== 'object') return null;
+  const bound = {
+    mode: contract.mode,
+    level: contract.level,
+    hashPolicy: contract.hashPolicy,
+    dependencyPolicy: contract.dependencyPolicy,
+    allowedPaths: contract.allowedPaths === null ? null : Array.isArray(contract.allowedPaths) ? [...contract.allowedPaths].sort() : undefined
+  };
+  if (Object.values(bound).some(value => value === undefined)) return null;
+  return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
 }
 
 function newPending(event, eventId, now = Date.now(), scope = {}) {
@@ -70,47 +84,8 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   return record;
 }
 
-function live(record, now = Date.now()) {
-  return record && typeof record === 'object'
-    && /^[a-f0-9]{64}$/.test(record.digest || '')
-    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
-    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
-    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
-    && record.manager && ['node', 'native'].includes(record.manager.kind)
-    && record.manager.entry && typeof record.manager.entry.path === 'string'
-    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
-    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
-    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
-      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
-    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
-    && (record.status === 'pending' || typeof record.questionId === 'string'
-      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
-    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
-    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
-      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
-      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
-      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
-    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
-    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
-      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
-      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
-    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
-    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validMetadata(record.handoff));
-}
-
-function validDecisionAction(action) {
-  return action && typeof action === 'object' && !Array.isArray(action)
-    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
-    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
-    && typeof action.hashIntent === 'boolean'
-    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
-    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
-    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
-    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
-    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
-    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
-    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
+function live(record, now) {
+  return isLiveApproval(record, readApprovalFacts(record, now));
 }
 
 function proposalStillAllowed(record, contract, state = {}) {
@@ -279,4 +254,4 @@ function acceptNativeAnswer(record, action, now = Date.now()) {
   return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };

@@ -1,0 +1,90 @@
+'use strict';
+
+const path = require('node:path');
+const stateStore = require('./state.cjs');
+const contracts = require('./contracts.cjs');
+
+const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
+
+class ScopedStateUnavailableError extends Error {
+  constructor(storageError = unavailable) {
+    super(storageError.message);
+    this.name = 'ScopedStateUnavailableError';
+    this.code = storageError.code;
+  }
+}
+
+function agentIdFor(event) {
+  const value = event && event.agent && event.agent.agentId;
+  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
+}
+
+function scopedCapability(sessionId, agentId, dataDir) {
+  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
+  try {
+    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
+    const parentPath = stateStore.statePath(sessionId, dataDir);
+    return typeof childPath === 'string' && typeof parentPath === 'string'
+      && path.relative(childPath, parentPath) !== '' ? childPath : null;
+  } catch { return null; }
+}
+
+function resolve(event, options = {}) {
+  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
+  const agentId = agentIdFor(event);
+  if (!agentId) return { child: true, available: false, agentId: null };
+  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
+  return { child: true, available: Boolean(childPath), agentId, childPath };
+}
+
+function effectiveChildContract(parentContract, childContract) {
+  const effective = contracts.narrowContract(parentContract, childContract);
+  // An unbounded parent can leave the child's own array in the intersection.
+  // Changes to the effective view must never edit the stored file boundary.
+  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
+  return effective;
+}
+
+function view(scope, state, parent) {
+  if (!scope.child) return { ...state, scope };
+  const storageError = parent.storageError || state.storageError;
+  if (storageError) return { ...state, scope, storageError };
+  try {
+    return {
+      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      contract: effectiveChildContract(parent.contract, state.contract)
+    };
+  } catch {
+    return { ...state, scope, storageError: unavailable };
+  }
+}
+
+function read(event, options = {}) {
+  const scope = resolve(event, options);
+  if (!scope.available) return { scope, storageError: unavailable };
+  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  return view(scope, state, parent);
+}
+
+function update(event, options, callback) {
+  const scope = resolve(event, options);
+  if (!scope.available) throw new ScopedStateUnavailableError();
+  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
+      const current = view(scope, state, parent);
+      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+      const result = callback(current);
+      // The returned view keeps the effective contract. Only the raw target
+      // state is serialized, never the parent's policy or scope metadata.
+      for (const key of Object.keys(state)) {
+        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
+      }
+      return result;
+    }, { agentId: scope.agentId });
+  });
+}
+
+module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };

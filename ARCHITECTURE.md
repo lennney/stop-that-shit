@@ -31,8 +31,8 @@ OMP Extension         ----> OMP Adapter ----------/           |
   parsing and child restrictions. Saved-state loading reuses its normalization.
 - `src/control-format.cjs` recognizes runtime commands and formats context,
   decisions and query replies without reading or writing session data.
-- `src/controller.cjs` routes host events, coordinates state updates and runs
-  runtime queries.
+- `src/controller.cjs` routes host events, coordinates decisions and scoped
+  updates, reports committed changes and runs runtime queries.
 - `src/shell-analysis.cjs` owns the shared static shell analysis: mutability,
   hash intent, dependency intent, and analysis reason codes. Host classifiers
   reuse it without translating shell calls into Codex tool names. Legacy shell
@@ -58,9 +58,16 @@ OMP Extension         ----> OMP Adapter ----------/           |
 - `omp/stop-that-shit.ts` is the separate, unreleased Oh My Pi entrypoint.
   `src/adapters/omp-*.cjs` translate native events into the shared controller.
 - `src/state-schema.cjs` validates and migrates saved state in memory. It owns
-  the schema version, fresh state, and recovery defaults; it performs no I/O.
+  the schema version, fresh state, and recovery defaults. It passes the time
+  and canonical temporary root supplied by storage to `src/approval-record.cjs`.
+  Both modules operate without I/O. The runner checks the handoff again at claim.
   Storage validation runs before normalization, so damaged current state is
   rejected instead of receiving permissive defaults.
+- `src/scoped-state.cjs` resolves the root or child for the controller and
+  runner. A read returns the current effective contract without a writer lock.
+  An update takes the runner's coordination lock before the target session
+  lock and saves the target once. Child updates persist the child's explicit
+  settings separately from the effective policy inherited from the parent.
 - `src/state.cjs` reads and writes per-session contract state and serializes the
   delegation ledger so concurrent Hook processes cannot oversubscribe the active
   agent limit. Contract updates share the reservation lock and cannot overwrite
@@ -71,7 +78,7 @@ OMP Extension         ----> OMP Adapter ----------/           |
   process has exited, including markers left by interrupted contenders;
   age alone does not invalidate a live lock. Empty directories can be reclaimed,
   and delayed initializers must verify ownership again. Failed state writes
-  remove their temporary file and leave the previous saved state intact.
+  leave the previous saved state intact and attempt to remove the temporary file.
   A lock-cleanup error does not undo a completed state write or replace its
   result: a committed reservation still admits its launch. Failed writes retain
   their original error. Leftover locks keep the same conservative owner and

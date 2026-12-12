@@ -78,6 +78,58 @@ function issuedChild(t) {
   return { root, sessionId, agentId, parentFile, childFile, marker, record, run };
 }
 
+test('concurrent child hook processes preserve an issued approval, a reservation and a contract edit', async t => {
+  const { root, sessionId, agentId, parentFile, childFile, record, run, marker } = issuedChild(t);
+  const parent = fs.readFileSync(parentFile);
+  const invoke = require('node:util').promisify(require('node:child_process').execFile);
+  const hook = fields => invoke(process.execPath, ['-e', `
+    const { handleHook } = require(process.argv[1]);
+    const result = handleHook(JSON.parse(process.argv[2]), { dataDir: process.cwd() });
+    process.stdout.write(JSON.stringify(result));
+  `, require.resolve('../src/hook-policy.cjs'), JSON.stringify({
+    session_id: sessionId, agent_id: agentId, turn_id: 'turn', cwd: root, ...fields
+  })], { cwd: root, timeout: 15000, windowsHide: true });
+  const [launch, edit] = await Promise.all([
+    hook({ hook_event_name: 'PreToolUse', tool_name: 'spawn_agent', tool_use_id: 'delegation',
+      tool_input: { task_name: 'review', message: 'Inspect the fixture.' } }),
+    hook({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit change agents=2' })
+  ]);
+  assert.equal(JSON.parse(launch.stdout), null);
+  assert.match(JSON.parse(edit.stdout).hookSpecificOutput.additionalContext, /agents=\d+\/2/);
+  const saved = JSON.parse(fs.readFileSync(childFile));
+  assert.equal(saved.contract.agentBudget, 2);
+  assert.equal(saved.delegation.reservations['reservation:delegation'].pendingCount, 1);
+  assert.deepEqual(saved.actionApproval, record);
+  assert.deepEqual(fs.readFileSync(parentFile), parent);
+  const claimed = run();
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+});
+
+test('decoding an issued approval uses the supplied clock and canonical temporary root', t => {
+  const { decodeState } = require('../src/state-schema.cjs');
+  const { readState } = require('../src/state.cjs');
+  const { root, sessionId, agentId, childFile, record } = issuedChild(t);
+  const saved = JSON.parse(fs.readFileSync(childFile));
+  const facts = { now: record.expires - 1, tempRoot: root };
+  // The filesystem becomes unavailable after collection. Decoding the same
+  // snapshot is deterministic, but a new disk read must verify it again.
+  const realpath = fs.realpathSync;
+  t.mock.method(fs, 'realpathSync', (file, ...args) => {
+    if (file === os.tmpdir()) throw Object.assign(new Error('offline'), { code: 'EIO' });
+    return realpath(file, ...args);
+  });
+  assert.deepEqual(decodeState(saved, facts).actionApproval, record);
+  for (const state of [
+    decodeState(saved, { ...facts, now: record.expires }),
+    decodeState(saved, { ...facts, tempRoot: path.join(root, 'other') }),
+    readState(sessionId, root, { agentId })
+  ]) {
+    assert.equal(state.actionApproval, null);
+    assert.equal(state.expiredApprovalEventId, record.eventId);
+  }
+});
+
 for (const [invalid, invalidate] of [
   ['expired permit', approval => { approval.expires = Date.now() - 1; }],
   ['invalid handoff root', ({ handoff }, root) => {
@@ -647,8 +699,7 @@ test('two runner processes can consume the same issued handoff but only one laun
 
 test('runner claim waits for a coordinated contract update and rechecks the latest policy', async t => {
   const { fingerprint } = require('../src/dependency-manager.cjs');
-  const { freshState, readState, writeState } = require('../src/state.cjs');
-  const { withCoordinationLock } = require('../src/dependency-handoff.cjs');
+  const { freshState, readState, writeState, withCoordinationLock } = require('../src/state.cjs');
   const { spawn } = require('node:child_process');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-runner-policy-race-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

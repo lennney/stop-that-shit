@@ -8,13 +8,13 @@ const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = require('./decision.cjs');
 const { readRuntime, recordDecision, recordModeChange } = require('./runtime-audit.cjs');
 const { recordAnnotation } = require('./runtime-annotations.cjs');
-const { readState, recoveryState, updateSession, dataRoot } = require('./state.cjs');
+const { recoveryState, dataRoot } = require('./state.cjs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const approval = require('./action-approval.cjs');
-const approvalScope = require('./approval-scope.cjs');
+const scopedState = require('./scoped-state.cjs');
 const { buildRunnerCommand } = require('./runner-command.cjs');
-const { bindingForRecord, createHandoff, handoffAvailable, withCoordinationLock } = require('./dependency-handoff.cjs');
+const { bindingForRecord, createHandoff, handoffAvailable } = require('./dependency-handoff.cjs');
 // Keep the executable helper in the hook's statically discoverable dependency graph.
 require('./dependency-runner.cjs');
 
@@ -24,7 +24,7 @@ const STATE_STORAGE_ERROR_CODES = new Set([
 ]);
 
 function isStateStorageError(error) {
-  return error instanceof approvalScope.ScopedStateUnavailableError
+  return error instanceof scopedState.ScopedStateUnavailableError
     || Boolean(error && STATE_STORAGE_ERROR_CODES.has(error.code));
 }
 
@@ -71,7 +71,7 @@ function contractUpdateFailure(error) {
 function handlePromptStorageFailure(event, options, error) {
   let state;
   try {
-    state = readState(event.sessionId, options.dataDir);
+    state = scopedState.read(event, options);
   } catch (readError) {
     if (!isStateStorageError(readError)) throw readError;
     return context(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
@@ -103,12 +103,11 @@ function context(text) {
   return { kind: 'context', text };
 }
 
-function coordinatedUpdate(event, options, update) {
-  // The runner shares this temp-root lock while claiming its one-time handoff.
-  // Hook writers take it before the private ledger lock so policy changes and
-  // runner claims have a single ordering without making the runner write private state.
-  return withCoordinationLock(event.sessionId, options.dataDir,
-    () => updateSession(event.sessionId, options.dataDir, update));
+// Older runtimes without child storage share the root delegation budget.
+// Only ordinary tools, lifecycle facts and status use this fallback. Child
+// contract changes and approvals must never mutate the parent's authority.
+function ordinaryScope(event, options) {
+  return scopedState.resolve(event, options).available ? event : { sessionId: event.sessionId };
 }
 
 function handleRuntimeCommand(command, event, state, options) {
@@ -146,7 +145,7 @@ function handlePrompt(event, state) {
   }
   if (state.scope?.child) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
-    state.contract = approvalScope.effectiveChildContract(state.parentContract, state.childContract);
+    state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
   let reply;
   const replyEnvelope = /^\s*<send_user_message_question_reply>[\s\S]*<\/send_user_message_question_reply>\s*$/.test(event.prompt);
@@ -179,9 +178,9 @@ function handlePrompt(event, state) {
   return repeatedContext ? none() : context(promptContext);
 }
 
-function updatePromptAndAudit(event, options, update) {
+function updatePromptAndAudit(event, options) {
   let modeChange = null;
-  const response = update(state => {
+  const response = scopedState.update(event, options, state => {
     const previousMode = state.contract.mode;
     const result = handlePrompt(event, state);
     if (previousMode !== state.contract.mode) {
@@ -202,12 +201,12 @@ function updatePromptAndAudit(event, options, update) {
 }
 
 function handleScopedPrompt(event, options) {
-  const scope = approvalScope.resolve(event, options);
+  const scope = scopedState.resolve(event, options);
   if (!scope.available) {
     // A child prompt must never rewrite the parent contract when this runtime
     // lacks the host's real child-state API. Contract changes fail closed;
     // ordinary child conversation remains read-only.
-    const parent = readState(event.sessionId, options.dataDir);
+    const parent = scopedState.read({ sessionId: event.sessionId }, options);
     const parsed = parseContractPrompt(event.prompt, parent.contract);
     if (parsed.error) return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
     if (parsed.directive || parsed.correction || /<send_user_message_question_reply>/.test(event.prompt)) {
@@ -217,7 +216,7 @@ function handleScopedPrompt(event, options) {
     return none();
   }
   try {
-    return updatePromptAndAudit(event, options, update => approvalScope.update(event, options, update));
+    return updatePromptAndAudit(event, options);
   } catch {
     return { kind: 'prompt-error', error: { code: 'CHILD_SCOPE_UNAVAILABLE' },
       message: 'Stop That Shit: child-scoped policy state is unavailable; no parent state was changed.' };
@@ -225,7 +224,7 @@ function handleScopedPrompt(event, options) {
 }
 
 function handleApprovalAction(event, options) {
-  const scope = approvalScope.resolve(event, options);
+  const scope = scopedState.resolve(event, options);
   if (scope.child && !scope.available) {
     return { kind: 'deny', message: 'Stop That Shit: child-scoped approval state is unavailable; action denied.' };
   }
@@ -324,7 +323,7 @@ function handleApprovalAction(event, options) {
       if (!approval.live(record) || record.status === 'consumed') {
         pending = approval.newPending(event, auditEvent && auditEvent.eventId, Date.now(), {
           agentId: scope.child ? scope.agentId : null,
-          policyDigest: scope.child ? approvalScope.policyDigest(state.contract) : null
+          policyDigest: scope.child ? approval.policyDigest(state.contract) : null
         });
         if (pending) { state.actionApproval = pending; state.expiredApprovalEventId = null; }
       } else if (record.status === 'pending' && approval.digest(event) === record.digest) {
@@ -345,9 +344,7 @@ function handleApprovalAction(event, options) {
     if (rewrittenCommand) return { kind: 'rewrite', command: rewrittenCommand };
     return responseOutcome === 'context_returned' ? context(message) : none();
     };
-    const result = scope.child
-      ? approvalScope.update(event, options, mutate)
-      : withCoordinationLock(event.sessionId, options.dataDir, () => updateSession(event.sessionId, options.dataDir, mutate));
+    const result = scopedState.update(event, options, mutate);
     orphanedHandoff = null;
     return result;
   } catch {
@@ -363,14 +360,14 @@ function handleApprovalAction(event, options) {
 function handleBeforeAction(event, options) {
   if (!options.recoveryError && event.host?.family === 'codex'
       && (event.action.name === 'request_user_input_async' || event.action.dependencyIntent)) {
-    const scope = approvalScope.resolve(event, options);
+    const scope = scopedState.resolve(event, options);
     if (event.action.dependencyIntent && scope.child && !scope.available) {
       // Without PR109's child-state APIs, retain the original generic decision
       // path. It may report a watch/default observation or deny deps=ask, but
       // must never inspect or mutate a parent's one-time approval record.
     } else if (event.action.name === 'request_user_input_async' && scope.child && !scope.available) {
       let snapshot = null;
-      try { snapshot = readState(event.sessionId, options.dataDir); } catch {}
+      try { snapshot = scopedState.read({ sessionId: event.sessionId }, options); } catch {}
       const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
       if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
         return handleApprovalAction(event, options);
@@ -381,7 +378,7 @@ function handleBeforeAction(event, options) {
   }
   if (!options.recoveryError && event.host?.family === 'codex' && event.action.name === 'request_user_input') {
     let snapshot = null;
-    try { snapshot = event.agent ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir); } catch {}
+    try { snapshot = scopedState.read(event, options); } catch {}
     const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
     if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
       return handleApprovalAction(event, options);
@@ -435,33 +432,21 @@ function handleBeforeAction(event, options) {
   // Separate host processes can issue independent agent launches close together.
   // Serialize delegation reservations across Hook processes. Prompt updates
   // and completion handlers use the same lock; pure reads stay unlocked.
+  const target = ordinaryScope(event, options);
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (event.agent) {
-      const scoped = approvalScope.resolve(event, options);
-      if (!scoped.available) {
-        // Keep the standalone PR120 behavior for non-approval child tools when
-        // PR109's scoped-state APIs are absent. Preserve PR120's shared
-        // delegation budget and serialize reservations, but don't write a child
-        // contract or approval record into the parent ledger.
-        evaluated = changesDelegation
-          ? coordinatedUpdate(event, options, evaluate)
-          : evaluate(readState(event.sessionId, options.dataDir));
-      } else if (changesDelegation) evaluated = approvalScope.update(event, options, evaluate);
-      else {
-        const state = approvalScope.read(event, options);
-        if (state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
-        evaluated = evaluate(state);
-      }
-    } else if (changesDelegation) evaluated = coordinatedUpdate(event, options, evaluate);
-    else evaluated = evaluate(readState(event.sessionId, options.dataDir));
+    else if (changesDelegation) evaluated = scopedState.update(target, options, evaluate);
+    else {
+      const state = scopedState.read(target, options);
+      if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
+      evaluated = evaluate(state);
+    }
   } catch (error) {
     if (!changesDelegation || !isStateStorageError(error)) throw error;
     let state;
     try {
-      state = event.agent && approvalScope.resolve(event, options).available
-        ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+      state = scopedState.read(target, options);
     } catch (readError) {
       if (!isStateStorageError(readError)) throw readError;
       return temporaryStateDenial(event, options, readError);
@@ -504,10 +489,10 @@ function handleBeforeAction(event, options) {
 function handleAfterAction(event, options) {
   if (event.action?.name === 'request_user_input') {
     if (event.host?.family !== 'codex') return none();
-    const scope = approvalScope.resolve(event, options);
+    const scope = scopedState.resolve(event, options);
     if (scope.child && !scope.available) return none();
     try {
-      const snapshot = scope.child ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+      const snapshot = scopedState.read(event, options);
       const scopeMatches = record => scope.child
         ? record?.scopeAgentId === scope.agentId
         : record?.scopeAgentId === undefined;
@@ -521,8 +506,7 @@ function handleAfterAction(event, options) {
           }
           return none();
         };
-        return scope.child ? approvalScope.update(event, options, update)
-          : coordinatedUpdate(event, options, update);
+        return scopedState.update(event, options, update);
       }
       if (snapshot.storageError || !scopeMatches(snapshot.actionApproval)
           || !approval.proposalStillAllowed(snapshot.actionApproval, snapshot.contract, snapshot)
@@ -534,8 +518,7 @@ function handleAfterAction(event, options) {
         }
         return none();
       };
-      return scope.child ? approvalScope.update(event, options, update)
-        : coordinatedUpdate(event, options, update);
+      return scopedState.update(event, options, update);
     } catch {
       // An unavailable approval ledger leaves the proposal unapproved.
       return none();
@@ -555,9 +538,7 @@ function handleAfterAction(event, options) {
     }
     return none();
   };
-  const scope = approvalScope.resolve(event, options);
-  if (scope.child && scope.available) return approvalScope.update(event, options, update);
-  return coordinatedUpdate(event, options, update);
+  return scopedState.update(ordinaryScope(event, options), options, update);
 }
 
 function handleLifecycleContext(event, options) {
@@ -576,12 +557,8 @@ function handleLifecycleContext(event, options) {
   // without waiting for another writer or rewriting state during shutdown.
   const readOnly = event.kind === 'session.start'
     || event.kind === 'session.end' && event.allDelegationsStopped !== true;
-  const scope = approvalScope.resolve(event, options);
-  if (scope.child && scope.available) {
-    return readOnly ? update(approvalScope.read(event, options)) : approvalScope.update(event, options, update);
-  }
-  return readOnly ? update(readState(event.sessionId, options.dataDir))
-    : coordinatedUpdate(event, options, update);
+  const target = ordinaryScope(event, options);
+  return readOnly ? update(scopedState.read(target, options)) : scopedState.update(target, options, update);
 }
 
 function handleControlEvent(rawEvent, options = {}) {
@@ -593,15 +570,13 @@ function handleControlEvent(rawEvent, options = {}) {
     case 'prompt.submit': {
       const command = runtimeCommand(event.prompt);
       if (command) {
-        const scope = approvalScope.resolve(event, options);
-        const state = scope.child && scope.available
-          ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+        const state = scopedState.read(ordinaryScope(event, options), options);
         return handleRuntimeCommand(command, event, state, options);
       }
       try {
         return event.agent
           ? handleScopedPrompt(event, options)
-          : updatePromptAndAudit(event, options, update => coordinatedUpdate(event, options, update));
+          : updatePromptAndAudit(event, options);
       } catch (error) {
         if (!isStateStorageError(error)) throw error;
         if (event.agent) return contractUpdateFailure(error);

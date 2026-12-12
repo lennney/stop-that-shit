@@ -301,13 +301,13 @@ const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = __require("src/decision.cjs");
 const { readRuntime, recordDecision, recordModeChange } = __require("src/runtime-audit.cjs");
 const { recordAnnotation } = __require("src/runtime-annotations.cjs");
-const { readState, recoveryState, updateSession, dataRoot } = __require("src/state.cjs");
+const { recoveryState, dataRoot } = __require("src/state.cjs");
 const path = require('node:path');
 const crypto = require('node:crypto');
 const approval = __require("src/action-approval.cjs");
-const approvalScope = __require("src/approval-scope.cjs");
+const scopedState = __require("src/scoped-state.cjs");
 const { buildRunnerCommand } = __require("src/runner-command.cjs");
-const { bindingForRecord, createHandoff, handoffAvailable, withCoordinationLock } = __require("src/dependency-handoff.cjs");
+const { bindingForRecord, createHandoff, handoffAvailable } = __require("src/dependency-handoff.cjs");
 // Keep the executable helper in the hook's statically discoverable dependency graph.
 __require("src/dependency-runner.cjs");
 
@@ -317,7 +317,7 @@ const STATE_STORAGE_ERROR_CODES = new Set([
 ]);
 
 function isStateStorageError(error) {
-  return error instanceof approvalScope.ScopedStateUnavailableError
+  return error instanceof scopedState.ScopedStateUnavailableError
     || Boolean(error && STATE_STORAGE_ERROR_CODES.has(error.code));
 }
 
@@ -364,7 +364,7 @@ function contractUpdateFailure(error) {
 function handlePromptStorageFailure(event, options, error) {
   let state;
   try {
-    state = readState(event.sessionId, options.dataDir);
+    state = scopedState.read(event, options);
   } catch (readError) {
     if (!isStateStorageError(readError)) throw readError;
     return context(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
@@ -396,12 +396,11 @@ function context(text) {
   return { kind: 'context', text };
 }
 
-function coordinatedUpdate(event, options, update) {
-  // The runner shares this temp-root lock while claiming its one-time handoff.
-  // Hook writers take it before the private ledger lock so policy changes and
-  // runner claims have a single ordering without making the runner write private state.
-  return withCoordinationLock(event.sessionId, options.dataDir,
-    () => updateSession(event.sessionId, options.dataDir, update));
+// Older runtimes without child storage share the root delegation budget.
+// Only ordinary tools, lifecycle facts and status use this fallback. Child
+// contract changes and approvals must never mutate the parent's authority.
+function ordinaryScope(event, options) {
+  return scopedState.resolve(event, options).available ? event : { sessionId: event.sessionId };
 }
 
 function handleRuntimeCommand(command, event, state, options) {
@@ -439,7 +438,7 @@ function handlePrompt(event, state) {
   }
   if (state.scope?.child) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
-    state.contract = approvalScope.effectiveChildContract(state.parentContract, state.childContract);
+    state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
   let reply;
   const replyEnvelope = /^\s*<send_user_message_question_reply>[\s\S]*<\/send_user_message_question_reply>\s*$/.test(event.prompt);
@@ -472,9 +471,9 @@ function handlePrompt(event, state) {
   return repeatedContext ? none() : context(promptContext);
 }
 
-function updatePromptAndAudit(event, options, update) {
+function updatePromptAndAudit(event, options) {
   let modeChange = null;
-  const response = update(state => {
+  const response = scopedState.update(event, options, state => {
     const previousMode = state.contract.mode;
     const result = handlePrompt(event, state);
     if (previousMode !== state.contract.mode) {
@@ -495,12 +494,12 @@ function updatePromptAndAudit(event, options, update) {
 }
 
 function handleScopedPrompt(event, options) {
-  const scope = approvalScope.resolve(event, options);
+  const scope = scopedState.resolve(event, options);
   if (!scope.available) {
     // A child prompt must never rewrite the parent contract when this runtime
     // lacks the host's real child-state API. Contract changes fail closed;
     // ordinary child conversation remains read-only.
-    const parent = readState(event.sessionId, options.dataDir);
+    const parent = scopedState.read({ sessionId: event.sessionId }, options);
     const parsed = parseContractPrompt(event.prompt, parent.contract);
     if (parsed.error) return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
     if (parsed.directive || parsed.correction || /<send_user_message_question_reply>/.test(event.prompt)) {
@@ -510,7 +509,7 @@ function handleScopedPrompt(event, options) {
     return none();
   }
   try {
-    return updatePromptAndAudit(event, options, update => approvalScope.update(event, options, update));
+    return updatePromptAndAudit(event, options);
   } catch {
     return { kind: 'prompt-error', error: { code: 'CHILD_SCOPE_UNAVAILABLE' },
       message: 'Stop That Shit: child-scoped policy state is unavailable; no parent state was changed.' };
@@ -518,7 +517,7 @@ function handleScopedPrompt(event, options) {
 }
 
 function handleApprovalAction(event, options) {
-  const scope = approvalScope.resolve(event, options);
+  const scope = scopedState.resolve(event, options);
   if (scope.child && !scope.available) {
     return { kind: 'deny', message: 'Stop That Shit: child-scoped approval state is unavailable; action denied.' };
   }
@@ -617,7 +616,7 @@ function handleApprovalAction(event, options) {
       if (!approval.live(record) || record.status === 'consumed') {
         pending = approval.newPending(event, auditEvent && auditEvent.eventId, Date.now(), {
           agentId: scope.child ? scope.agentId : null,
-          policyDigest: scope.child ? approvalScope.policyDigest(state.contract) : null
+          policyDigest: scope.child ? approval.policyDigest(state.contract) : null
         });
         if (pending) { state.actionApproval = pending; state.expiredApprovalEventId = null; }
       } else if (record.status === 'pending' && approval.digest(event) === record.digest) {
@@ -638,9 +637,7 @@ function handleApprovalAction(event, options) {
     if (rewrittenCommand) return { kind: 'rewrite', command: rewrittenCommand };
     return responseOutcome === 'context_returned' ? context(message) : none();
     };
-    const result = scope.child
-      ? approvalScope.update(event, options, mutate)
-      : withCoordinationLock(event.sessionId, options.dataDir, () => updateSession(event.sessionId, options.dataDir, mutate));
+    const result = scopedState.update(event, options, mutate);
     orphanedHandoff = null;
     return result;
   } catch {
@@ -656,14 +653,14 @@ function handleApprovalAction(event, options) {
 function handleBeforeAction(event, options) {
   if (!options.recoveryError && event.host?.family === 'codex'
       && (event.action.name === 'request_user_input_async' || event.action.dependencyIntent)) {
-    const scope = approvalScope.resolve(event, options);
+    const scope = scopedState.resolve(event, options);
     if (event.action.dependencyIntent && scope.child && !scope.available) {
       // Without PR109's child-state APIs, retain the original generic decision
       // path. It may report a watch/default observation or deny deps=ask, but
       // must never inspect or mutate a parent's one-time approval record.
     } else if (event.action.name === 'request_user_input_async' && scope.child && !scope.available) {
       let snapshot = null;
-      try { snapshot = readState(event.sessionId, options.dataDir); } catch {}
+      try { snapshot = scopedState.read({ sessionId: event.sessionId }, options); } catch {}
       const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
       if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
         return handleApprovalAction(event, options);
@@ -674,7 +671,7 @@ function handleBeforeAction(event, options) {
   }
   if (!options.recoveryError && event.host?.family === 'codex' && event.action.name === 'request_user_input') {
     let snapshot = null;
-    try { snapshot = event.agent ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir); } catch {}
+    try { snapshot = scopedState.read(event, options); } catch {}
     const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
     if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
       return handleApprovalAction(event, options);
@@ -728,33 +725,21 @@ function handleBeforeAction(event, options) {
   // Separate host processes can issue independent agent launches close together.
   // Serialize delegation reservations across Hook processes. Prompt updates
   // and completion handlers use the same lock; pure reads stay unlocked.
+  const target = ordinaryScope(event, options);
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (event.agent) {
-      const scoped = approvalScope.resolve(event, options);
-      if (!scoped.available) {
-        // Keep the standalone PR120 behavior for non-approval child tools when
-        // PR109's scoped-state APIs are absent. Preserve PR120's shared
-        // delegation budget and serialize reservations, but don't write a child
-        // contract or approval record into the parent ledger.
-        evaluated = changesDelegation
-          ? coordinatedUpdate(event, options, evaluate)
-          : evaluate(readState(event.sessionId, options.dataDir));
-      } else if (changesDelegation) evaluated = approvalScope.update(event, options, evaluate);
-      else {
-        const state = approvalScope.read(event, options);
-        if (state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
-        evaluated = evaluate(state);
-      }
-    } else if (changesDelegation) evaluated = coordinatedUpdate(event, options, evaluate);
-    else evaluated = evaluate(readState(event.sessionId, options.dataDir));
+    else if (changesDelegation) evaluated = scopedState.update(target, options, evaluate);
+    else {
+      const state = scopedState.read(target, options);
+      if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
+      evaluated = evaluate(state);
+    }
   } catch (error) {
     if (!changesDelegation || !isStateStorageError(error)) throw error;
     let state;
     try {
-      state = event.agent && approvalScope.resolve(event, options).available
-        ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+      state = scopedState.read(target, options);
     } catch (readError) {
       if (!isStateStorageError(readError)) throw readError;
       return temporaryStateDenial(event, options, readError);
@@ -797,10 +782,10 @@ function handleBeforeAction(event, options) {
 function handleAfterAction(event, options) {
   if (event.action?.name === 'request_user_input') {
     if (event.host?.family !== 'codex') return none();
-    const scope = approvalScope.resolve(event, options);
+    const scope = scopedState.resolve(event, options);
     if (scope.child && !scope.available) return none();
     try {
-      const snapshot = scope.child ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+      const snapshot = scopedState.read(event, options);
       const scopeMatches = record => scope.child
         ? record?.scopeAgentId === scope.agentId
         : record?.scopeAgentId === undefined;
@@ -814,8 +799,7 @@ function handleAfterAction(event, options) {
           }
           return none();
         };
-        return scope.child ? approvalScope.update(event, options, update)
-          : coordinatedUpdate(event, options, update);
+        return scopedState.update(event, options, update);
       }
       if (snapshot.storageError || !scopeMatches(snapshot.actionApproval)
           || !approval.proposalStillAllowed(snapshot.actionApproval, snapshot.contract, snapshot)
@@ -827,8 +811,7 @@ function handleAfterAction(event, options) {
         }
         return none();
       };
-      return scope.child ? approvalScope.update(event, options, update)
-        : coordinatedUpdate(event, options, update);
+      return scopedState.update(event, options, update);
     } catch {
       // An unavailable approval ledger leaves the proposal unapproved.
       return none();
@@ -848,9 +831,7 @@ function handleAfterAction(event, options) {
     }
     return none();
   };
-  const scope = approvalScope.resolve(event, options);
-  if (scope.child && scope.available) return approvalScope.update(event, options, update);
-  return coordinatedUpdate(event, options, update);
+  return scopedState.update(ordinaryScope(event, options), options, update);
 }
 
 function handleLifecycleContext(event, options) {
@@ -869,12 +850,8 @@ function handleLifecycleContext(event, options) {
   // without waiting for another writer or rewriting state during shutdown.
   const readOnly = event.kind === 'session.start'
     || event.kind === 'session.end' && event.allDelegationsStopped !== true;
-  const scope = approvalScope.resolve(event, options);
-  if (scope.child && scope.available) {
-    return readOnly ? update(approvalScope.read(event, options)) : approvalScope.update(event, options, update);
-  }
-  return readOnly ? update(readState(event.sessionId, options.dataDir))
-    : coordinatedUpdate(event, options, update);
+  const target = ordinaryScope(event, options);
+  return readOnly ? update(scopedState.read(target, options)) : scopedState.update(target, options, update);
 }
 
 function handleControlEvent(rawEvent, options = {}) {
@@ -886,15 +863,13 @@ function handleControlEvent(rawEvent, options = {}) {
     case 'prompt.submit': {
       const command = runtimeCommand(event.prompt);
       if (command) {
-        const scope = approvalScope.resolve(event, options);
-        const state = scope.child && scope.available
-          ? approvalScope.read(event, options) : readState(event.sessionId, options.dataDir);
+        const state = scopedState.read(ordinaryScope(event, options), options);
         return handleRuntimeCommand(command, event, state, options);
       }
       try {
         return event.agent
           ? handleScopedPrompt(event, options)
-          : updatePromptAndAudit(event, options, update => coordinatedUpdate(event, options, update));
+          : updatePromptAndAudit(event, options);
       } catch (error) {
         if (!isStateStorageError(error)) throw error;
         if (event.agent) return contractUpdateFailure(error);
@@ -2400,6 +2375,17 @@ function statePath(sessionId, override, scope = {}) {
   return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
 }
 
+function approvalTempRoot() {
+  // A record from an unverified temporary root is no longer a live permit.
+  // The runner separately verifies file identity and contents at claim time.
+  try { return fs.realpathSync(os.tmpdir()); }
+  catch { return null; }
+}
+
+function readApprovalFacts(record, now = Date.now()) {
+  return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
+}
+
 function readState(sessionId, override, scope = {}) {
   const file = statePath(sessionId, override, scope);
   // Ordinary tool checks do not acquire the session lock. They must still
@@ -2417,7 +2403,7 @@ function readState(sessionId, override, scope = {}) {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     // Reads may run without the session lock. Normalize in memory only;
     // the next locked mutation persists the current schema and latest ledger.
-    return decodeState(parsed);
+    return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
   } catch (error) {
     if (error && error.code === 'ENOENT') return freshState();
     if (error && error.name === 'SyntaxError') {
@@ -2444,10 +2430,12 @@ function writeState(sessionId, state, override, scope = {}) {
         sleepSync(10);
       }
     }
+  } catch (error) {
+    // A busy temporary file must not hide the actual write or rename failure.
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
   }
-  finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
 }
-
 
 function lockPath(sessionId, override, scope = {}) {
   return `${statePath(sessionId, override, scope)}.lock`;
@@ -2536,23 +2524,24 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
     try { fs.mkdirSync(file, { mode: 0o700 }); created = true; }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (created) {
-      let acquired = false;
+      let markerError;
       try {
         fs.writeFileSync(path.join(file, owner), '', { flag: 'wx', mode: 0o600 });
         // If this process paused after mkdir, recovery may have replaced the
         // empty directory. Only the sole marker owner may enter. Winners keep
         // their marker until release, so a delayed initializer cannot also win.
         const owners = fs.readdirSync(file);
-        acquired = owners.length === 1 && owners[0] === owner;
-        if (acquired) return () => removeLockOwner(file, owner);
+        if (owners.length === 1 && owners[0] === owner) return () => removeLockOwner(file, owner);
       } catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      } finally {
-        if (!acquired) {
-          removeLockOwner(file, owner);
-          removeEmptyLock(file);
-        }
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) markerError = error;
       }
+      try {
+        removeLockOwner(file, owner);
+        removeEmptyLock(file);
+      } catch (error) {
+        if (!markerError) throw error;
+      }
+      if (markerError) throw markerError;
     }
     reclaimSessionLock(file, staleMs);
     if (Date.now() - started >= timeoutMs) {
@@ -2565,7 +2554,10 @@ function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
 }
 
 function withSessionLock(sessionId, override, fn, options, scope = {}) {
-  const release = acquireSessionLock(sessionId, override, options, scope);
+  return whileLocked(acquireSessionLock(sessionId, override, options, scope), fn);
+}
+
+function whileLocked(release, fn) {
   try {
     return fn();
   } finally {
@@ -2573,6 +2565,35 @@ function withSessionLock(sessionId, override, fn, options, scope = {}) {
     // (or its original error); a leftover owner still blocks future writers.
     try { release(); } catch {}
   }
+}
+
+function systemTempRoot() {
+  const root = fs.realpathSync(os.tmpdir());
+  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
+  return root;
+}
+
+// All hook writes and runner claims share this lock. Its identity must match
+// older runners, even when parts of the private data path do not exist yet.
+function withCoordinationLock(sessionId, dataDir, callback) {
+  const root = systemTempRoot();
+  const requestedRoot = path.resolve(dataRoot(dataDir));
+  let existing = requestedRoot;
+  const missing = [];
+  let realRoot;
+  while (!realRoot) {
+    try { realRoot = fs.realpathSync(existing); }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) throw error;
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+  const canonicalDataRoot = path.resolve(realRoot, ...missing);
+  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
+  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
 }
 
 function updateSession(sessionId, override, update, scope = {}) {
@@ -2583,17 +2604,13 @@ function updateSession(sessionId, override, update, scope = {}) {
     if (error.code !== 'STS_LOCK_DAMAGED') throw error;
     return update(recoveryState({ code: error.code, message: error.message }));
   }
-  try {
+  return whileLocked(release, () => {
     const state = readState(sessionId, override, scope);
     const damaged = Boolean(state.storageError);
     const result = update(state);
     if (!damaged) writeState(sessionId, state, override, scope);
     return result;
-  } finally {
-    // Cleanup cannot undo a completed critical section. Preserve its result
-    // (or its original error); a leftover owner still blocks future writers.
-    try { release(); } catch {}
-  }
+  });
 }
 
 function childStatePath(sessionId, agentId, override) {
@@ -2610,14 +2627,18 @@ function removeChildState(sessionId, agentId, override) {
 module.exports = {
   updateSession,
   acquireSessionLock,
+  approvalTempRoot,
   childStatePath,
   dataRoot,
   freshState,
   recoveryState,
+  readApprovalFacts,
   readState,
   removeChildState,
   sessionKey,
   statePath,
+  systemTempRoot,
+  withCoordinationLock,
   withSessionLock,
   writeState
 };
@@ -2629,6 +2650,7 @@ module.exports = {
 const {
   defaultContract, normalizeContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES
 } = __require("src/contracts.cjs");
+const { isLiveApproval } = __require("src/approval-record.cjs");
 
 const CURRENT_SCHEMA_VERSION = 4;
 
@@ -2708,7 +2730,7 @@ function normalizeDelegation(value) {
   };
 }
 
-function normalizeState(parsed) {
+function normalizeState(parsed, facts) {
   const source = parsed && typeof parsed === 'object' ? parsed : {};
   const legacyContract = source.contract && typeof source.contract === 'object' ? source.contract : {};
   const contract = normalizeContract(legacyContract);
@@ -2745,12 +2767,13 @@ function normalizeState(parsed) {
     || !hasCurrentDelegation
     || directiveWarning === null && source.directiveWarning !== null
     || directiveError === null && source.directiveError !== null;
+  const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     contract,
     delegation,
-    actionApproval: __require("src/action-approval.cjs").live(source.actionApproval) ? source.actionApproval : null,
-    expiredApprovalEventId: !__require("src/action-approval.cjs").live(source.actionApproval)
+    actionApproval: live ? source.actionApproval : null,
+    expiredApprovalEventId: !live
       && /^evt_[0-9a-f-]{36}$/.test(source.actionApproval?.eventId || '') ? source.actionApproval.eventId
       : /^evt_[0-9a-f-]{36}$/.test(source.expiredApprovalEventId || '') ? source.expiredApprovalEventId : null,
     directiveWarning,
@@ -2792,7 +2815,7 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
-function decodeState(parsed) {
+function decodeState(parsed, facts = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
       || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
         || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
@@ -2801,10 +2824,81 @@ function decodeState(parsed) {
       || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }
-  return normalizeState(parsed);
+  return normalizeState(parsed, facts);
 }
 
 module.exports = { decodeState, freshState, recoveryState };
+
+},
+"src/approval-record.cjs": function(module, exports, __require) {
+'use strict';
+
+const path = require('node:path');
+
+function canonicalPath(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function validHandoffMetadata(handoff, tempRoot) {
+  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)
+      || handoff.version !== 1 || typeof handoff.path !== 'string' || !path.isAbsolute(handoff.path)
+      || typeof handoff.tempRoot !== 'string' || !path.isAbsolute(handoff.tempRoot)
+      || !/^[a-f0-9]{64}$/.test(handoff.sha256 || '')
+      || !handoff.identity || typeof handoff.identity !== 'object' || Array.isArray(handoff.identity)
+      || !['dev', 'ino', 'birthtimeNs'].every(key => typeof handoff.identity[key] === 'string' && /^\d+$/.test(handoff.identity[key]))) return false;
+  const root = path.resolve(handoff.tempRoot);
+  const file = path.resolve(handoff.path);
+  if (!tempRoot) return false;
+  const expectedRoot = path.join(tempRoot, 'stop-that-shit-handoffs');
+  return canonicalPath(root) === canonicalPath(expectedRoot)
+    && canonicalPath(path.dirname(file)) === canonicalPath(root)
+    && /^\.sts-dependency-[a-f0-9]{64}\.handoff$/.test(path.basename(file));
+}
+
+function isLiveApproval(record, { now, tempRoot }) {
+  return record && typeof record === 'object'
+    && /^[a-f0-9]{64}$/.test(record.digest || '')
+    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
+    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
+    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
+    && record.manager && ['node', 'native'].includes(record.manager.kind)
+    && record.manager.entry && typeof record.manager.entry.path === 'string'
+    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
+    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
+    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
+      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
+    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
+    && (record.status === 'pending' || typeof record.questionId === 'string'
+      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
+    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
+    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
+      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
+      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
+      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
+    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
+    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
+      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
+      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
+    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
+    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
+    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot));
+}
+
+function validDecisionAction(action) {
+  return action && typeof action === 'object' && !Array.isArray(action)
+    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
+    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
+    && typeof action.hashIntent === 'boolean'
+    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
+    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
+    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
+    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
+    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
+    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
+    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
+}
+
+module.exports = { canonicalPath, isLiveApproval, validDecisionAction, validHandoffMetadata };
 
 },
 "src/action-approval.cjs": function(module, exports, __require) {
@@ -2815,7 +2909,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { directDependencyArguments } = __require("src/shell-analysis.cjs");
 const { resolveManager } = __require("src/dependency-manager.cjs");
-const { validMetadata } = __require("src/dependency-handoff.cjs");
+const { isLiveApproval, validDecisionAction } = __require("src/approval-record.cjs");
+const { readApprovalFacts } = __require("src/state.cjs");
 const { decide } = __require("src/decision.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
 
@@ -2844,6 +2939,19 @@ function digest(event) {
   if (event.agent?.agentId) bound.agentId = event.agent.agentId;
   const canonicalBound = stable(bound);
   return crypto.createHash('sha256').update(JSON.stringify(canonicalBound)).digest('hex');
+}
+
+function policyDigest(contract) {
+  if (!contract || typeof contract !== 'object') return null;
+  const bound = {
+    mode: contract.mode,
+    level: contract.level,
+    hashPolicy: contract.hashPolicy,
+    dependencyPolicy: contract.dependencyPolicy,
+    allowedPaths: contract.allowedPaths === null ? null : Array.isArray(contract.allowedPaths) ? [...contract.allowedPaths].sort() : undefined
+  };
+  if (Object.values(bound).some(value => value === undefined)) return null;
+  return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
 }
 
 function newPending(event, eventId, now = Date.now(), scope = {}) {
@@ -2880,47 +2988,8 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   return record;
 }
 
-function live(record, now = Date.now()) {
-  return record && typeof record === 'object'
-    && /^[a-f0-9]{64}$/.test(record.digest || '')
-    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
-    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
-    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
-    && record.manager && ['node', 'native'].includes(record.manager.kind)
-    && record.manager.entry && typeof record.manager.entry.path === 'string'
-    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
-    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
-    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
-      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
-    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
-    && (record.status === 'pending' || typeof record.questionId === 'string'
-      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
-    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
-    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
-      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
-      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
-      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
-    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
-    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
-      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
-      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
-    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
-    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validMetadata(record.handoff));
-}
-
-function validDecisionAction(action) {
-  return action && typeof action === 'object' && !Array.isArray(action)
-    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
-    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
-    && typeof action.hashIntent === 'boolean'
-    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
-    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
-    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
-    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
-    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
-    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
-    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
+function live(record, now) {
+  return isLiveApproval(record, readApprovalFacts(record, now));
 }
 
 function proposalStillAllowed(record, contract, state = {}) {
@@ -3089,7 +3158,7 @@ function acceptNativeAnswer(record, action, now = Date.now()) {
   return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -3493,13 +3562,220 @@ function unchanged(expected) {
 module.exports = { fingerprint, resolveManager, unchanged };
 
 },
+"src/scoped-state.cjs": function(module, exports, __require) {
+'use strict';
+
+const path = require('node:path');
+const stateStore = __require("src/state.cjs");
+const contracts = __require("src/contracts.cjs");
+
+const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
+
+class ScopedStateUnavailableError extends Error {
+  constructor(storageError = unavailable) {
+    super(storageError.message);
+    this.name = 'ScopedStateUnavailableError';
+    this.code = storageError.code;
+  }
+}
+
+function agentIdFor(event) {
+  const value = event && event.agent && event.agent.agentId;
+  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
+}
+
+function scopedCapability(sessionId, agentId, dataDir) {
+  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
+  try {
+    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
+    const parentPath = stateStore.statePath(sessionId, dataDir);
+    return typeof childPath === 'string' && typeof parentPath === 'string'
+      && path.relative(childPath, parentPath) !== '' ? childPath : null;
+  } catch { return null; }
+}
+
+function resolve(event, options = {}) {
+  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
+  const agentId = agentIdFor(event);
+  if (!agentId) return { child: true, available: false, agentId: null };
+  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
+  return { child: true, available: Boolean(childPath), agentId, childPath };
+}
+
+function effectiveChildContract(parentContract, childContract) {
+  const effective = contracts.narrowContract(parentContract, childContract);
+  // An unbounded parent can leave the child's own array in the intersection.
+  // Changes to the effective view must never edit the stored file boundary.
+  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
+  return effective;
+}
+
+function view(scope, state, parent) {
+  if (!scope.child) return { ...state, scope };
+  const storageError = parent.storageError || state.storageError;
+  if (storageError) return { ...state, scope, storageError };
+  try {
+    return {
+      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      contract: effectiveChildContract(parent.contract, state.contract)
+    };
+  } catch {
+    return { ...state, scope, storageError: unavailable };
+  }
+}
+
+function read(event, options = {}) {
+  const scope = resolve(event, options);
+  if (!scope.available) return { scope, storageError: unavailable };
+  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  return view(scope, state, parent);
+}
+
+function update(event, options, callback) {
+  const scope = resolve(event, options);
+  if (!scope.available) throw new ScopedStateUnavailableError();
+  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
+      const current = view(scope, state, parent);
+      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+      const result = callback(current);
+      // The returned view keeps the effective contract. Only the raw target
+      // state is serialized, never the parent's policy or scope metadata.
+      for (const key of Object.keys(state)) {
+        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
+      }
+      return result;
+    }, { agentId: scope.agentId });
+  });
+}
+
+module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
+
+},
+"src/runner-command.cjs": function(module, exports, __require) {
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+function encode(value) {
+  return Buffer.from(value, 'utf8').toString('base64');
+}
+
+function quotePosix(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function quotePowerShell(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function windowsJobGuardPrelude() {
+  const guardPath = Buffer.from(path.join(__dirname, 'windows-job-guard.cs'), 'utf8').toString('base64');
+  return [
+    `$jobPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${guardPath}'))`,
+    '$jobReady = $false',
+    'try { $jobSource = [IO.File]::ReadAllText($jobPath); Add-Type -TypeDefinition $jobSource -ErrorAction Stop | Out-Null; $jobReady = [StssRunnerJob]::AttachCurrentProcess() } catch { $jobReady = $false }',
+    'if (-not $jobReady) { [Console]::Error.WriteLine("Stop That Shit: Windows process-tree containment is unavailable."); exit 1 }'
+  ].join('; ');
+}
+
+function isShellNeutralWindowsPath(value) {
+  return /^[A-Za-z]:\\[A-Za-z0-9_.~\\-]+$/.test(String(value || ''));
+}
+
+function sameWindowsPath(left, right) {
+  return path.win32.normalize(left).replace(/\\+$/, '').toLowerCase()
+    === path.win32.normalize(right).replace(/\\+$/, '').toLowerCase();
+}
+
+function getWindowsShortPath(powerShellPath) {
+  const encodedPath = Buffer.from(powerShellPath, 'utf16le').toString('base64');
+  const source = [
+    "$native = 'using System; using System.Text; using System.Runtime.InteropServices; public static class StssPath { [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint capacity); }'",
+    'Add-Type -TypeDefinition $native',
+    `$longPath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodedPath}'))`,
+    '$buffer = New-Object System.Text.StringBuilder 32768',
+    '$length = [StssPath]::GetShortPathName($longPath, $buffer, [uint32]$buffer.Capacity)',
+    'if ($length -eq 0 -or $length -ge $buffer.Capacity) { exit 5 }',
+    '[Console]::Out.Write($buffer.ToString())'
+  ].join('; ');
+  const result = spawnSync(powerShellPath, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', source], {
+    encoding: 'utf8', windowsHide: true, timeout: 5000, shell: false
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because Windows did not provide a usable short path.');
+  }
+  return String(result.stdout || '').trim();
+}
+
+function resolveWindowsPowerShell({ systemRoot = process.env.SystemRoot || process.env.WINDIR, fsApi = fs, shortPath = getWindowsShortPath } = {}) {
+  if (typeof systemRoot !== 'string' || !path.win32.isAbsolute(systemRoot)) {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because SystemRoot is not an absolute Windows path.');
+  }
+  let canonicalRoot;
+  let canonicalPowerShell;
+  try {
+    canonicalRoot = fsApi.realpathSync(systemRoot);
+    const candidate = path.win32.join(canonicalRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    canonicalPowerShell = fsApi.realpathSync(candidate);
+    if (!fsApi.statSync(canonicalPowerShell).isFile()) throw new Error('not a file');
+  } catch {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell executable could not be verified under SystemRoot.');
+  }
+  const relative = path.win32.relative(canonicalRoot, canonicalPowerShell);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.win32.sep}`) || path.win32.isAbsolute(relative)) {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the PowerShell executable resolves outside SystemRoot.');
+  }
+
+  if (isShellNeutralWindowsPath(canonicalPowerShell)) return canonicalPowerShell;
+
+  let short;
+  try { short = shortPath(canonicalPowerShell); }
+  catch { short = null; }
+  if (!isShellNeutralWindowsPath(short)) {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell path contains shell-sensitive characters and no usable short path exists.');
+  }
+  try {
+    if (!sameWindowsPath(fsApi.realpathSync(short), canonicalPowerShell)) throw new Error('different file');
+  } catch {
+    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the short path could not be verified as the system PowerShell executable.');
+  }
+  return short;
+}
+
+function buildRunnerCommand({ executable, runnerPath, sessionId, dataDir, ticket, agentId, platform = process.platform, windowsPowerShellPath } = {}) {
+  const bootstrap = "require(Buffer.from(process.argv[1],'base64').toString('utf8')).run(Buffer.from(process.argv[2],'base64').toString('utf8'),Buffer.from(process.argv[3],'base64').toString('utf8'),process.argv[4],Buffer.from(process.argv[5]||'','base64').toString('utf8'))";
+  const args = [executable, '-e', bootstrap, encode(runnerPath), encode(sessionId), encode(dataDir), ticket, encode(agentId || '')];
+
+  if (platform === 'win32') {
+    const script = `${windowsJobGuardPrelude()}; & ${args.map(quotePowerShell).join(' ')}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE`;
+    const encodedScript = Buffer.from(script, 'utf16le').toString('base64');
+    // The absolute system path is either shell-neutral itself or a verified
+    // 8.3 alias. No executable from PATH launches the approved runner.
+    const powershell = windowsPowerShellPath || resolveWindowsPowerShell();
+    if (!isShellNeutralWindowsPath(powershell)) throw new Error('A safe CMD/PowerShell launcher path is unavailable.');
+    return `${powershell} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedScript}`;
+  }
+
+  return args.map(quotePosix).join(' ');
+}
+
+module.exports = { buildRunnerCommand, isShellNeutralWindowsPath, resolveWindowsPowerShell };
+
+},
 "src/dependency-handoff.cjs": function(module, exports, __require) {
 'use strict';
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { canonicalPath, validHandoffMetadata } = __require("src/approval-record.cjs");
+const { approvalTempRoot, systemTempRoot } = __require("src/state.cjs");
 const createdHandoffs = new Set();
 
 function canonical(value) {
@@ -3556,31 +3832,8 @@ function statHasIdentity(stat, identity) {
     && stat.birthtimeNs.toString() === identity.birthtimeNs;
 }
 
-function canonicalPath(value) {
-  return process.platform === 'win32' ? value.toLowerCase() : value;
-}
-
 function validMetadata(handoff) {
-  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)
-      || handoff.version !== 1 || typeof handoff.path !== 'string' || !path.isAbsolute(handoff.path)
-      || typeof handoff.tempRoot !== 'string' || !path.isAbsolute(handoff.tempRoot)
-      || !/^[a-f0-9]{64}$/.test(handoff.sha256 || '')
-      || !handoff.identity || typeof handoff.identity !== 'object' || Array.isArray(handoff.identity)
-      || !['dev', 'ino', 'birthtimeNs'].every(key => typeof handoff.identity[key] === 'string' && /^\d+$/.test(handoff.identity[key]))) return false;
-  const root = path.resolve(handoff.tempRoot);
-  const file = path.resolve(handoff.path);
-  let expectedRoot;
-  try { expectedRoot = path.join(fs.realpathSync(os.tmpdir()), 'stop-that-shit-handoffs'); }
-  catch { return false; }
-  return canonicalPath(root) === canonicalPath(expectedRoot)
-    && canonicalPath(path.dirname(file)) === canonicalPath(root)
-    && /^\.sts-dependency-[a-f0-9]{64}\.handoff$/.test(path.basename(file));
-}
-
-function systemTempRoot() {
-  const root = fs.realpathSync(os.tmpdir());
-  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
-  return root;
+  return validHandoffMetadata(handoff, approvalTempRoot());
 }
 
 function handoffTempRoot() {
@@ -3764,28 +4017,6 @@ function bindingForRecord(sessionId, record, ticket = record?.ticket) {
     argv: record.argv, targetCwd: record.targetCwd, manager: record.manager };
 }
 
-function withCoordinationLock(sessionId, dataDir, callback) {
-  const { dataRoot, withSessionLock } = __require("src/state.cjs");
-  const root = systemTempRoot();
-  const requestedRoot = path.resolve(dataRoot(dataDir));
-  let existing = requestedRoot;
-  const missing = [];
-  let realRoot;
-  while (!realRoot) {
-    try { realRoot = fs.realpathSync(existing); }
-    catch (error) {
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      const parent = path.dirname(existing);
-      if (parent === existing) throw error;
-      missing.unshift(path.basename(existing));
-      existing = parent;
-    }
-  }
-  const canonicalDataRoot = path.resolve(realRoot, ...missing);
-  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
-  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
-}
-
 function cleanupCreatedHandoffs() {
   for (const file of createdHandoffs) {
     try {
@@ -3797,226 +4028,7 @@ function cleanupCreatedHandoffs() {
 }
 
 module.exports = { bindingForRecord, createHandoff, consumeHandoff, discardHandoff, handoffAvailable,
-  validMetadata, withCoordinationLock, cleanupCreatedHandoffs };
-
-},
-"src/approval-scope.cjs": function(module, exports, __require) {
-'use strict';
-
-const path = require('node:path');
-const stateStore = __require("src/state.cjs");
-const contracts = __require("src/contracts.cjs");
-
-class ScopedStateUnavailableError extends Error {
-  constructor(storageError = { code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' }) {
-    super(storageError.message);
-    this.name = 'ScopedStateUnavailableError';
-    this.code = storageError.code;
-  }
-}
-
-function agentIdFor(event) {
-  const value = event && event.agent && event.agent.agentId;
-  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
-}
-
-function scopedCapability(sessionId, agentId, dataDir) {
-  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
-  try {
-    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
-    const parentPath = stateStore.statePath(sessionId, dataDir);
-    return typeof childPath === 'string' && typeof parentPath === 'string'
-      && path.resolve(childPath) !== path.resolve(parentPath) ? childPath : null;
-  } catch { return null; }
-}
-
-function resolve(event, options) {
-  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
-  const agentId = agentIdFor(event);
-  if (!agentId) return { child: true, available: false, agentId: null };
-  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
-  return { child: true, available: Boolean(childPath), agentId, childPath };
-}
-
-function effectiveChildContract(parentContract, childContract) {
-  // Keep the host's child contract semantics. Parent constraints are applied
-  // only to the returned effective contract, never copied into child state.
-  return contracts.narrowContract(parentContract, childContract);
-}
-
-function read(event, options) {
-  const scope = resolve(event, options);
-  if (!scope.child) {
-    const state = stateStore.readState(event.sessionId, options.dataDir);
-    return { ...state, scope, childContract: state.contract, effectiveContract: state.contract };
-  }
-  if (!scope.available) return { scope, storageError: { code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' } };
-  const parent = stateStore.readState(event.sessionId, options.dataDir);
-  const child = stateStore.readState(event.sessionId, options.dataDir, { agentId: scope.agentId });
-  if (parent.storageError || child.storageError) return { ...child, scope, storageError: parent.storageError || child.storageError };
-  let effectiveContract;
-  try { effectiveContract = effectiveChildContract(parent.contract, child.contract); }
-  catch { return { ...child, scope, storageError: { code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' } }; }
-  return { ...child, scope, parentContract: parent.contract, childContract: child.contract, effectiveContract, contract: effectiveContract };
-}
-
-function update(event, options, callback) {
-  const scope = resolve(event, options);
-  if (!scope.child) return stateStore.updateSession(event.sessionId, options.dataDir, callback);
-  if (!scope.available) throw new ScopedStateUnavailableError();
-  const { withCoordinationLock } = __require("src/dependency-handoff.cjs");
-  return withCoordinationLock(event.sessionId, options.dataDir, () => {
-    const parent = stateStore.readState(event.sessionId, options.dataDir);
-    if (parent.storageError) throw new ScopedStateUnavailableError(parent.storageError);
-    return stateStore.updateSession(event.sessionId, options.dataDir, child => {
-      const scoped = read(event, options);
-      if (scoped.storageError) throw new ScopedStateUnavailableError(scoped.storageError);
-      scoped.actionApproval = child.actionApproval;
-      scoped.expiredApprovalEventId = child.expiredApprovalEventId;
-      scoped.delegation = child.delegation;
-      const result = callback(scoped, scoped.effectiveContract);
-      child.actionApproval = scoped.actionApproval;
-      child.expiredApprovalEventId = scoped.expiredApprovalEventId;
-      child.delegation = scoped.delegation;
-      child.directiveWarning = scoped.directiveWarning;
-      child.directiveError = scoped.directiveError;
-      child.lastPromptContext = scoped.lastPromptContext;
-      // Contract mutation is intentionally handled by the child prompt path,
-      // which parses against childContract and writes that explicit contract.
-      if (scoped.childContract !== undefined) child.contract = scoped.childContract;
-      return result;
-    }, { agentId: scope.agentId });
-  });
-}
-
-function policyDigest(contract) {
-  if (!contract || typeof contract !== 'object') return null;
-  const bound = {
-    mode: contract.mode,
-    level: contract.level,
-    hashPolicy: contract.hashPolicy,
-    dependencyPolicy: contract.dependencyPolicy,
-    allowedPaths: contract.allowedPaths === null ? null : Array.isArray(contract.allowedPaths) ? [...contract.allowedPaths].sort() : undefined
-  };
-  if (Object.values(bound).some(value => value === undefined)) return null;
-  const crypto = require('node:crypto');
-  return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
-}
-
-module.exports = { ScopedStateUnavailableError, agentIdFor, resolve, read, update, policyDigest, effectiveChildContract };
-
-},
-"src/runner-command.cjs": function(module, exports, __require) {
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-
-function encode(value) {
-  return Buffer.from(value, 'utf8').toString('base64');
-}
-
-function quotePosix(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
-function quotePowerShell(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-function windowsJobGuardPrelude() {
-  const guardPath = Buffer.from(path.join(__dirname, 'windows-job-guard.cs'), 'utf8').toString('base64');
-  return [
-    `$jobPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${guardPath}'))`,
-    '$jobReady = $false',
-    'try { $jobSource = [IO.File]::ReadAllText($jobPath); Add-Type -TypeDefinition $jobSource -ErrorAction Stop | Out-Null; $jobReady = [StssRunnerJob]::AttachCurrentProcess() } catch { $jobReady = $false }',
-    'if (-not $jobReady) { [Console]::Error.WriteLine("Stop That Shit: Windows process-tree containment is unavailable."); exit 1 }'
-  ].join('; ');
-}
-
-function isShellNeutralWindowsPath(value) {
-  return /^[A-Za-z]:\\[A-Za-z0-9_.~\\-]+$/.test(String(value || ''));
-}
-
-function sameWindowsPath(left, right) {
-  return path.win32.normalize(left).replace(/\\+$/, '').toLowerCase()
-    === path.win32.normalize(right).replace(/\\+$/, '').toLowerCase();
-}
-
-function getWindowsShortPath(powerShellPath) {
-  const encodedPath = Buffer.from(powerShellPath, 'utf16le').toString('base64');
-  const source = [
-    "$native = 'using System; using System.Text; using System.Runtime.InteropServices; public static class StssPath { [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint capacity); }'",
-    'Add-Type -TypeDefinition $native',
-    `$longPath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodedPath}'))`,
-    '$buffer = New-Object System.Text.StringBuilder 32768',
-    '$length = [StssPath]::GetShortPathName($longPath, $buffer, [uint32]$buffer.Capacity)',
-    'if ($length -eq 0 -or $length -ge $buffer.Capacity) { exit 5 }',
-    '[Console]::Out.Write($buffer.ToString())'
-  ].join('; ');
-  const result = spawnSync(powerShellPath, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', source], {
-    encoding: 'utf8', windowsHide: true, timeout: 5000, shell: false
-  });
-  if (result.error || result.status !== 0) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because Windows did not provide a usable short path.');
-  }
-  return String(result.stdout || '').trim();
-}
-
-function resolveWindowsPowerShell({ systemRoot = process.env.SystemRoot || process.env.WINDIR, fsApi = fs, shortPath = getWindowsShortPath } = {}) {
-  if (typeof systemRoot !== 'string' || !path.win32.isAbsolute(systemRoot)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because SystemRoot is not an absolute Windows path.');
-  }
-  let canonicalRoot;
-  let canonicalPowerShell;
-  try {
-    canonicalRoot = fsApi.realpathSync(systemRoot);
-    const candidate = path.win32.join(canonicalRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    canonicalPowerShell = fsApi.realpathSync(candidate);
-    if (!fsApi.statSync(canonicalPowerShell).isFile()) throw new Error('not a file');
-  } catch {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell executable could not be verified under SystemRoot.');
-  }
-  const relative = path.win32.relative(canonicalRoot, canonicalPowerShell);
-  if (!relative || relative === '..' || relative.startsWith(`..${path.win32.sep}`) || path.win32.isAbsolute(relative)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the PowerShell executable resolves outside SystemRoot.');
-  }
-
-  if (isShellNeutralWindowsPath(canonicalPowerShell)) return canonicalPowerShell;
-
-  let short;
-  try { short = shortPath(canonicalPowerShell); }
-  catch { short = null; }
-  if (!isShellNeutralWindowsPath(short)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell path contains shell-sensitive characters and no usable short path exists.');
-  }
-  try {
-    if (!sameWindowsPath(fsApi.realpathSync(short), canonicalPowerShell)) throw new Error('different file');
-  } catch {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the short path could not be verified as the system PowerShell executable.');
-  }
-  return short;
-}
-
-function buildRunnerCommand({ executable, runnerPath, sessionId, dataDir, ticket, agentId, platform = process.platform, windowsPowerShellPath } = {}) {
-  const bootstrap = "require(Buffer.from(process.argv[1],'base64').toString('utf8')).run(Buffer.from(process.argv[2],'base64').toString('utf8'),Buffer.from(process.argv[3],'base64').toString('utf8'),process.argv[4],Buffer.from(process.argv[5]||'','base64').toString('utf8'))";
-  const args = [executable, '-e', bootstrap, encode(runnerPath), encode(sessionId), encode(dataDir), ticket, encode(agentId || '')];
-
-  if (platform === 'win32') {
-    const script = `${windowsJobGuardPrelude()}; & ${args.map(quotePowerShell).join(' ')}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE`;
-    const encodedScript = Buffer.from(script, 'utf16le').toString('base64');
-    // The absolute system path is either shell-neutral itself or a verified
-    // 8.3 alias. No executable from PATH launches the approved runner.
-    const powershell = windowsPowerShellPath || resolveWindowsPowerShell();
-    if (!isShellNeutralWindowsPath(powershell)) throw new Error('A safe CMD/PowerShell launcher path is unavailable.');
-    return `${powershell} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedScript}`;
-  }
-
-  return args.map(quotePosix).join(' ');
-}
-
-module.exports = { buildRunnerCommand, isShellNeutralWindowsPath, resolveWindowsPowerShell };
+  validMetadata, cleanupCreatedHandoffs };
 
 },
 "src/dependency-runner.cjs": function(module, exports, __require) {
@@ -4024,33 +4036,20 @@ module.exports = { buildRunnerCommand, isShellNeutralWindowsPath, resolveWindows
 
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
-const { readState } = __require("src/state.cjs");
+const { withCoordinationLock } = __require("src/state.cjs");
 const { live, proposalStillAllowed } = __require("src/action-approval.cjs");
-const { bindingForRecord, consumeHandoff, withCoordinationLock } = __require("src/dependency-handoff.cjs");
+const { bindingForRecord, consumeHandoff } = __require("src/dependency-handoff.cjs");
 const { unchanged } = __require("src/dependency-manager.cjs");
 const { decide } = __require("src/decision.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
-const approvalScope = __require("src/approval-scope.cjs");
+const scopedState = __require("src/scoped-state.cjs");
 
 function claim(sessionId, dataDir, ticket, agentId = '') {
   return withCoordinationLock(sessionId, dataDir, () => {
-    let state;
-    let contract;
-    if (agentId) {
-      const store = __require("src/state.cjs");
-      const contracts = __require("src/contracts.cjs");
-      if (typeof store.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function'
-          || store.childStatePath(sessionId, agentId, dataDir) === store.statePath(sessionId, dataDir)) {
-        throw new Error('Child-scoped approval is unavailable');
-      }
-      const parent = readState(sessionId, dataDir);
-      state = readState(sessionId, dataDir, { agentId });
-      if (parent.storageError || state.storageError) throw new Error('Approval policy state is unavailable');
-      contract = approvalScope.effectiveChildContract(parent.contract, state.contract);
-    } else {
-      state = readState(sessionId, dataDir);
-      contract = state.contract;
-    }
+    const state = scopedState.read({ sessionId, agent: agentId ? { agentId } : null }, { dataDir });
+    if (!state.scope.available) throw new Error('Child-scoped approval is unavailable');
+    if (agentId && state.storageError) throw new Error('Approval policy state is unavailable');
+    const { contract } = state;
     const record = state.actionApproval;
     if (state.storageError || !live(record) || record.status !== 'issued' || record.ticket !== ticket
         || (agentId ? record.scopeAgentId !== agentId : record.scopeAgentId !== undefined)
