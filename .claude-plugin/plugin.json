@@ -1,6 +1,6 @@
 {
   "name": "stop-that-shit",
-  "displayName": "Stop That Shit（别再造史了）",
+  "displayName": "Stop That Shit",
   "version": "0.3.0",
   "description": "Keep Claude Code tasks bounded and reduce defensive wording with local-first guardrails and two Skills.",
   "author": {

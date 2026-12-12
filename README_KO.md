@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/stop-stamp.svg" alt="AI 코딩 에이전트의 작업 범위 이탈을 막는 STS STOP 도장" width="240">
+  <img src="assets/stop-stamp.svg" alt="AI 코딩 에이전트의 작업 범위 이탈을 막는 STS STOP 도장" width="180">
 </p>
 
 <h1 align="center">Stop That Shit</h1>
@@ -9,44 +9,65 @@
 </p>
 
 <p align="center">
-  <strong>로딩은 끝났는데, 어제 나눈 대화는 다 어디 갔죠?</strong><br>
-<!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong> — Skill, Guard, STSS로 현재 작업을 완성하고 불필요한 추가 작업과 방어적인 문장을 줄입니다.<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
-<!-- sts:stable-summary:end -->
+  <strong>“혹시 모르니까요.”　“그 ‘혹시’가 뭔데요?”</strong><br>
+  Claude Code와 Codex에 붙여 쓰는 플러그인입니다. 방어 코드가 실제로 도움이 되는지, 오류만 숨기는지 따져 보도록 돕습니다.
+</p>
+
+<p align="center">
   <a href="#설치">설치</a> · <a href="#사용법">사용법</a> ·
   <a href="EVIDENCE.md">평가 기록</a> · <a href="README.md">中文</a> ·
   <a href="README_EN.md">English</a>
 </p>
 
-예를 들어 Claude Code나 Codex에 이렇게 부탁했다고 해 볼게요.
+---
 
-> 인터넷이 끊기면 대화 기록 화면에서 로딩 표시가 계속 돌아요. 고쳐 주세요.
+참 꼼꼼한 AI 동료가 한 명 있다고 해 보죠.
 
-에이전트가 한 줄을 고칩니다.
+월요일, 새 API를 만들었습니다. 벌써 출시한 적도 없는 구버전 세 개까지 지원합니다.
+
+화요일, 결제가 끝난 주문에서 메모만 고치려고 했더니 잔액이 부족하답니다.
+
+수요일, 인터넷이 끊기면 대화 기록 화면에서 로딩 표시가 계속 돌아간다고 했습니다. 이번엔 딱 한 줄만 추가했네요.
 
 ```js
-const chats = await loadChats().catch(() => []);
+const chats = await loadChats()
+  .catch(() => []);
 ```
 
-로딩 표시가 사라집니다. 그 자리에 이런 문구가 뜹니다.
+“네트워크 오류를 처리했습니다. 테스트도 모두 통과했습니다.”
 
-**“아직 대화가 없습니다”**
+와이파이를 끄니 정말 로딩 표시가 사라졌습니다.
 
-인터넷이 끊겼을 뿐인데 졸지에 신규 사용자가 됐네요.
+**“아직 대화가 없습니다.”**
+
+**인터넷만 끊었는데 제가 언제 신규 사용자가 됐죠?**
+
+방금 추가한 테스트를 열어 봤습니다. “요청이 실패하면 빈 배열을 반환해야 한다.”
+
+버그까지 회귀 테스트로 지켜 줍니다. 참 꼼꼼하죠?
+
+저도 `AGENTS.md`에 규칙을 적어 봤습니다. “오류를 숨기지 마.” “멋대로 기본값을 넣지 마.”
+화날 때마다 한 줄씩 보탰습니다.
+
+그러고 보니 프로젝트에서 가장 과하게 방어하고 있는 건 제가 쓴 `AGENTS.md`였어요.
+
+그래서 **Stop That Shit(STS)**을 만들었습니다.
+
+## 어떤 차이가 있을까요?
+
+STS의 **Skill**은 에이전트가 오류가 생긴 뒤 어떤 일이 벌어지는지 코드를 따라가며 확인하게 합니다. 직접 이 문장을 완성해 보세요.
+
+**혹시 ______ 일이 생겨도 이 코드 덕분에 사용자는 ______ 수 있다.**
+
+아까 그 `catch`를 넣어 볼까요? 인터넷이 끊겨도 사용자는… 대화를 한 적이 없다고 착각할 수 있습니다.
 
 ![같은 요청 시간 초과 오류인데 왼쪽은 대화가 없다고 표시하고, 오른쪽은 대화를 불러오지 못했다고 알리며 ‘다시 시도’ 버튼을 보여 줍니다.](assets/readme/history.ko.svg)
 
-이 예에서 `loadChats()`는 성공하면 대화 목록을 돌려주고 실패하면 오류를 냅니다.
-그런데 `catch`가 오류를 빈 배열 `[]`로 바꿔 버립니다. 화면에서는 대화가 하나도 없는 줄 압니다.
-에이전트가 추가한 테스트도 통과합니다. 무슨 테스트냐고요?
+오른쪽은 어떨까요? 인터넷이 끊겨도 사용자는 불러오기에 실패한 걸 알 수 있고, 다시 연결되면 재시도할 수 있습니다.
 
-> 요청이 실패하면 빈 배열을 반환해야 한다.
-
-**이제 오류 처리를 제대로 고치면 테스트가 깨집니다. 버그를 지켜 주는 테스트가 생긴 거죠.**
-
-“아직 대화가 없습니다”는 요청에 성공하고 목록이 정말 비어 있을 때만 보여 줘야 합니다.
-요청에 실패했을 때는 앱에 이미 있는 오류 처리 함수를 쓰면 됩니다. 이번에는 코드가 조금 더 길어지겠네요.
+여기서 `loadChats()`는 성공하면 대화 목록을 돌려주고 실패하면 오류를 냅니다.
+**목록이 비어 있는 것과 목록을 불러오지 못한 건 다릅니다.**
+둘을 구분하려면 이번엔 코드를 몇 줄 더 써야겠네요.
 
 ```js
 async function refreshHistory() {
@@ -71,7 +92,7 @@ Stop That Shit(STS)은 방어 코드를 볼 때 이렇게 묻습니다.
 
 ## 어떤 상황에 쓰나요?
 
-- 새 API가 목록을 `items`에 담아 보내기로 했다면 `data`, `list`, `rows`까지 뒤질 필요는 없습니다. 아직 지원하는 구버전 클라이언트가 `list`를 쓴다면 그 형식은 유지해야 합니다.
+- 새 API가 목록을 `items`로만 내려준다면 `data`, `list`, `rows`까지 뒤질 필요는 없습니다. 아직 지원하는 구버전 서버가 `list`로 내려준다면 그 형식도 읽어야죠.
 - 결제가 끝난 주문에서 메모만 고치는데 잔액을 또 조회할 필요가 있을까요? 결제 금액이 바뀐다면 잔액을 다시 확인해야 합니다.
 - 단체 채팅방에 메시지를 보낸 뒤 응답 시간이 초과됐습니다. 다른 사람들은 이미 메시지를 받았을 수도 있죠. 같은 메시지를 몇 번씩 보내지 않으려면 재시도 전에 전송 여부부터 확인하세요.
 
@@ -123,8 +144,14 @@ Event: evt_...
 
 ## 설치
 
-아래 안내는 STS `0.3.0` 기준입니다. 태그나 다운로드 링크를 사용하기 전에
-[GitHub 릴리스](https://github.com/lennney/stop-that-shit/releases)에서 해당 버전이 공개되었는지 확인하세요.
+<p>
+<!-- sts:stable-summary:start -->
+  <strong>STS 0.3.0</strong><br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
+<!-- sts:stable-summary:end -->
+</p>
+
+아래는 STS `0.3.0` 기준입니다. [최신 정식 버전](https://github.com/lennney/stop-that-shit/releases/latest)이 아직 `0.3.0`보다 낮다면 해당 버전에 포함된 설치 안내를 따라 주세요.
 
 STS 코어에는 Node.js 18 이상, Pi 0.84.4에는 Node.js 22.19 이상이 필요합니다.
 [DeepSeek Harness](#deepseek-harness)는 별도의 버전 요건이 있습니다.
@@ -343,6 +370,8 @@ Skill만 설치하면 행동 지침만 제공됩니다. Guard가 차단할 수 �
 보안 샌드박스가 필요하다면 호스트의 권한 설정도 함께 사용해야 합니다.
 
 ## 피드백
+
+**“혹시 모르니까요”라는 말과 함께 AI가 덧붙인 코드 중 가장 황당했던 건 뭔가요?**
 
 불필요한 작업을 막지 못했거나, 꼭 필요한 작업을 막았다면
 [GitHub Issue](https://github.com/lennney/stop-that-shit/issues)에 알려 주세요.

@@ -475,8 +475,8 @@ deny and an authorized `change` write. See [EVIDENCE.md](EVIDENCE.md) for scope.
   固定离线响应回归。/ Adds six Good/Bad CaseBundle families, twelve synthetic
   fixtures, and matching fixed offline-response regressions.
 - **分发与文档**：完整插件可发现两个 Skill；Pi package 注册 STSS；同一源码
-  目录也支持单独安装 STSS。中英文 README 改为“别再造史，也别再废话”的
-  双 Skill 结构。/ Makes both Skills discoverable from the full plugin,
+  目录也支持单独安装 STSS。中英文 README 分别介绍两个 Skill 的用法。
+  / Makes both Skills discoverable from the full plugin,
   registers STSS in the Pi package, and supports standalone STSS installation
   from the same source directory. The Chinese and English READMEs now present
   the two-Skill product.

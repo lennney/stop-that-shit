@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "stop-that-shit",
   "repositoryUrl": "https://github.com/lennney/stop-that-shit",
-  "reviewedAt": "2026-11-30",
+  "reviewedAt": "2026-12-13",
   "release": {
     "version": "0.2.6",
     "tag": "0.2.6",
@@ -119,7 +119,7 @@
       ],
       "shortDescription": "用 Skill、Guard 和 STSS，帮助 AI 完成当前任务，删去没有用途的额外工作和防御性文字。",
       "description": "Stop That Shit 是面向 AI coding agent 的任务边界 Skill + Guard。Skill 用 Stop Ladder 指导实现与验收；Guard 在受支持的 Host 路径上检查明确的任务、文件、依赖、hash 和 subagent 边界。STSS 为提案、文章、案例和图注提供重写、审稿与新稿生成指导。在受支持的 Hook 路径上，Codex 子任务继承已确认的父任务边界；受支持的依赖命令可获得单次批准。另提供 DeepSeek Harness（DSH）Web Standard 适配器预览。",
-      "metaDescription": "Stop That Shit（别再造史了）为 AI 编程助手设定任务边界。查看 Codex 等 {count} 种 Host 接入、STSS 和单独提供的 DeepSeek Harness Web Standard 预览。",
+      "metaDescription": "Stop That Shit 为 AI 编程助手设定任务边界。查看 Codex 等 {count} 种 Host 接入、STSS 和单独提供的 DeepSeek Harness Web Standard 预览。",
       "requirements": "核心 Guard 需要 Node.js 18+。Pi 0.84.4 自身需要 Node.js 22.19+；Oh My Pi 18.4.4 的已记录验证使用 Bun 1.3.14。各 Host 的要求和安装步骤见版本化 INSTALL.md。 旧版 STS 0.2.6 随附的独立 DSH 包仅支持 DeepSeek Harness 0.2.2-rc.3 的 web profile / Standard 预设，需要 Node.js 24.9.0+；使用独立 CLI 安装时，同一终端须能运行 pnpm --version。当前预览的兼容范围见 DSH 预览区。",
       "hostsTitle": "同一套任务边界，{count} 种 Host 接入",
       "stss": "STSS 是独立写作 Skill。它为提案、文章、案例、图注和新稿生成提供指导；rewrite 修改文字，audit 报告问题。Sentence Consumer Test、Claim Ledger 和 Claim Diff 帮助删改无用途的免责声明、堆叠保留与自我辩护，并保留影响读者判断的条件、来源和责任。",

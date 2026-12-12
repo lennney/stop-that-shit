@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/stop-stamp.svg" alt="Stop That Shit red STOP stamp for an AI coding agent task-boundary Guard" width="240">
+  <img src="assets/stop-stamp.svg" alt="Stop That Shit red STOP stamp for an AI coding agent task-boundary Guard" width="180">
 </p>
 
-<h1 align="center">Stop That Shit（别再造史了）</h1>
+<h1 align="center">Stop That Shit</h1>
 
 <p align="center">
   <a href="https://github.com/lennney/stop-that-shit/releases/latest"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?sort=semver&style=flat-square&color=111111&label=release" alt="Latest stable release"></a>
@@ -12,18 +12,15 @@
 </p>
 
 <p align="center">
-  <em>Finish the job. Skip the busywork.</em>
+  <strong>“Just in case.”　“In case of what?”</strong><br>
+  A plugin for Claude Code and Codex that helps you tell a useful fallback from one that just hides the error.
 </p>
 
 <p align="center">
-<!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong> — A Skill, Guard, and STSS for completing the current task and removing unused work and defensive prose.<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
-<!-- sts:stable-summary:end -->
-  <a href="#the-shit-philosophy">SHIT philosophy</a> ·
-  <a href="#quick-install">Install</a> ·
-  <a href="#use-it">Use it</a> ·
   <a href="#before--after">See an example</a> ·
+  <a href="#the-shit-philosophy">SHIT</a> ·
+  <a href="#quick-install">Install</a> ·
+  <a href="#use-it">Try it</a><br>
   <a href="cases/README.md">Cases</a> ·
   <a href="README.md">中文</a> ·
   <a href="README_KO.md">한국어</a>
@@ -31,46 +28,57 @@
 
 ---
 
-You ask Claude Code or Codex for a small fix.
+You have a very thoughtful AI coworker.
 
-"When I go offline, the chat history spinner never stops. Can you handle that?"
+On Monday, you ship a brand-new API. Your coworker has already added support for three versions that never existed.
 
-Your agent adds a fallback.
+On Tuesday, you edit a note on a paid order. Your balance is too low.
+
+On Wednesday, you ask it to fix the endless spinner in your chat history when you go offline.
+This time, it adds just one line.
 
 ```js
-const chats = await loadChats().catch(() => []);
+const chats = await loadChats()
+  .catch(() => []);
 ```
 
-"Network errors handled. All tests pass."
+“Network errors handled. All tests pass.”
 
-You unplug the network cable. Sure enough, the spinner stops.
+You turn off Wi-Fi. The spinner stops.
 
-**"You don't have any chats yet."**
-
-![With the same network failure, the first sidebar says there are no chats. The second reports a loading error and offers a retry.](assets/readme/history.en.svg)
+**“You don't have any chats yet.”**
 
 **I went offline. When did I become a new user?**
 
-You open the shiny new test. "Returns an empty array when the request fails."
+You open the test it just wrote. “Returns an empty array when the request fails.”
 
-Great. The bug has its own regression test now.
+Even the bug has its own regression test now. How thoughtful.
 
-I tried adding rules to `AGENTS.md`. "Don't swallow errors." "Don't invent
-fallbacks." "Don't put the bug in the expected result to make the test pass."
-Every frustration became another rule. Eventually, `AGENTS.md` was
-overengineered too.
+I tried adding rules to `AGENTS.md`. “Don't swallow errors.” “Don't invent
+fallbacks.” “Don't put the bug in the expected result.” Every frustration
+became another rule.
 
-**Stop That Shit.**
+By the end, the most defensive code in the whole project was my `AGENTS.md`.
+
+That's why I built **Stop That Shit (STS)**.
 
 ## Before / after
 
-**"We checked and found nothing" and "we couldn't check" are two different answers.**
+The STS **Skill** asks your agent to trace what happens when something fails.
+Try finishing this sentence yourself.
 
+**If ______ happens, this code lets the user ______.**
+
+Try it with that `catch`. If the network goes down, this code lets the user…
+think they've never had a conversation.
+
+![With the same network failure, the first sidebar says there are no chats. The second reports a loading error and offers a retry.](assets/readme/history.en.svg)
+
+Try the one on the right. If the network goes down, the user can see what failed and retry when they're back online.
+
+**“We checked and found nothing” and “we couldn't check” are two different answers.**
 Say `loadChats()` returns an array on success and throws on failure.
-That `catch` turns a network failure into `[]`. As far as the sidebar can
-tell, you've never had a conversation.
-
-Applying STS here means writing a few more lines.
+Keeping those outcomes separate takes a few more lines.
 
 ```js
 async function refreshHistory() {
@@ -92,10 +100,10 @@ Check what the user sees. A new account gets an empty history. An existing
 user who goes offline gets a load error. Reconnect, hit Retry, and the old
 conversations come back.
 
-**What is all that defensive code actually protecting?**
+**What else has our thoughtful coworker been up to?**
 
 - **The API shipped this morning. Where did all these legacy formats come from?**
-  The contract says `items`. The code says `items ?? list ?? rows ?? []`.
+  The contract says `items`. The code says `items ?? data ?? list ?? rows ?? []`.
   Check what older versions actually return. Support real consumers and
   migrations. Leave out formats nobody ever shipped.
 - **Why do I need a higher balance to edit an order note?**
@@ -137,12 +145,20 @@ These are simplified examples. See the [case catalogue](cases/README.md) for mor
 - **T — Task thrashing.** Same code, same question, another test run,
   another review. What did the last one miss?
 
-The **Skill** asks the agent to trace the call path and check what the
-safeguard actually does on failure. The **Guard** checks explicit limits
-before supported tools run, such as "review only, don't edit." Seeing a
-`catch` in the code doesn't trigger an automatic veto.
+**Finish the job. Skip the busywork.**
+
+The **Skill** helps the agent decide what to do about that `catch`. If you
+only asked for a review, the **Guard** can stop a write before a supported
+tool runs. A `catch` on its own won't trigger a veto.
 
 ## Quick install
+
+<p>
+<!-- sts:stable-summary:start -->
+  <strong>STS 0.3.0</strong><br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
+<!-- sts:stable-summary:end -->
+</p>
 
 Pick your host. [Install the Skill alone](INSTALL.md#optional-skill-only)
 for guidance. Include the Guard if you want it to stop a tool call.
@@ -512,9 +528,11 @@ See [host upgrade steps](INSTALL.md#upgrade),
 
 ## Send the counterexample
 
-Your agent invented more work? [Report a Bad Case](https://github.com/lennney/stop-that-shit/issues/new?template=bad-case.yml).
+**What's the wildest thing your agent has done “just in case”?**
 
-STS blocked something the task needed? [Report a Good Case](https://github.com/lennney/stop-that-shit/issues/new?template=good-case.yml).
+What did you ask for, and what broke when the agent decided to play it safe? [Report a Bad Case](https://github.com/lennney/stop-that-shit/issues/new?template=bad-case.yml).
+
+Did STS try to block a safeguard that actually saved the day? [Report a Good Case](https://github.com/lennney/stop-that-shit/issues/new?template=good-case.yml).
 That matters just as much.
 
 Tell us what you requested, what the agent added or left unfinished, and which

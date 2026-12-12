@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/stop-stamp.svg" alt="Stop That Shit（别再造史了）AI Agent 任务边界 Guard 的红色 STOP 印章" width="240">
+  <img src="assets/stop-stamp.svg" alt="Stop That Shit 的红色 STOP 印章" width="180">
 </p>
 
-<h1 align="center">Stop That Shit（别再造史了）</h1>
+<h1 align="center">Stop That Shit</h1>
 
 <p align="center">
   <a href="https://github.com/lennney/stop-that-shit/releases/latest"><img src="https://img.shields.io/github/v/release/lennney/stop-that-shit?sort=semver&style=flat-square&color=111111&label=release" alt="最新正式版"></a>
@@ -12,18 +12,15 @@
 </p>
 
 <p align="center">
-  <em>把活干完。把多余的停下。</em>
+  <strong>“以防万一。”　“防的是哪个万一？”</strong><br>
+  给 Claude Code 和 Codex 用的插件，帮你分清哪些防御代码能救场，哪些只会把报错藏起来。
 </p>
 
 <p align="center">
-<!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong> — 用 Skill、Guard 和 STSS，帮助 AI 完成当前任务，删去没有用途的额外工作和防御性文字。<br>
-  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
-<!-- sts:stable-summary:end -->
-  <a href="#shit-是哪四种">SHIT 哲学</a> ·
-  <a href="#快速安装">安装</a> ·
-  <a href="#使用">怎么用</a> ·
   <a href="#前后对比">看个例子</a> ·
+  <a href="#shit-是哪四种">SHIT</a> ·
+  <a href="#快速安装">安装</a> ·
+  <a href="#使用">拿我的 diff 试试</a><br>
   <a href="cases/README_CN.md">案例库</a> ·
   <a href="README_EN.md">English</a> ·
   <a href="README_KO.md">한국어</a>
@@ -31,43 +28,50 @@
 
 ---
 
-你让 Claude Code 或 Codex 修个小毛病。
+你有个 AI 同事，写代码特别周到。
 
-“断网以后，左边的历史对话一直转圈。处理一下。”
+周一，接口刚写完。它已经兼容了三个从没存在过的老版本。
 
-它给你加了个兜底。
+周二，你想给付过款的订单改个备注。它查了下你的余额，说钱不够。
+
+周三，你让它修修断网后一直转圈的历史对话。这回它只加了一行。
 
 ```js
-const chats = await loadChats().catch(() => []);
+const chats = await loadChats()
+  .catch(() => []);
 ```
 
 “已处理网络异常，测试全部通过。”
 
-你拔掉网线。确实不转了。
-
-侧栏里只剩下一行字。
+你关掉 Wi-Fi。圈是不转了。
 
 **“你还没有任何对话。”**
 
-![同样是断网，左边却说你还没有任何对话，右边会提示加载失败，允许重试。](assets/readme/history.zh.svg)
-
 **我就断了个网，怎么成新用户了？**
 
-翻开它刚补的测试，第一条就写着“请求失败时，应返回空数组”。
+你翻开它刚补的测试。第一条就写着“请求失败时，应返回空数组”。
 
-好家伙，这下连 bug 都有回归测试护着了。
+好家伙，这下连 bug 都有回归测试护着了。真周到。
 
-我也试过往 `AGENTS.md` 里补规则。“别吞异常”“别瞎加兜底”“别为了让测试通过，把错误也写进预期里”。每气一次就补一条，写着写着，`AGENTS.md` 自己也开始造史了。
+我也试过往 `AGENTS.md` 里补规则。“别吞异常”“别瞎加兜底”“别把 bug 写进测试预期里”。每气一次就补一条。
 
-**Stop That Shit。别再造史了。**
+写到最后，整个项目里过度防御最严重的地方，居然是我的 `AGENTS.md`。
+
+所以我做了 **Stop That Shit**，简称 **STS**。
 
 ## 前后对比
 
-**“查过了，确实没有”和“压根没查成”，是两回事。**
+遇到“以防万一”，STS 的 **Skill** 让 Agent 顺着代码查下去，看看出错以后到底会怎样。你也可以自己填个空。
 
-假设 `loadChats()` 成功时返回数组，失败时抛错。断网后，前面那个 `catch` 把错误换成了 `[]`。页面拿到空数组，当然以为你从没聊过天。
+**万一 ______，有了这段代码，用户就能 ______。**
 
-按 STS 的判断，这次反而得多写几行。
+代入刚才那行 `catch`。万一断网，有了这段代码，用户就能……以为自己从来没聊过天。
+
+![同样是断网，左边却说你还没有任何对话，右边会提示加载失败，允许重试。](assets/readme/history.zh.svg)
+
+右边就说得通了。万一断网，用户知道加载失败，等网好了还能点一下重试。
+
+**“查过了，确实没有”和“压根没查成”，是两回事。** 假设 `loadChats()` 成功时返回数组，失败时抛错。要把这两件事分开，这次反而得多写几行。
 
 ```js
 async function refreshHistory() {
@@ -85,9 +89,9 @@ async function refreshHistory() {
 
 怎么验？新账号打开，确实没记录。老账号断网，看到加载失败。恢复网络点一下重试，原来的对话回来了。这三件事都得对。
 
-**加这层防御，到底防住了什么？**
+**再看看你这位同事加的其他几层保险。**
 
-- **接口今天才上线，哪来的三代老版本？** 文档只定义了 `items`，代码里却写着 `items ?? list ?? rows ?? []`。先查谁在发旧字段。真有旧版服务还在返回它，就把兼容和迁移做好。确认从没支持过，就别猜。
+- **接口今天才上线，哪来的三代老版本？** 文档只定义了 `items`，代码里却写着 `items ?? data ?? list ?? rows ?? []`。先查谁在发旧字段。真有旧版服务还在返回它，就把兼容和迁移做好。确认从没支持过，就别猜。
 - **改个订单备注，为什么提示余额不足？** 这笔订单已经付过款，改备注又不扣钱。把余额检查留在真要扣款的地方。
 - **点了一次发送，群里怎么有三条一样的消息？** 请求超时，消息可能已经发出去了。要重试，先查投递结果，或者让服务端认得这是同一条消息。
 - **给 AI 的一条错答补了十条正则，怎么连对的也拦了？** 格式不对可以按格式拦。要判断一句话说得对不对，先拿一条措辞相近、意思正确的回答试试。
@@ -115,9 +119,18 @@ await writeFile("report.csv.sha256", createHash("sha256").update(csv).digest("he
 - **I — Intent violation，意图越界。** 你说只看，它上手就改。哪怕改对了，也得先问你。
 - **T — Task thrashing，任务打转。** 同一份代码，同一个问题，测完又测，审完又审。要再跑一遍，先说清楚上一次漏了什么。
 
-**Skill** 让 Agent 顺着调用链看，这层保护有没有用，出了错会怎么办。**Guard** 在支持的工具执行前检查你划的线，比如“只审查，别改文件”。它看见 `catch` 并不会自动盖个红章。
+**把活干完。把多余的停下。**
+
+**Skill** 帮 Agent 判断这行 `catch` 该怎么改。你说“只审查，别改文件”，**Guard** 就能在支持的工具写入前把它拦下来。它看见 `catch` 并不会自动盖个红章。
 
 ## 快速安装
+
+<p>
+<!-- sts:stable-summary:start -->
+  <strong>STS 0.3.0</strong><br>
+  Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
+<!-- sts:stable-summary:end -->
+</p>
 
 用 Claude Code、Codex 还是别的 Agent？展开你用的那个。只想让它学规矩，可以[只装 Skill](INSTALL.md#optional-skill-only)。要在动手前拦一下，就装 Guard。
 
@@ -413,9 +426,11 @@ Guard 的运行记录不保存代码和对话正文。会话状态会另存你�
 
 ## 把反例发过来
 
-Agent 又造史了？[提交 Bad Case](https://github.com/lennney/stop-that-shit/issues/new?template=bad-case.yml)。
+**你见过最离谱的“以防万一”是什么？**
 
-STS 拦住了真正必要的工作？[提交 Good Case](https://github.com/lennney/stop-that-shit/issues/new?template=good-case.yml)。这个同样重要。
+本来让它干什么，它多防了一手，结果把什么防没了？[提交 Bad Case](https://github.com/lennney/stop-that-shit/issues/new?template=bad-case.yml)。
+
+哪几行看着多余，真出事时却救了场？如果 STS 还想拦它，[提交 Good Case](https://github.com/lennney/stop-that-shit/issues/new?template=good-case.yml)。这个同样重要。
 
 说清你的请求、它多做或少做了什么，以及哪个事实会改变判断。参考[案例库](cases/README_CN.md)，脱敏和复现方法见[贡献指南](CONTRIBUTING.md)。
 

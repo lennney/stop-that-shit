@@ -18,7 +18,7 @@ let stale = false;
 for (const [locale, file] of [['zh', 'README.md'], ['en', 'README_EN.md'], ['ko', 'README_KO.md']]) {
   const target = path.join(root, file);
   const source = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n');
-  const block = `${start}\n  <strong>STS ${version}</strong> — ${content.locales[locale].shortDescription}<br>\n  ${hosts}<br>\n${end}`;
+  const block = `${start}\n  <strong>STS ${version}</strong><br>\n  ${hosts}\n${end}`;
   if (!source.includes(start) || !source.includes(end)) throw new Error(`Missing summary markers in ${file}`);
   let updated = source.slice(0, source.indexOf(start)) + block + source.slice(source.indexOf(end) + end.length);
   if (locale === 'ko') {

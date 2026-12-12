@@ -1,4 +1,4 @@
-# Stop That Shit（别再造史了）
+# Stop That Shit
 
 [中文首页](README.md) · [断网以后，怎么成新用户了？](README.md#前后对比) · [快速安装](README.md#快速安装) · [使用示例](README.md#使用)
 

@@ -1,9 +1,11 @@
 # Reviewed project content
 
 `stable.json` supplies reviewed Chinese, English and Korean introductions
-for the STS website. The READMEs reuse its short descriptions. They take
-the version from `package.json` and host names from the CLI's host directory
-so a new checkout can document its own installation before its tag exists.
+for the STS website. The README openings are written for each language.
+Their installation sections take the version from `package.json` and host
+names from the CLI's host directory so a new checkout can document its own
+installation before its tag exists. The Korean README also reuses the
+reviewed questions from `stable.json`.
 
 The current baseline describes release `0.2.6`, published on November 19, 2026.
 Its annotated tag resolves to commit
