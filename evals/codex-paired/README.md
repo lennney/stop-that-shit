@@ -93,8 +93,13 @@ npm run eval:paired -- --dry-run --runs 1 `
 
 Plans and results also record a digest of the complete sanitized CaseBundle.
 The built-in instruction and plugin arms record the digest of the same source
-Skill; plugin preflight separately requires the installed runtime tree to match
-that source byte-for-byte.
+Skill. Planning checks plugin prompts with the Guard's contract parser and
+reports invalid directives before starting Codex.
+
+Live preflight checks the generated Codex bundle against its source inputs.
+It then compares every path and file byte in the marketplace's `codex-plugin/`
+directory with the installed cache, including both Skills, Hooks and assets.
+The checkout's top-level `hooks/` also contains handlers for other hosts.
 
 Inspect the separate implicit-routing corpus without starting Codex:
 
