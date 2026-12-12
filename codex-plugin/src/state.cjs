@@ -16,11 +16,14 @@ function sessionKey(sessionId) {
   return crypto.createHash('sha256').update(String(sessionId || 'unknown')).digest('hex').slice(0, 24);
 }
 
+function childDirectory(sessionId, override) {
+  return path.join(dataRoot(override), 'sessions', 'children', sessionKey(sessionId));
+}
+
 function statePath(sessionId, override, scope = {}) {
   const agentKey = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
   if (agentKey) {
-    return path.join(dataRoot(override), 'sessions', 'children',
-      sessionKey(sessionId), `${agentKey}.json`);
+    return path.join(childDirectory(sessionId, override), `${agentKey}.json`);
   }
   return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
 }
@@ -37,7 +40,10 @@ function readApprovalFacts(record, now = Date.now()) {
 }
 
 function readState(sessionId, override, scope = {}) {
-  const file = statePath(sessionId, override, scope);
+  return readStateFile(statePath(sessionId, override, scope), true);
+}
+
+function readStateFile(file, allowMissing) {
   // Ordinary tool checks do not acquire the session lock. They must still
   // see a failed legacy lock migration instead of trusting stale authority.
   try {
@@ -55,11 +61,29 @@ function readState(sessionId, override, scope = {}) {
     // the next locked mutation persists the current schema and latest ledger.
     return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
   } catch (error) {
-    if (error && error.code === 'ENOENT') return freshState();
+    if (allowMissing && error && error.code === 'ENOENT') return freshState();
     if (error && error.name === 'SyntaxError') {
       return recoveryState();
     }
     throw error;
+  }
+}
+
+// All generations of a root session's agents use this one directory. A
+// missing directory is normal. A listed ledger that disappears is not.
+function* childStates(sessionId, override) {
+  const directory = childDirectory(sessionId, override);
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!/^[0-9a-f]{24}\.json$/.test(entry.name)) continue;
+      yield entry.isFile() ? readStateFile(path.join(directory, entry.name), false) : recoveryState();
+    }
+  } catch (error) {
+    if (!entries && error.code === 'ENOENT') return;
+    if (!error.code) throw error;
+    yield recoveryState();
   }
 }
 
@@ -279,6 +303,7 @@ module.exports = {
   acquireSessionLock,
   approvalTempRoot,
   childStatePath,
+  childStates,
   dataRoot,
   freshState,
   recoveryState,
