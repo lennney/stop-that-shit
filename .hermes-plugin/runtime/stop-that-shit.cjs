@@ -982,6 +982,20 @@ const EVENT_KINDS = new Set([
   'session.end'
 ]);
 const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']);
+// Only codes produced by the Guard are safe to include in a shareable draft.
+const REASONS = Object.freeze(Object.fromEntries([
+  'SESSION_STATE_UNAVAILABLE', 'APPROVED_LAUNCHER_UNAVAILABLE', 'APPROVAL_QUESTION_INVALID',
+  'STS_LOCK_DAMAGED', 'RECOVERY_READ_ONLY', 'STATE_DAMAGED', 'CONTROL_INACTIVE', 'INVALID_DIRECTIVE',
+  'LIFECYCLE_PROTOCOL_REQUIRED', 'MODE_FORBIDS_MUTATION', 'MUTABILITY_UNPROVEN', 'HASH_NOT_AUTHORIZED',
+  'HYPOTHETICAL_UNREACHABLE', 'WRITE_PATH_UNPROVEN', 'PATH_OUTSIDE_CONTRACT', 'DEPENDENCY_NOT_AUTHORIZED',
+  'UNBOUNDED_DELEGATION', 'DUPLICATE_ACTION_ID', 'DELEGATION_STATE_UNPROVEN', 'DELEGATION_LIFECYCLE_UNPROVEN',
+  'AGENT_BUDGET_EXHAUSTED', 'UNAPPROVED_SCOPE_EXPANSION', 'WITHIN_CONTRACT'
+].map(code => [code, code])));
+
+function isDecisionReason(value) {
+  return typeof value === 'string' && Object.hasOwn(REASONS, value);
+}
+
 const SHELL_ANALYSIS_REASONS = Object.freeze({
   shell_syntax_unproven: 'This shell syntax cannot be confirmed as a static read.',
   shell_command_unproven: 'This program is not a supported read-only command.',
@@ -1100,6 +1114,8 @@ function assertControlEvent(event) {
 }
 
 module.exports = {
+  REASONS,
+  isDecisionReason,
   SHELL_ANALYSIS_REASONS,
   isShellAnalysisReason,
   EVENT_KINDS,
@@ -1115,7 +1131,7 @@ module.exports = {
 
 const { defaultContract, parseContractPrompt, widensFileBoundary } = __require("src/contracts.cjs");
 const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = __require("src/control-format.cjs");
-const { assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
+const { REASONS, assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
 const delegationState = __require("src/delegation-state.cjs");
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = __require("src/decision.cjs");
@@ -1144,7 +1160,7 @@ function temporaryStateDenial(event, options, error, state = null) {
   const result = {
     outcome: 'deny_and_explain',
     family: 'S',
-    reasonCode: 'SESSION_STATE_UNAVAILABLE',
+    reasonCode: REASONS.SESSION_STATE_UNAVAILABLE,
     explanation: 'The session state could not be verified or updated, so this delegated action was denied temporarily.',
     nextStep: 'Retry after session state storage is available.'
   };
@@ -1193,7 +1209,7 @@ function handlePromptStorageFailure(event, options, error) {
     state = scopedState.read(event, options);
   } catch (readError) {
     if (!isStateStorageError(readError)) throw readError;
-    return promptNotice(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
+    return promptNotice(`${REASONS.SESSION_STATE_UNAVAILABLE} (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
   }
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   const parsed = parsePrompt(event, state);
@@ -1549,7 +1565,7 @@ module.exports = { handleControlEvent };
 const nodePath = require('node:path');
 const { DEFAULT_AGENT_LIMIT } = __require("src/contracts.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
-const { SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = __require("src/control-protocol.cjs");
+const { REASONS, SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = __require("src/control-protocol.cjs");
 
 function analysisExplanation(action) {
   return isShellAnalysisReason(action.analysisReason)
@@ -1603,8 +1619,8 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
   if (state.storageError) {
     const lockDamaged = state.storageError.code === 'STS_LOCK_DAMAGED';
     return action.mutability === 'read' || action.mutability === 'control' && !action.delegationLifecycleUnproven
-      ? decision('allow', null, 'RECOVERY_READ_ONLY', 'Read-only recovery remains available.', null)
-      : decision('deny_and_explain', 'I', lockDamaged ? 'STS_LOCK_DAMAGED' : 'STATE_DAMAGED', state.storageError.message,
+      ? decision('allow', null, REASONS.RECOVERY_READ_ONLY, 'Read-only recovery remains available.', null)
+      : decision('deny_and_explain', 'I', lockDamaged ? REASONS.STS_LOCK_DAMAGED : REASONS.STATE_DAMAGED, state.storageError.message,
         lockDamaged ? 'Follow the legacy lock recovery steps in INSTALL.md. Keep saved contracts and delegation records.'
           : 'Restore the saved state from a known-good backup or start a new host session. Do not clear unresolved delegation records.');
   }
@@ -1613,13 +1629,13 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     ? (Number.isInteger(action.delegationCount) ? action.delegationCount : 1)
     : 0;
   if (level === 'off' || mode === 'unconfirmed') {
-    return decision('allow', null, 'CONTROL_INACTIVE', 'No confirmed enforcing contract is active.', null);
+    return decision('allow', null, REASONS.CONTROL_INACTIVE, 'No confirmed enforcing contract is active.', null);
   }
   if (action.mutability === 'delegate' && state.directiveError) {
     return decision(
       controlledOutcome(level),
       'S',
-      'INVALID_DIRECTIVE',
+      REASONS.INVALID_DIRECTIVE,
       `The active Stop That Shit directive is invalid: ${state.directiveError.message || state.directiveError.code || 'unknown directive error'}.`,
       'Submit a corrected directive for the reported field before delegating.'
     );
@@ -1632,7 +1648,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'LIFECYCLE_PROTOCOL_REQUIRED',
+      REASONS.LIFECYCLE_PROTOCOL_REQUIRED,
       'This adapter has no supported lifecycle declaration, so it cannot prove that delegation and resume actions obey the finite limit.',
       'Update the host adapter and runtime together before using agents=N. Ordinary read and write actions remain available.'
     );
@@ -1643,7 +1659,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'I',
-      'MODE_FORBIDS_MUTATION',
+      REASONS.MODE_FORBIDS_MUTATION,
       `Task mode ${mode} does not authorize repository mutation.${analysisExplanation(action)}`,
       'Report the finding, use a read-only action, or obtain an explicit change contract.'
     );
@@ -1653,7 +1669,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level, 'require_user_approval'),
       'I',
-      'MUTABILITY_UNPROVEN',
+      REASONS.MUTABILITY_UNPROVEN,
       `The proposed action is not proven read-only under ${mode} mode.${analysisExplanation(action)}`,
       'Use a clearly read-only command or obtain an explicit change contract.'
     );
@@ -1664,7 +1680,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
       'H',
-      'HASH_NOT_AUTHORIZED',
+      REASONS.HASH_NOT_AUTHORIZED,
       `The action introduces or runs hashing while the active contract is hash=${contract.hashPolicy || 'deny'}.`,
       'Use a direct alternative, or obtain explicit hash=allow authority and name the consumer, the cost it replaces, and the decision it changes.'
     );
@@ -1674,7 +1690,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       'report_and_defer',
       'H',
-      'HYPOTHETICAL_UNREACHABLE',
+      REASONS.HYPOTHETICAL_UNREACHABLE,
       'The proposed hardening has no supported reachable input or deployed state.',
       'Defer it unless project evidence establishes reachability.'
     );
@@ -1686,7 +1702,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
       return decision(
         controlledOutcome(level, 'require_user_approval'),
         'S',
-        'WRITE_PATH_UNPROVEN',
+        REASONS.WRITE_PATH_UNPROVEN,
         'The action may write through a tool whose target path is not proven inside the declared file boundary.',
         'Use apply_patch or an Edit tool with visible paths, or obtain approval for an explicit broader boundary.'
       );
@@ -1696,7 +1712,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
       return decision(
         controlledOutcome(level),
         'S',
-        'PATH_OUTSIDE_CONTRACT',
+        REASONS.PATH_OUTSIDE_CONTRACT,
         `The action writes outside the declared file boundary: ${outside.join(', ')}.`,
         'Keep the write inside files=..., or obtain a new explicit file boundary.'
       );
@@ -1708,7 +1724,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
       'S',
-      'DEPENDENCY_NOT_AUTHORIZED',
+      REASONS.DEPENDENCY_NOT_AUTHORIZED,
       `The action adds a dependency while the active contract is deps=${contract.dependencyPolicy || 'ask'}.`,
       'Use the existing stack, or obtain explicit deps=allow authority for the named dependency.'
     );
@@ -1718,7 +1734,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'UNBOUNDED_DELEGATION',
+      REASONS.UNBOUNDED_DELEGATION,
       'The proposed delegation can fan out to an unbounded number of subagents, so it cannot satisfy the configured agent limits deterministically.',
       'Use an explicit bounded delegation batch, or disable the Guard for a deliberately unbounded workflow.'
     );
@@ -1728,7 +1744,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'DUPLICATE_ACTION_ID',
+      REASONS.DUPLICATE_ACTION_ID,
       'The host reused an already accepted action identifier. Another execution cannot share the original reservation or completion events.',
       'Use a unique action identifier for each delegation call.'
     );
@@ -1740,7 +1756,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'DELEGATION_STATE_UNPROVEN',
+      REASONS.DELEGATION_STATE_UNPROVEN,
       `Earlier permitted activity has no proven bound: ${delegation.unresolvedReasons.join(', ')}.`,
       'Wait for confirmed completion of the affected call. If the host cannot identify its completion, use a new session for a finite limit.'
     );
@@ -1749,7 +1765,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'DELEGATION_LIFECYCLE_UNPROVEN',
+      REASONS.DELEGATION_LIFECYCLE_UNPROVEN,
       'This action can restart an existing agent, but the host does not identify each run in its completion events.',
       'Use a new delegation call so agents=N can track its completion. Messaging and resuming remain available without a finite agent limit.'
     );
@@ -1758,7 +1774,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level),
       'S',
-      'AGENT_BUDGET_EXHAUSTED',
+      REASONS.AGENT_BUDGET_EXHAUSTED,
       `The session allows ${agentBudget} concurrently active subagent(s), with ${activeAgents} units reserved, and this action requires ${delegationCount}.`,
       delegation.unknownResults ? 'A tool returned without proof that its child work ended. Collect a supported completion result before reusing its reserved capacity.' : 'Wait for the current delegation to complete or increase agents=N in a corrected directive.'
     );
@@ -1768,13 +1784,13 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     return decision(
       controlledOutcome(level, 'require_user_approval'),
       'S',
-      'UNAPPROVED_SCOPE_EXPANSION',
+      REASONS.UNAPPROVED_SCOPE_EXPANSION,
       'The action is neither requested nor established as a necessary consequence.',
       'Report or defer it, or obtain explicit approval for the expansion.'
     );
   }
 
-  return decision('allow', null, 'WITHIN_CONTRACT', 'The action is within the active task contract.', null);
+  return decision('allow', null, REASONS.WITHIN_CONTRACT, 'The action is within the active task contract.', null);
 }
 
 module.exports = { decide };
@@ -2345,7 +2361,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const pluginVersion = __require("package.json").version;
-const { PROTOCOL_VERSION, isShellAnalysisReason } = __require("src/control-protocol.cjs");
+const { REASONS, PROTOCOL_VERSION, isShellAnalysisReason } = __require("src/control-protocol.cjs");
 const { controlState, defaultContract } = __require("src/contracts.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
 const { readAnnotations } = __require("src/runtime-annotations.cjs");
@@ -2426,7 +2442,7 @@ function recordDecision(facts, options = {}) {
     decision: {
       policyOutcome: String(decision.outcome || 'allow'),
       family: decision.family || null,
-      reasonCode: String(decision.reasonCode || 'WITHIN_CONTRACT'),
+      reasonCode: String(decision.reasonCode || REASONS.WITHIN_CONTRACT),
       ...(typeof facts.storageErrorCode === 'string' && /^[A-Z][A-Z0-9_]*$/.test(facts.storageErrorCode)
         ? { storageErrorCode: facts.storageErrorCode } : {}),
       responseOutcome: String(facts.responseOutcome || 'none'),

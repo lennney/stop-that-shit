@@ -3,7 +3,6 @@
 'use strict';
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const packageJson = require('../package.json');
 const { narrowContract } = require('../src/contracts.cjs');
@@ -11,6 +10,9 @@ const { readRuntime } = require('../src/runtime-audit.cjs');
 const { recordAnnotation } = require('../src/runtime-annotations.cjs');
 const { childStatePath, readState, sessionKey } = require('../src/state.cjs');
 const { validateCaseBundle } = require('./case-bundle-lib.cjs');
+const { HOSTS, configuredDataDir, inspectHosts } = require('./host-doctor.cjs');
+const { caseReport } = require('./case-report.cjs');
+const { writingCommand } = require('./writing-cases.cjs');
 
 const root = path.resolve(__dirname, '..');
 const latestReleaseEndpoint = 'https://api.github.com/repos/lennney/stop-that-shit/releases/latest';
@@ -18,7 +20,8 @@ const latestReleaseEndpoint = 'https://api.github.com/repos/lennney/stop-that-sh
 function parseArgs(argv) {
   const positional = [];
   const options = {};
-  const valueOptions = { '--data-dir': 'dataDir', '--id': 'id', '--output': 'output' };
+  const valueOptions = { '--data-dir': 'dataDir', '--id': 'id', '--output': 'output',
+    '--host': 'host', '--workspace': 'workspace' };
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (Object.hasOwn(valueOptions, value)) {
@@ -32,15 +35,13 @@ function parseArgs(argv) {
   return { positional, options };
 }
 
-function defaultCodexHome() {
-  return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-}
-
-function resolveDataDir(explicit) {
+function resolveDataDir(explicit, host) {
+  if (host && !HOSTS.has(host)) throw new Error('Unknown host. Run sts doctor --host all.');
   if (explicit) return path.resolve(explicit);
-  if (process.env.STS_RUNTIME_DATA) return path.resolve(process.env.STS_RUNTIME_DATA);
-  if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
-  return path.join(defaultCodexHome(), 'plugins', 'data', 'stop-that-shit-stop-that-shit');
+  if (!host && process.env.STS_RUNTIME_DATA) return path.resolve(process.env.STS_RUNTIME_DATA);
+  const dataDir = configuredDataDir(host || 'codex');
+  if (!dataDir) throw new Error(`Provide --data-dir for ${host}.`);
+  return dataDir;
 }
 
 function print(value) {
@@ -146,7 +147,21 @@ function newCase(id, output) {
 async function main() {
   const { positional, options } = parseArgs(process.argv.slice(2));
   const [command, subcommand, ...rest] = positional;
-  const dataDir = resolveDataDir(options.dataDir);
+  if (options.workspace && (command !== 'doctor' || !options.host)) throw new Error('--workspace requires doctor --host.');
+  if (command === 'doctor' && options.host) {
+    if (subcommand) throw new Error('doctor accepts options only.');
+    const hosts = inspectHosts(options.host, options);
+    return print({ schemaVersion: 1, cliVersion: packageJson.version, hosts,
+      ...(options.checkUpdate ? await latestRelease() : {}) });
+  }
+  const reporting = command === 'case' && subcommand === 'report';
+  if (options.host && !reporting) throw new Error('--host requires doctor or case report.');
+  if (command === 'writing') {
+    const result = writingCommand(root, subcommand, rest);
+    if (result.passed === false) process.exitCode = 1;
+    return print(result);
+  }
+  const dataDir = resolveDataDir(options.dataDir, options.host);
 
   if (command === 'doctor') return print(await doctor(dataDir, options));
   if (command === 'runtime') return print(readRuntime({}, { dataDir }));
@@ -167,6 +182,14 @@ async function main() {
     if (!annotation) throw new Error('could not append annotation');
     return print(annotation);
   }
+  if (reporting) {
+    const [eventId] = rest;
+    if (rest.length !== 1 || !/^evt_[0-9a-f-]+$/i.test(eventId)) throw new Error('case report requires an event ID.');
+    const { events } = readRuntime({ eventId }, { dataDir });
+    if (!events.length) throw new Error('Runtime event not found in the selected data directory.');
+    if (events.length > 1) throw new Error('Multiple runtime records match this event ID.');
+    return print(caseReport(events[0]));
+  }
   if (command === 'case' && subcommand === 'new') return print(newCase(options.id, options.output));
   if (command === 'case' && subcommand === 'validate') {
     const directory = rest[0];
@@ -177,12 +200,17 @@ async function main() {
   throw new Error([
     'Usage:',
     '  npm run sts -- doctor [--check-update] [--data-dir <path>]',
+    '  npm run sts -- doctor --host <host|all> [--workspace <path>] [--data-dir <path>]',
     '  npm run sts -- runtime [--data-dir <path>]',
     '  npm run sts -- children <sessionId> [--data-dir <path>]',
     '  npm run sts -- explain <eventId> [--data-dir <path>]',
     '  npm run sts -- label <eventId> correct|incorrect|inconclusive [--data-dir <path>]',
     '  npm run sts -- case new --id <slug> [--output <path>]',
-    '  npm run sts -- case validate <directory>'
+    '  npm run sts -- case validate <directory>',
+    '  npm run sts -- case report <eventId> [--host <host>] [--data-dir <path>]',
+    '  npm run sts -- writing list',
+    '  npm run sts -- writing show <case>',
+    '  npm run sts -- writing check <case> <file|->'
   ].join('\n'));
 }
 
