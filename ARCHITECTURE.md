@@ -42,6 +42,12 @@ OMP Extension         ----> OMP Adapter ----------/           |
   source without a file extension. The original tool-input API remains
   available for compatible callers. Shell hash intent stays in shell analysis.
 - `src/adapters/codex-*.cjs` classify Codex events and render Codex responses.
+- The Codex adapter supplies `src/adapters/codex-approval.cjs` to the
+  controller. It binds dependency approval cards, answers and retries to
+  the current scope and checks the operation against the effective contract
+  inside the event's single update. Only a committed handoff produces a
+  rewritten command. A failed save discards only a newly created handoff.
+  `src/approval-reply.cjs` preserves the unavailable reply for other hosts.
 - `src/adapters/claude-*.cjs` classify Claude Code events and render Claude Hook
   responses.
 - `src/adapters/opencode-*.cjs` classify OpenCode messages and tool calls.

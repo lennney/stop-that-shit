@@ -2,9 +2,9 @@
 
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleControlEvent } = require('../controller.cjs');
+const approvalGate = require('./codex-approval.cjs');
 const { analyzeCodexTool, canonicalCodexToolName } = require('./codex-tool-classifier.cjs');
 const { optionalIdentifier } = require('./lifecycle-fields.cjs');
-const { YES, NO, syncQuestionDigest } = require('../action-approval.cjs');
 
 const EVENT_KIND = {
   SessionStart: 'session.start',
@@ -67,28 +67,8 @@ function toControlEvent(input) {
       : optionalIdentifier(input.tool_use_id, input.tool_call_id);
     if (!actionId) return null;
     if (toolName === 'request_user_input') {
-      const response = parsedResponse(input.tool_response);
-      const questions = input.tool_input?.questions;
-      if (!response || Object.keys(response).length !== 1 || !Object.hasOwn(response, 'answers')
-          || !response.answers || typeof response.answers !== 'object' || Array.isArray(response.answers)
-          || !Array.isArray(questions) || questions.length !== 1) return null;
-      const questionDigest = syncQuestionDigest(questions[0]);
-      if (!questionDigest) return null;
-      const questionId = questions[0].id;
-      const answers = response.answers;
-      if (Object.keys(answers).length === 0 && Object.keys(response).length === 1
-          && Object.keys(input.tool_input).length === 1 && Object.hasOwn(input.tool_input, 'questions')) {
-        event.action = { id: actionId, name: toolName, questionId, questionDigest, unanswered: true, cwd: input.cwd };
-        return event;
-      }
-      if (Object.keys(answers).length !== 1 || !Object.hasOwn(answers, questionId)) return null;
-      const answer = answers[questionId];
-      if (!answer || typeof answer !== 'object' || Array.isArray(answer)
-          || Object.keys(answer).length !== 1 || !Object.hasOwn(answer, 'answers')
-          || !Array.isArray(answer.answers) || answer.answers.length !== 1
-          || ![YES, NO].includes(answer.answers[0])) return null;
-      event.action = { id: actionId, name: toolName, questionId, questionDigest, answer: answer.answers[0], cwd: input.cwd };
-      return event;
+      event.action = approvalGate.nativeResult(actionId, input, parsedResponse(input.tool_response));
+      return event.action ? event : null;
     }
     if (!['spawn_agent', 'Agent', 'wait_agent'].includes(toolName)) return null;
     event.action = { id: actionId, lifecycle: 'unknown' };
@@ -182,7 +162,7 @@ function fromControlResult(hookEventName, result) {
 function handleCodexHook(input, options = {}) {
   const event = toControlEvent(input);
   if (!event) return null;
-  const result = handleControlEvent(event, options);
+  const result = handleControlEvent(event, { ...options, approvalGate });
   return fromControlResult(input.hook_event_name, result);
 }
 

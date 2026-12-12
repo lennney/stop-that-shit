@@ -301,15 +301,9 @@ const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = __require("src/decision.cjs");
 const { readRuntime, recordDecision, recordModeChange } = __require("src/runtime-audit.cjs");
 const { recordAnnotation } = __require("src/runtime-annotations.cjs");
-const { recoveryState, dataRoot } = __require("src/state.cjs");
-const path = require('node:path');
-const crypto = require('node:crypto');
-const approval = __require("src/action-approval.cjs");
+const { recoveryState } = __require("src/state.cjs");
+const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = __require("src/approval-reply.cjs");
 const scopedState = __require("src/scoped-state.cjs");
-const { buildRunnerCommand } = __require("src/runner-command.cjs");
-const { bindingForRecord, createHandoff, handoffAvailable } = __require("src/dependency-handoff.cjs");
-// Keep the executable helper in the hook's statically discoverable dependency graph.
-__require("src/dependency-runner.cjs");
 
 const STATE_STORAGE_ERROR_CODES = new Set([
   'STS_LOCK_TIMEOUT', 'EACCES', 'EDQUOT', 'EBUSY', 'EIO', 'EMFILE', 'ENFILE',
@@ -376,6 +370,9 @@ function handlePromptStorageFailure(event, options, error) {
   if (parsed.directive || parsed.correction) {
     return context(`CONTRACT_UPDATE_FAILED (${storageErrorCode(error)}): the requested contract could not be confirmed as saved. Check $stop-that-shit status before continuing.`);
   }
+  if (approvalReply(state.actionApproval, event.prompt)) {
+    return context(`No one-time approval was accepted: session state could not be saved (${storageErrorCode(error)}). Retry the reply when storage is available.`);
+  }
   // An ordinary prompt did not request a contract change. Preserve its normal
   // response based on the last persisted contract instead of claiming failure.
   return handlePrompt(event, state);
@@ -417,7 +414,7 @@ function handleRuntimeCommand(command, event, state, options) {
   return context(runtimeResultText(command, runtime, annotation));
 }
 
-function handlePrompt(event, state) {
+function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   const previousContract = state.scope?.child ? state.childContract : state.contract;
   const parsed = parseContractPrompt(event.prompt, previousContract);
@@ -440,33 +437,13 @@ function handlePrompt(event, state) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
     state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
-  let reply;
-  const replyEnvelope = /^\s*<send_user_message_question_reply>[\s\S]*<\/send_user_message_question_reply>\s*$/.test(event.prompt);
-  if (replyEnvelope && state.scope?.child && state.actionApproval
-      && state.actionApproval.scopeAgentId !== state.scope.agentId) {
-    reply = { status: 'unavailable' };
-  } else if (replyEnvelope && state.actionApproval
-      && !approval.proposalStillAllowed(state.actionApproval, state.contract, state)) {
-    state.actionApproval.status = 'consumed';
-    reply = { status: 'unavailable' };
-  } else reply = approval.acceptReply(state.actionApproval, event.prompt);
-  if (state.contract.mode !== 'change' || state.contract.dependencyPolicy !== 'ask' || state.contract.level !== 'guard') {
-    state.actionApproval = null;
-    if (reply) reply.status = 'unavailable';
-  }
+  const reply = applyPromptReply(state, event.prompt, options.approvalGate);
   if (parsed.directive || parsed.correction) state.directiveError = null;
   if (parsed.directive || parsed.correction) state.directiveWarning = parsed.directive ? parsed.warning : null;
   const promptContext = contractContext(state.contract, state.delegation, 'active', parsed.warning || state.directiveWarning, state.storageError);
   const repeatedContext = state.lastPromptContext === promptContext;
   state.lastPromptContext = promptContext;
-  if (reply) {
-    const acknowledgment = reply.status === 'approved'
-      ? `One-time approval is available for ${reply.eventId} in ${reply.targetCwd}. Retry the same operation; session deps=ask remains unchanged.`
-      : reply.status === 'denied'
-        ? `One-time approval for ${reply.eventId} was denied. No operation was authorized; session deps=ask remains unchanged.`
-        : 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
-    return context(`${promptContext}\n${acknowledgment}`);
-  }
+  if (reply) return context(`${promptContext}\n${reply}`);
   if (parsed.warning) return { ...context(promptContext), warning: parsed.warning };
   return repeatedContext ? none() : context(promptContext);
 }
@@ -475,7 +452,7 @@ function updatePromptAndAudit(event, options) {
   let modeChange = null;
   const response = scopedState.update(event, options, state => {
     const previousMode = state.contract.mode;
-    const result = handlePrompt(event, state);
+    const result = handlePrompt(event, state, options);
     if (previousMode !== state.contract.mode) {
       modeChange = { previousMode, contract: { ...state.contract } };
     }
@@ -502,7 +479,7 @@ function handleScopedPrompt(event, options) {
     const parent = scopedState.read({ sessionId: event.sessionId }, options);
     const parsed = parseContractPrompt(event.prompt, parent.contract);
     if (parsed.error) return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
-    if (parsed.directive || parsed.correction || /<send_user_message_question_reply>/.test(event.prompt)) {
+    if (parsed.directive || parsed.correction || hasReplyMarker(event.prompt)) {
       return { kind: 'prompt-error', error: { code: 'CHILD_SCOPE_UNAVAILABLE' },
         message: 'Stop That Shit: child-scoped policy and approval state are unavailable; no parent state was changed.' };
     }
@@ -517,165 +494,27 @@ function handleScopedPrompt(event, options) {
 }
 
 function handleApprovalAction(event, options) {
-  const scope = scopedState.resolve(event, options);
-  if (scope.child && !scope.available) {
+  if (!scopedState.resolve(event, options).available) {
     return { kind: 'deny', message: 'Stop That Shit: child-scoped approval state is unavailable; action denied.' };
   }
-  let orphanedHandoff = null;
+  let change;
   try {
-    const mutate = state => {
-    if (state.storageError) return { kind: 'deny', message: state.storageError.message };
-    const summary = inspectDelegation(state.delegation, { id: event.action.id });
-    const action = { ...event.action, duplicateActionId: summary.duplicateActionId };
-    let result = decide({ contract: state.contract, action, delegation: summary, state });
-    let usedApproval = null;
-    let rewrittenCommand = null;
-    const record = state.actionApproval;
-    if (approval.live(record) && record.status === 'issued'
-        && !handoffAvailable(record.handoff, bindingForRecord(event.sessionId, record))) {
-      record.status = 'consumed';
-      delete record.ticket;
-      delete record.handoff;
-    }
-    if (result.reasonCode === 'DEPENDENCY_NOT_AUTHORIZED' && state.contract.dependencyPolicy === 'ask'
-        && state.contract.mode === 'change' && state.contract.level === 'guard' && approval.live(record)
-        && ['approved', 'issued'].includes(record.status) && event.action.id !== record.deniedActionId
-        && approval.digest(event) === record.digest
-        && (scope.child ? record.scopeAgentId === scope.agentId : record.scopeAgentId === undefined)
-        && approval.proposalStillAllowed(record, state.contract, state)) {
-      const remaining = decide({ contract: state.contract, action: { ...action, dependencyIntent: false }, delegation: summary, state });
-      if (remaining.outcome === 'allow') {
-        const ticket = record.status === 'issued' ? record.ticket : crypto.randomBytes(32).toString('hex');
-        try {
-          rewrittenCommand = buildRunnerCommand({
-            executable: process.execPath,
-            runnerPath: path.join(__dirname, 'dependency-runner.cjs'),
-            sessionId: event.sessionId,
-            dataDir: dataRoot(options.dataDir),
-            ticket,
-            agentId: scope.child ? scope.agentId : null
-          });
-          const handoff = record.status === 'issued' ? record.handoff
-            : createHandoff(bindingForRecord(event.sessionId, record, ticket));
-          if (record.status !== 'issued') orphanedHandoff = handoff;
-          else if (!handoffAvailable(handoff, bindingForRecord(event.sessionId, record))) {
-            throw new Error('The issued one-time handoff is unavailable; it cannot be recreated.');
-          }
-          record.status = 'issued';
-          record.handoff = handoff;
-          record.approvedAction = {
-            mutability: action.mutability,
-            analysisReason: action.analysisReason,
-            hashIntent: Boolean(action.hashIntent),
-            reachability: action.reachability,
-            authorization: action.authorization,
-            affectedPaths: action.affectedPaths,
-            cwd: record.targetCwd,
-            unboundedDelegation: Boolean(action.unboundedDelegation),
-            delegationLifecycleUnproven: Boolean(action.delegationLifecycleUnproven)
-          };
-          record.issuedActionId = event.action.id;
-          record.ticket = ticket;
-          usedApproval = { eventId: record.eventId, questionCallId: record.questionCallId, consumed: false };
-          result = remaining;
-        } catch (error) {
-          result = {
-            outcome: 'deny_and_explain', family: 'S', reasonCode: 'APPROVED_LAUNCHER_UNAVAILABLE',
-            explanation: error.message,
-            nextStep: 'The one-time approval remains unused. Retry after restoring a verifiable system PowerShell launcher path.'
-          };
-        }
-      }
-    }
-    if (result.outcome === 'allow' && ['request_user_input_async', 'request_user_input'].includes(event.action.name)
-        && approval.isProposalQuestion(event.action, record || { eventId: state.expiredApprovalEventId })) {
-      let registered = false;
-      const sameScope = scope.child ? record?.scopeAgentId === scope.agentId : record?.scopeAgentId === undefined;
-      if (sameScope && approval.proposalStillAllowed(record, state.contract, state)) {
-        const candidate = JSON.parse(JSON.stringify(record));
-        registered = approval.registerQuestion(candidate, event.action)
-          && approval.proposalStillAllowed(candidate, state.contract, state);
-        if (registered) Object.assign(record, candidate);
-      }
-      if (!registered) {
-        result = { outcome: 'deny_and_explain', family: 'S', reasonCode: 'APPROVAL_QUESTION_INVALID',
-          explanation: 'The approval question is expired, already registered, no longer allowed by the current contract, or does not match the pending operation and an existing absolute directory.',
-          nextStep: 'Request a fresh approval for the specific operation; do not display an unbound card.' };
-      }
-    }
-    const denied = ['deny_and_explain', 'require_user_approval'].includes(result.outcome);
-    const responseOutcome = denied ? options.denialResponseOutcome || 'permission_deny_returned'
-      : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
-    const auditEvent = recordDecision({ sessionId: event.sessionId, agent: event.agent,
-      action: event.action, contract: state.contract,
-      delegation: state.delegation, decision: result, responseOutcome, approval: usedApproval }, options);
-    let message;
-    if (denied && result.reasonCode === 'DEPENDENCY_NOT_AUTHORIZED' && state.contract.dependencyPolicy === 'ask'
-        && state.contract.mode === 'change' && state.contract.level === 'guard') {
-      let pending = null;
-      if (!approval.live(record) || record.status === 'consumed') {
-        pending = approval.newPending(event, auditEvent && auditEvent.eventId, Date.now(), {
-          agentId: scope.child ? scope.agentId : null,
-          policyDigest: scope.child ? approval.policyDigest(state.contract) : null
-        });
-        if (pending) { state.actionApproval = pending; state.expiredApprovalEventId = null; }
-      } else if (record.status === 'pending' && approval.digest(event) === record.digest) {
-        pending = record;
-      }
-      const nextStep = pending
-        ? 'Submit the exact approval card below with the target directory. After an affirmative reply, retry this operation; the session remains deps=ask.'
-        : approval.live(record) && record.status !== 'consumed'
-          ? 'An approval is already bound to another action or is awaiting execution. Use the matching operation; the session remains deps=ask.'
-          : 'A single direct static dependency command or supported PowerShell wrapper can be proposed as a controlled child and still requires a card. For diagnostic text use a supported literal write or file edit; do not execute an install.';
-      message = decisionMessage({ ...result, nextStep }, state.contract, auditEvent, responseOutcome);
-      if (pending) message += `\nApproval question: ${pending.questionPrefix}<absolute canonical directory>?\nApproval options: ${approval.YES} | ${approval.NO}`;
-      else if (!approval.live(record) || record.status === 'consumed') message += '\nOne-time approval is unavailable for this operation or no safe package manager entry was found.';
-    } else {
-      message = decisionMessage(result, state.contract, auditEvent, responseOutcome);
-    }
-    if (denied) return { kind: 'deny', decision: result, eventId: auditEvent && auditEvent.eventId, message };
-    if (rewrittenCommand) return { kind: 'rewrite', command: rewrittenCommand };
-    return responseOutcome === 'context_returned' ? context(message) : none();
-    };
-    const result = scopedState.update(event, options, mutate);
-    orphanedHandoff = null;
-    return result;
+    scopedState.update(event, options, state => {
+      change = options.approvalGate.before(event, state, options);
+    });
   } catch {
-    // A failed private state commit must not leave a reusable orphan capability.
-    if (orphanedHandoff) {
-      try { __require("src/dependency-handoff.cjs").discardHandoff(orphanedHandoff); } catch {}
-    }
-    // A failed ledger lock or write cannot turn a guarded action into a fail-open call.
+    // Only this attempt can own a new handoff. A retry may be reusing one
+    // already committed by a previous process.
+    try { change?.discard?.(); } catch {}
     return { kind: 'deny', message: 'Stop That Shit: approval state unavailable; action denied.' };
   }
+  if (change.audit) recordDecision(change.audit, options);
+  return change.response;
 }
 
 function handleBeforeAction(event, options) {
-  if (!options.recoveryError && event.host?.family === 'codex'
-      && (event.action.name === 'request_user_input_async' || event.action.dependencyIntent)) {
-    const scope = scopedState.resolve(event, options);
-    if (event.action.dependencyIntent && scope.child && !scope.available) {
-      // Without PR109's child-state APIs, retain the original generic decision
-      // path. It may report a watch/default observation or deny deps=ask, but
-      // must never inspect or mutate a parent's one-time approval record.
-    } else if (event.action.name === 'request_user_input_async' && scope.child && !scope.available) {
-      let snapshot = null;
-      try { snapshot = scopedState.read({ sessionId: event.sessionId }, options); } catch {}
-      const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
-      if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
-        return handleApprovalAction(event, options);
-      }
-      // An ordinary async clarification stays on the existing read-only path
-      // when this standalone runtime has no child ledger.
-    } else return handleApprovalAction(event, options);
-  }
-  if (!options.recoveryError && event.host?.family === 'codex' && event.action.name === 'request_user_input') {
-    let snapshot = null;
-    try { snapshot = scopedState.read(event, options); } catch {}
-    const record = snapshot && (snapshot.actionApproval || { eventId: snapshot.expiredApprovalEventId });
-    if (approval.isProposalQuestion(event.action, record) || approval.isProposalQuestion(event.action, null)) {
-      return handleApprovalAction(event, options);
-    }
+  if (!options.recoveryError && options.approvalGate?.handlesBefore(event, options)) {
+    return handleApprovalAction(event, options);
   }
   const legacyDelegationProtocol = !supportsLifecycleFacts(event)
     && ['delegate', 'control', 'unknown'].includes(event.action.mutability);
@@ -780,42 +619,17 @@ function handleBeforeAction(event, options) {
 }
 
 function handleAfterAction(event, options) {
-  if (event.action?.name === 'request_user_input') {
-    if (event.host?.family !== 'codex') return none();
-    const scope = scopedState.resolve(event, options);
-    if (scope.child && !scope.available) return none();
+  if (isNativeReply(event.action)) {
+    const gate = options.approvalGate;
+    if (!gate) return none();
     try {
-      const snapshot = scopedState.read(event, options);
-      const scopeMatches = record => scope.child
-        ? record?.scopeAgentId === scope.agentId
-        : record?.scopeAgentId === undefined;
-      if (event.action.unanswered === true) {
-        if (snapshot.storageError || !scopeMatches(snapshot.actionApproval)
-            || !approval.nativeQuestionMatches(snapshot.actionApproval, event.action)) return none();
-        const update = (state) => {
-          if (!state.storageError && scopeMatches(state.actionApproval)
-              && approval.nativeQuestionMatches(state.actionApproval, event.action)) {
-            state.actionApproval = null;
-          }
-          return none();
-        };
-        return scopedState.update(event, options, update);
+      if (gate.matchesAnswer(scopedState.read(event, options), event.action)) {
+        scopedState.update(event, options, state => gate.after(state, event.action));
       }
-      if (snapshot.storageError || !scopeMatches(snapshot.actionApproval)
-          || !approval.proposalStillAllowed(snapshot.actionApproval, snapshot.contract, snapshot)
-          || !approval.nativeAnswerMatches(snapshot.actionApproval, event.action)) return none();
-      const update = (state) => {
-        if (!state.storageError && scopeMatches(state.actionApproval)
-            && approval.proposalStillAllowed(state.actionApproval, state.contract, state)) {
-          approval.acceptNativeAnswer(state.actionApproval, event.action);
-        }
-        return none();
-      };
-      return scopedState.update(event, options, update);
     } catch {
       // An unavailable approval ledger leaves the proposal unapproved.
-      return none();
     }
+    return none();
   }
   if (!supportsLifecycleFacts(event)) return none();
   const update = (state) => {
@@ -2901,207 +2715,22 @@ function validDecisionAction(action) {
 module.exports = { canonicalPath, isLiveApproval, validDecisionAction, validHandoffMetadata };
 
 },
-"src/action-approval.cjs": function(module, exports, __require) {
+"src/approval-reply.cjs": function(module, exports, __require) {
 'use strict';
 
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const { directDependencyArguments } = __require("src/shell-analysis.cjs");
-const { resolveManager } = __require("src/dependency-manager.cjs");
-const { isLiveApproval, validDecisionAction } = __require("src/approval-record.cjs");
-const { readApprovalFacts } = __require("src/state.cjs");
-const { decide } = __require("src/decision.cjs");
-const { inspectDelegation } = __require("src/delegation-state.cjs");
-
-const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
-const PERMIT_TTL_MS = 10 * 60 * 1000;
-const YES = 'Allow this operation once';
-const NO = 'Deny this operation';
+// Hosts without interactive approval still acknowledge a recognizable reply
+// as unavailable. Recognition by itself can never authorize an operation.
 const PROPOSAL_PREFIX = 'Allow this controlled child operation once';
-const SYNC_HEADER = 'Approval';
-const YES_DESCRIPTION = 'Authorize this operation once.';
-const NO_DESCRIPTION = 'Do not authorize this operation.';
 
-function stable(value) {
-  if (Array.isArray(value)) return value.map(stable);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])]));
+function hasReplyMarker(text) {
+  return text.includes('<send_user_message_question_reply>');
 }
 
-function digest(event) {
-  const action = event.action;
-  if (!action || !['Bash', 'exec_command', 'shell_command'].includes(action.name)
-      || !action.id || Buffer.byteLength(action.id, 'utf8') > 256
-      || !action.cwd || !action.input || typeof action.input.command !== 'string') return null;
-  if (!directDependencyArguments(action.input.command) || /[\r\n]/.test(action.input.command)) return null;
-  const bound = { session: event.sessionId, tool: action.name, input: action.input, cwd: action.cwd };
-  if (event.agent?.agentId) bound.agentId = event.agent.agentId;
-  const canonicalBound = stable(bound);
-  return crypto.createHash('sha256').update(JSON.stringify(canonicalBound)).digest('hex');
+function isNativeReply(action) {
+  return action.name === 'request_user_input';
 }
 
-function policyDigest(contract) {
-  if (!contract || typeof contract !== 'object') return null;
-  const bound = {
-    mode: contract.mode,
-    level: contract.level,
-    hashPolicy: contract.hashPolicy,
-    dependencyPolicy: contract.dependencyPolicy,
-    allowedPaths: contract.allowedPaths === null ? null : Array.isArray(contract.allowedPaths) ? [...contract.allowedPaths].sort() : undefined
-  };
-  if (Object.values(bound).some(value => value === undefined)) return null;
-  return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
-}
-
-function newPending(event, eventId, now = Date.now(), scope = {}) {
-  const actionDigest = digest(event);
-  if (!actionDigest || !eventId) return null;
-  const argv = directDependencyArguments(event.action.input.command);
-  // Do not place likely credentials or arbitrary environment fields in a user-visible question.
-  if (Object.keys(event.action.input).some(key => key !== 'command')
-      || argv.some(value => /(?:https?:|password|token|secret|api[_-]?key|authorization)/i.test(value))) return null;
-  const manager = resolveManager(argv[0]);
-  if (!manager) return null;
-  const proposalExpires = now + PROPOSAL_TTL_MS;
-  const questionPrefix = `${PROPOSAL_PREFIX}. Reply by ${new Date(proposalExpires).toISOString()}; if allowed, run once within 10 minutes after your reply: ${JSON.stringify(argv)} using ${JSON.stringify(manager.launchPath || manager.entry.path)} (${eventId}) in directory: `;
-  if (Buffer.byteLength(questionPrefix, 'utf8') > 8192) return null;
-  const record = { digest: actionDigest, eventId, questionPrefix, argv, manager,
-    deniedActionId: event.action.id, expires: proposalExpires, proposalExpires, status: 'pending' };
-  record.proposedAction = {
-    mutability: event.action.mutability || 'unknown',
-    analysisReason: event.action.analysisReason || null,
-    hashIntent: Boolean(event.action.hashIntent),
-    reachability: event.action.reachability || null,
-    authorization: event.action.authorization || null,
-    affectedPaths: Array.isArray(event.action.affectedPaths) ? event.action.affectedPaths.slice(0, 128) : [],
-    cwd: event.action.cwd,
-    unboundedDelegation: Boolean(event.action.unboundedDelegation),
-    delegationLifecycleUnproven: Boolean(event.action.delegationLifecycleUnproven)
-  };
-  if (scope.agentId) {
-    if (typeof scope.agentId !== 'string' || !scope.agentId.trim() || Buffer.byteLength(scope.agentId, 'utf8') > 4096
-        || !/^[a-f0-9]{64}$/.test(scope.policyDigest || '')) return null;
-    record.scopeAgentId = scope.agentId;
-    record.policyDigest = scope.policyDigest;
-  }
-  return record;
-}
-
-function live(record, now) {
-  return isLiveApproval(record, readApprovalFacts(record, now));
-}
-
-function proposalStillAllowed(record, contract, state = {}) {
-  if (!live(record) || contract?.mode !== 'change' || contract?.level !== 'guard'
-      || contract?.dependencyPolicy !== 'ask') return false;
-  const saved = record.status === 'issued' ? record.approvedAction : record.proposedAction;
-  if (!validDecisionAction(saved)) return saved === undefined;
-  const action = { ...saved, cwd: record.targetCwd || saved.cwd, dependencyIntent: false };
-  try {
-    const result = decide({ contract, action, state, delegation: inspectDelegation(state.delegation) });
-    return result.outcome === 'allow';
-  } catch { return false; }
-}
-
-function isProposalQuestion(action, record) {
-  const questions = action.input?.questions;
-  return Array.isArray(questions) && questions.some(question => {
-    const text = action.name === 'request_user_input' ? question?.question : question?.title;
-    return typeof text === 'string' && (text.startsWith(PROPOSAL_PREFIX)
-      || record && typeof record.eventId === 'string' && text.includes(record.eventId));
-  });
-}
-
-function isSyncOptions(options) {
-  return Array.isArray(options) && options.length === 2
-    && options.every((option, index) => option && typeof option === 'object' && !Array.isArray(option)
-      && Object.keys(option).length === 2 && Object.hasOwn(option, 'label') && Object.hasOwn(option, 'description')
-      && option.label === (index === 0 ? YES : NO)
-      && option.description === (index === 0 ? YES_DESCRIPTION : NO_DESCRIPTION));
-}
-
-function isSyncQuestion(question) {
-  return question && typeof question === 'object' && !Array.isArray(question)
-    && typeof question.id === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(question.id)
-    && question.header === SYNC_HEADER && typeof question.question === 'string'
-    && Buffer.byteLength(question.question, 'utf8') <= 8192 && isSyncOptions(question.options)
-    && Object.keys(question).sort().join(',') === 'header,id,options,question';
-}
-
-function syncQuestionDigest(question) {
-  if (!isSyncQuestion(question)) return null;
-  const canonical = {
-    id: question.id,
-    header: question.header,
-    question: question.question,
-    options: question.options.map(option => ({ label: option.label, description: option.description }))
-  };
-  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
-}
-
-function registerQuestion(record, action) {
-  if (!live(record) || record.status !== 'pending' || !action.id
-      || !/^[A-Za-z0-9_-]{1,256}$/.test(action.id)
-      || !['request_user_input_async', 'request_user_input'].includes(action.name)) return false;
-  const questions = action.input?.questions;
-  if (!Array.isArray(questions) || questions.length !== 1 || Object.keys(action.input).length !== 1) return false;
-  const question = questions[0];
-  let text;
-  if (action.name === 'request_user_input_async') {
-    if (typeof question?.title !== 'string'
-        || JSON.stringify(question?.options) !== JSON.stringify([YES, NO])
-        || Object.keys(question).some(key => !['title', 'options'].includes(key))) return false;
-    text = question.title;
-  } else {
-    if (!isSyncQuestion(question)) return false;
-    text = question.question;
-  }
-  if (!text.startsWith(record.questionPrefix) || !text.endsWith('?')) return false;
-  const requested = text.slice(record.questionPrefix.length, -1);
-  if (!path.isAbsolute(requested) || /[\x00-\x1f\x7f]/.test(requested)) return false;
-  let actual;
-  let registrationCwd = null;
-  try {
-    actual = fs.realpathSync(requested);
-    if (!fs.statSync(actual).isDirectory()) return false;
-    if (action.name === 'request_user_input') {
-      if (typeof action.cwd !== 'string' || !path.isAbsolute(action.cwd)) return false;
-      registrationCwd = fs.realpathSync(action.cwd);
-      if (!fs.statSync(registrationCwd).isDirectory()) return false;
-    }
-  } catch { return false; }
-  if (Buffer.byteLength(text, 'utf8') > 8192) return false;
-  record.question = text;
-  record.requestedCwd = requested;
-  record.targetCwd = actual;
-  record.questionCallId = action.id;
-  record.questionToolName = action.name;
-  record.questionId = action.name === 'request_user_input_async'
-    ? JSON.stringify(['request_user_input_async', action.id, 0])
-    : JSON.stringify(['request_user_input', action.id, question.id]);
-  if (action.name === 'request_user_input') {
-    record.syncQuestionId = question.id;
-    record.syncQuestionDigest = syncQuestionDigest(question);
-    record.syncRegistrationCwd = registrationCwd;
-  }
-  record.status = 'question';
-  return true;
-}
-
-function hostQuestionText(question) {
-  let used = 0;
-  let result = '';
-  for (const char of question) {
-    const size = Buffer.byteLength(char, 'utf8');
-    if (used + size > 512) break;
-    used += size;
-    result += char;
-  }
-  return result.replace(/[\r\n]/g, ' ');
-}
-
-function acceptReply(record, text, now = Date.now()) {
+function approvalReply(record, text) {
   if (record?.questionToolName === 'request_user_input') return null;
   const match = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(text);
   if (!match) return null;
@@ -3110,55 +2739,425 @@ function acceptReply(record, text, now = Date.now()) {
   if (!Array.isArray(data)) return null;
   const related = data.some(item => item && typeof item === 'object' && !Array.isArray(item)
     && (typeof item.question === 'string' && item.question.startsWith(PROPOSAL_PREFIX)
-      || record && item.questionItemId === record.questionId));
-  if (!related) return null;
-  if (!live(record, now) || record.status !== 'question' || typeof record.questionId !== 'string') return { status: 'unavailable' };
-  if (data.length > 32 || data.some(item => !item || typeof item !== 'object' || Array.isArray(item)
-      || Object.keys(item).sort().join(',') !== 'answer,question,questionItemId'
-      || !['questionItemId', 'question', 'answer'].every(key => typeof item[key] === 'string'))) return { status: 'mismatch' };
-  const matches = data.filter(item => item.questionItemId === record.questionId);
-  if (matches.length !== 1 || data.some(item => item.questionItemId !== record.questionId && item.question.startsWith(PROPOSAL_PREFIX))) return { status: 'mismatch' };
-  const item = matches[0];
-  if (item.question !== record.question && item.question !== hostQuestionText(record.question)) return { status: 'mismatch' };
-  if (item.answer === YES) {
-    record.status = 'approved';
-    record.expires = now + PERMIT_TTL_MS;
-    return { status: 'approved', eventId: record.eventId, targetCwd: record.targetCwd };
+      || typeof record?.questionId === 'string' && item.questionItemId === record.questionId));
+  return related ? data : null;
+}
+
+function applyPromptReply(state, text, gate) {
+  const items = approvalReply(state.actionApproval, text);
+  const { mode, level, dependencyPolicy } = state.contract;
+  if (mode !== 'change' || level !== 'guard' || dependencyPolicy !== 'ask') state.actionApproval = null;
+  if (!items) return null;
+  const reply = gate?.reply(state, items);
+  if (reply?.status === 'approved') {
+    return `One-time approval is available for ${reply.eventId} in ${reply.targetCwd}. Retry the same operation; session deps=ask remains unchanged.`;
   }
-  if (item.answer === NO) {
-    record.status = 'consumed';
-    return { status: 'denied', eventId: record.eventId };
+  if (reply?.status === 'denied') {
+    return `One-time approval for ${reply.eventId} was denied. No operation was authorized; session deps=ask remains unchanged.`;
   }
-  return { status: 'mismatch' };
+  return 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
 }
 
-function nativeQuestionMatches(record, action, now = Date.now()) {
-  if (!live(record, now) || record.status !== 'question'
-      || record.questionToolName !== 'request_user_input' || action?.name !== 'request_user_input'
-      || action.id !== record.questionCallId || action.questionId !== record.syncQuestionId
-      || action.questionDigest !== record.syncQuestionDigest
-      || typeof action.cwd !== 'string' || !path.isAbsolute(action.cwd)) return false;
-  let cwd;
-  try { cwd = fs.realpathSync(action?.cwd); } catch { return false; }
-  return cwd === record.syncRegistrationCwd;
-}
+module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
 
-function nativeAnswerMatches(record, action, now = Date.now()) {
-  return [YES, NO].includes(action?.answer) && nativeQuestionMatches(record, action, now);
-}
+},
+"src/scoped-state.cjs": function(module, exports, __require) {
+'use strict';
 
-function acceptNativeAnswer(record, action, now = Date.now()) {
-  if (!nativeAnswerMatches(record, action, now)) return null;
-  if (action.answer === YES) {
-    record.status = 'approved';
-    record.expires = now + PERMIT_TTL_MS;
-    return { status: 'approved', eventId: record.eventId, targetCwd: record.targetCwd };
+const path = require('node:path');
+const stateStore = __require("src/state.cjs");
+const contracts = __require("src/contracts.cjs");
+
+const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
+
+class ScopedStateUnavailableError extends Error {
+  constructor(storageError = unavailable) {
+    super(storageError.message);
+    this.name = 'ScopedStateUnavailableError';
+    this.code = storageError.code;
   }
-  record.status = 'consumed';
-  return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+function agentIdFor(event) {
+  const value = event && event.agent && event.agent.agentId;
+  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
+}
+
+function scopedCapability(sessionId, agentId, dataDir) {
+  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
+  try {
+    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
+    const parentPath = stateStore.statePath(sessionId, dataDir);
+    return typeof childPath === 'string' && typeof parentPath === 'string'
+      && path.relative(childPath, parentPath) !== '' ? childPath : null;
+  } catch { return null; }
+}
+
+function resolve(event, options = {}) {
+  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
+  const agentId = agentIdFor(event);
+  if (!agentId) return { child: true, available: false, agentId: null };
+  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
+  return { child: true, available: Boolean(childPath), agentId, childPath };
+}
+
+function effectiveChildContract(parentContract, childContract) {
+  const effective = contracts.narrowContract(parentContract, childContract);
+  // An unbounded parent can leave the child's own array in the intersection.
+  // Changes to the effective view must never edit the stored file boundary.
+  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
+  return effective;
+}
+
+function view(scope, state, parent) {
+  if (!scope.child) return { ...state, scope };
+  const storageError = parent.storageError || state.storageError;
+  if (storageError) return { ...state, scope, storageError };
+  try {
+    return {
+      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      contract: effectiveChildContract(parent.contract, state.contract)
+    };
+  } catch {
+    return { ...state, scope, storageError: unavailable };
+  }
+}
+
+function read(event, options = {}) {
+  const scope = resolve(event, options);
+  if (!scope.available) return { scope, storageError: unavailable };
+  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  return view(scope, state, parent);
+}
+
+function update(event, options, callback) {
+  const scope = resolve(event, options);
+  if (!scope.available) throw new ScopedStateUnavailableError();
+  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
+      const current = view(scope, state, parent);
+      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+      const result = callback(current);
+      // The returned view keeps the effective contract. Only the raw target
+      // state is serialized, never the parent's policy or scope metadata.
+      for (const key of Object.keys(state)) {
+        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
+      }
+      return result;
+    }, { agentId: scope.agentId });
+  });
+}
+
+module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
+
+},
+"src/adapters/hermes-tool-classifier.cjs": function(module, exports, __require) {
+'use strict';
+
+const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+
+const nodePath = require('node:path');
+const { analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
+const { detectDependencyIntent: detectCodexDependencyIntent } = __require("src/adapters/codex-tool-classifier.cjs");
+const { detectHashIntent: detectToolHashIntent } = __require("src/hash-intent.cjs");
+
+const READ_TOOLS = new Set([
+  'read_file',
+  'search_files',
+  'web_search',
+  'web_extract',
+  'vision_analyze'
+]);
+const WRITE_TOOLS = new Set(['write_file', 'patch']);
+const DELEGATE_TOOLS = new Set(['delegate_task']);
+const CONTROL_TOOLS = new Set(['clarify', 'todo']);
+const DELEGATE_CONTROL_ACTIONS = new Set(['list', 'steer', 'stop']);
+
+function isHermesDelegationControl(toolName, toolInput) {
+  const action = toolInput && typeof toolInput === 'object' ? toolInput.action : null;
+  return toolName === 'delegate_task'
+    && DELEGATE_CONTROL_ACTIONS.has(String(action || '').toLowerCase());
+}
+
+function countHermesDelegation(toolName, toolInput) {
+  if (toolName !== 'delegate_task' || isHermesDelegationControl(toolName, toolInput)) return 0;
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  let tasks = input.tasks;
+  // Match Hermes' task-list normalization: recover only JSON arrays; an empty
+  // array falls back to goal. Invalid strings are rejected before any spawn.
+  if (typeof tasks === 'string') {
+    try { tasks = JSON.parse(tasks); } catch { return 0; }
+    if (!Array.isArray(tasks)) return 0;
+  }
+  if (Array.isArray(tasks) && tasks.length) return tasks.length;
+  if (typeof input.goal === 'string' && input.goal.trim()) return 1;
+  return 0;
+}
+
+function classifyHermesTool(toolName, toolInput) {
+  const name = String(toolName || '');
+  if (READ_TOOLS.has(name)) return 'read';
+  if (WRITE_TOOLS.has(name)) return 'write';
+  if (isHermesDelegationControl(name, toolInput)) return 'control';
+  if (DELEGATE_TOOLS.has(name)) return 'delegate';
+  if (CONTROL_TOOLS.has(name)) return 'control';
+  if (name === 'terminal') return classifyShell(toolInput && toolInput.command);
+  return 'unknown';
+}
+
+function isWindowsAbsolute(value) {
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+}
+
+function normalizePath(value, cwd) {
+  const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
+  if (!raw) return '';
+
+  const base = String(cwd || '');
+  if (isWindowsAbsolute(raw)) {
+    const relative = isWindowsAbsolute(base) ? nodePath.win32.relative(base, raw) : raw;
+    return relative.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+
+  let normalized = raw.replace(/\\/g, '/');
+  if (base && nodePath.posix.isAbsolute(normalized)) {
+    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
+  }
+  return normalized.replace(/^\.\//, '');
+}
+
+function extractAffectedPaths(toolName, toolInput, cwd) {
+  const name = String(toolName || '');
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+
+  if (name === 'write_file') {
+    const target = normalizePath(input.path, cwd);
+    return target ? [target] : [];
+  }
+  if (name !== 'patch') return [];
+
+  const mode = input.mode || 'replace';
+  if (mode === 'replace') {
+    const target = normalizePath(input.path, cwd);
+    return target ? [target] : [];
+  }
+  if (mode !== 'patch') return [];
+
+  const paths = [];
+  for (const line of String(input.patch || '').split(/\r?\n/)) {
+    const file = /^\*\*\*\s*(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
+    if (file) {
+      paths.push(normalizePath(file[1], cwd));
+      continue;
+    }
+    const move = /^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$/.exec(line);
+    if (move) paths.push(normalizePath(move[1], cwd), normalizePath(move[2], cwd));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+function codexIntentInput(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
+  return { path: input.path, content: input.new_string };
+}
+
+function codexToolName(toolName, toolInput) {
+  if (toolName === 'terminal') return 'exec_command';
+  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
+  if (toolName === 'write_file') return 'Write';
+  return String(toolName || '');
+}
+
+function detectDependencyIntent(toolName, toolInput) {
+  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
+  const name = codexToolName(toolName, toolInput);
+  const input = codexIntentInput(toolName, toolInput);
+  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
+  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
+  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
+  return detectCodexDependencyIntent(name, input);
+}
+
+function detectHashIntent(toolName, toolInput) {
+  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
+  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
+}
+
+function analyzeHermesTool(toolName, toolInput, cwd) {
+  const analysis = toolName === 'terminal'
+    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
+    : {
+      mutability: classifyHermesTool(toolName, toolInput),
+      hashIntent: detectHashIntent(toolName, toolInput),
+      dependencyIntent: detectDependencyIntent(toolName, toolInput)
+    };
+  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
+}
+
+module.exports = {
+  analyzeHermesTool,
+  classifyHermesTool,
+  countHermesDelegation,
+  extractAffectedPaths,
+  detectDependencyIntent,
+  detectHashIntent,
+  isHermesDelegationControl
+};
+
+},
+"src/manifest-dependencies.cjs": function(module, exports, __require) {
+'use strict';
+
+const MANIFEST = /(?:^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|Cargo\.toml|go\.mod|composer\.json|Gemfile)$/i;
+const FIELD = /["']?(?:dependencies|devDependencies|optionalDependencies|peerDependencies|require|require-dev)["']?\s*[:=]/i;
+const REQUIREMENT = /^\s*[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[^\]\r\n]+\])?\s*(?:(?:===|==|~=|!=|<=|>=|<|>|@)\s*\S+)?(?:\s*;.*)?\s*$/;
+
+function sectionKey(section) {
+  // Bare TOML keys may also be quoted or padded around their separators.
+  return section.trim().replace(/(^|\.)\s*(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*(?=\.|$)/g,
+    (_, dot, bare, double, single) => dot + (bare ?? double ?? single));
+}
+
+function dependencySection(filePath, section) {
+  const file = String(filePath || '').replace(/\\/g, '/').split('/').pop().toLowerCase();
+  return file === 'cargo.toml'
+    ? /(?:^|\.)(?:dependencies|dev-dependencies|build-dependencies)(?:\.|$)/.test(section)
+    : file === 'pyproject.toml' && /(?:^|\.)(?:dependencies|dev-dependencies|optional-dependencies)(?:\.|$)/.test(section);
+}
+
+function jsonDeclarations(filePath, content, fragment) {
+  if (!/(?:^|\/)(?:package|composer)\.json$/i.test(String(filePath || '').replace(/\\/g, '/'))) return null;
+  let manifest;
+  try { manifest = JSON.parse(String(content)); } catch { return null; }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
+  const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'require', 'require-dev'];
+  // Native edits can supply only a dependency map, without its enclosing field.
+  // Keep the existing version hints, comparing entries so removals can continue.
+  if (fragment && !fields.some(field => Object.hasOwn(manifest, field))) {
+    return Object.entries(manifest)
+      .filter(([, version]) => typeof version === 'string' && /(?:==|>=|~=|\^\d)/.test(version))
+      .map(entry => JSON.stringify(entry));
+  }
+  const declarations = [];
+  for (const field of fields) {
+    const entries = manifest[field];
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue;
+    for (const [name, version] of Object.entries(entries)) declarations.push(JSON.stringify([field, name, version]));
+  }
+  return declarations;
+}
+
+function fragmentHeader(content) {
+  const lines = String(content || '').split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'));
+  const header = lines.length === 1 ? /^\[([^\]]+)\](?:\s*#.*)?$/.exec(lines[0]) : null;
+  return header ? sectionKey(header[1]) : null;
+}
+
+// Resolve declaration roles before comparing old and new fragments. A line
+// moved out of metadata becomes a dependency even when its text stays the same.
+// These are syntax hints from the supplied tool input, not a full manifest diff.
+function dependencyLines(filePath, content, fragment = false) {
+  const match = MANIFEST.exec(String(filePath || '').replace(/\\/g, '/'));
+  if (!match) return [];
+  const json = jsonDeclarations(filePath, content, fragment);
+  if (json) return json;
+  const file = match[1].toLowerCase();
+  let section = '';
+  let dependencyBlock = false;
+  const declarations = [];
+  for (const text of String(content || '').split(/\r?\n/)) {
+    const line = text.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    const header = /^\[([^\]]+)\]/.exec(line);
+    if (header) section = sectionKey(header[1]);
+    let declaration = false;
+    if (file.startsWith('requirements')) {
+      declaration = REQUIREMENT.test(line.replace(/\s+#.*$/, ''));
+    } else if (file === 'cargo.toml') {
+      declaration = dependencySection(filePath, section)
+        && /^[\w-]+\s*=\s*(?:["']|\{)/.test(line);
+    } else if (file === 'go.mod') {
+      declaration = /^(?:require\s+)?[A-Za-z0-9_.\/-]+\s+v\d/.test(line);
+    } else if (file === 'gemfile') {
+      declaration = /^gem\s+["']/.test(line);
+    } else {
+      const field = FIELD.test(line);
+      declaration = field || (dependencyBlock && /^["'][^"']+["']/.test(line));
+      if (file === 'pyproject.toml') {
+        declaration ||= dependencySection(filePath, section)
+          && /^[\w"'-]+\s*=/.test(line);
+      }
+      if (field) dependencyBlock = /[\[{]/.test(line) && !/[\]}]\s*,?\s*$/.test(line);
+      else if (/^[\]}]/.test(line) || header) dependencyBlock = false;
+    }
+    // Preserve version hints for native fragments that omit their section.
+    if (fragment && !section && /(?:==|>=|~=|\^\d)/.test(line)) declaration = true;
+    if (declaration) declarations.push(JSON.stringify([section, line.replace(/,\s*$/, '')]));
+  }
+  return declarations;
+}
+
+function manifestDependencyIntent(filePath, content) {
+  return dependencyLines(filePath, content).length > 0;
+}
+
+function manifestEditDependencyIntent(filePath, oldText, newText, oldPath = filePath) {
+  // A header-only edit can reclassify entries outside the supplied fragment.
+  // Merely appending an empty table, or moving dependencies back to metadata,
+  // does not introduce a dependency declaration.
+  const oldHeader = fragmentHeader(oldText);
+  const newHeader = fragmentHeader(newText);
+  if (oldHeader && newHeader && (oldHeader !== newHeader || !dependencySection(oldPath, oldHeader))
+      && dependencySection(filePath, newHeader)) return true;
+  const remaining = new Map();
+  for (const key of dependencyLines(oldPath, oldText, true)) {
+    remaining.set(key, (remaining.get(key) || 0) + 1);
+  }
+  for (const key of dependencyLines(filePath, newText, true)) {
+    const count = remaining.get(key) || 0;
+    if (!count) return true;
+    remaining.set(key, count - 1);
+  }
+  return false;
+}
+
+function patchDependencyIntent(patch) {
+  let filePath = '';
+  let oldPath = '';
+  let before = [];
+  let after = [];
+  const addedDependency = () => manifestEditDependencyIntent(filePath, before.join('\n'), after.join('\n'), oldPath);
+  for (const line of String(patch || '').split(/\r?\n/)) {
+    const move = /^\*\*\*\s*Move to:\s*(.+?)\s*$/.exec(line);
+    if (move) {
+      filePath = move[1];
+      continue;
+    }
+    const header = /^\*\*\*\s*(?:Add|Update)\s+File:\s*(.+?)\s*$/.exec(line);
+    if (header || /^\*\*\*/.test(line)) {
+      if (addedDependency()) return true;
+      filePath = header ? header[1] : '';
+      oldPath = filePath;
+      before = []; after = [];
+    } else if (line.startsWith('@@')) {
+      // Separate hunks have no guaranteed intervening section context.
+      if (addedDependency()) return true;
+      before = []; after = [];
+      if (line.slice(2).trim()) { before.push(line.slice(2).trim()); after.push(line.slice(2).trim()); }
+    } else {
+      if (/^[- ]/.test(line)) before.push(line.slice(1));
+      if (/^[+ ]/.test(line)) after.push(line.slice(1));
+    }
+  }
+  return addedDependency();
+}
+
+module.exports = { manifestDependencyIntent, manifestEditDependencyIntent, patchDependencyIntent };
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -3513,902 +3512,6 @@ function analyzeShellInput(toolInput) {
 }
 
 module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
-
-},
-"src/dependency-manager.cjs": function(module, exports, __require) {
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-function fingerprint(file) {
-  const real = fs.realpathSync(file);
-  const stat = fs.statSync(real);
-  if (!stat.isFile()) throw new Error('Package manager entry is not a file');
-  return { path: real, size: stat.size, mtimeMs: stat.mtimeMs,
-    sha256: crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex') };
-}
-
-function resolveManager(name) {
-  const search = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const lower = String(name).toLowerCase();
-  for (const directory of search) {
-    const candidates = [];
-    if (lower === 'pnpm') candidates.push(path.join(directory, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'));
-    if (lower === 'npm') candidates.push(path.join(directory, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return { kind: 'node', entry: fingerprint(candidate), executable: fingerprint(process.execPath) };
-    }
-    // A POSIX shim may be a symlink to the manager's JS entry. Windows cmd/ps1
-    // shims cannot be executed safely with shell:false and are not accepted.
-    const launchPath = path.join(directory, process.platform === 'win32' ? `${lower}.exe` : lower);
-    if (!fs.existsSync(launchPath)) continue;
-    const entry = fingerprint(launchPath);
-    if (process.platform !== 'win32' && /(?:pnpm\.cjs|npm-cli\.js)$/i.test(entry.path)) {
-      return { kind: 'node', entry, executable: fingerprint(process.execPath) };
-    }
-    if (process.platform !== 'win32' && !(fs.statSync(launchPath).mode & 0o111)) continue;
-    return { kind: 'native', entry, launchPath: path.resolve(launchPath) };
-  }
-  return null;
-}
-
-function unchanged(expected) {
-  try { return JSON.stringify(fingerprint(expected.path)) === JSON.stringify(expected); }
-  catch { return false; }
-}
-
-module.exports = { fingerprint, resolveManager, unchanged };
-
-},
-"src/scoped-state.cjs": function(module, exports, __require) {
-'use strict';
-
-const path = require('node:path');
-const stateStore = __require("src/state.cjs");
-const contracts = __require("src/contracts.cjs");
-
-const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
-
-class ScopedStateUnavailableError extends Error {
-  constructor(storageError = unavailable) {
-    super(storageError.message);
-    this.name = 'ScopedStateUnavailableError';
-    this.code = storageError.code;
-  }
-}
-
-function agentIdFor(event) {
-  const value = event && event.agent && event.agent.agentId;
-  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
-}
-
-function scopedCapability(sessionId, agentId, dataDir) {
-  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
-  try {
-    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
-    const parentPath = stateStore.statePath(sessionId, dataDir);
-    return typeof childPath === 'string' && typeof parentPath === 'string'
-      && path.relative(childPath, parentPath) !== '' ? childPath : null;
-  } catch { return null; }
-}
-
-function resolve(event, options = {}) {
-  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
-  const agentId = agentIdFor(event);
-  if (!agentId) return { child: true, available: false, agentId: null };
-  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
-  return { child: true, available: Boolean(childPath), agentId, childPath };
-}
-
-function effectiveChildContract(parentContract, childContract) {
-  const effective = contracts.narrowContract(parentContract, childContract);
-  // An unbounded parent can leave the child's own array in the intersection.
-  // Changes to the effective view must never edit the stored file boundary.
-  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
-  return effective;
-}
-
-function view(scope, state, parent) {
-  if (!scope.child) return { ...state, scope };
-  const storageError = parent.storageError || state.storageError;
-  if (storageError) return { ...state, scope, storageError };
-  try {
-    return {
-      ...state, scope, parentContract: parent.contract, childContract: state.contract,
-      contract: effectiveChildContract(parent.contract, state.contract)
-    };
-  } catch {
-    return { ...state, scope, storageError: unavailable };
-  }
-}
-
-function read(event, options = {}) {
-  const scope = resolve(event, options);
-  if (!scope.available) return { scope, storageError: unavailable };
-  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
-  return view(scope, state, parent);
-}
-
-function update(event, options, callback) {
-  const scope = resolve(event, options);
-  if (!scope.available) throw new ScopedStateUnavailableError();
-  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
-    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
-    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
-      const current = view(scope, state, parent);
-      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-      const result = callback(current);
-      // The returned view keeps the effective contract. Only the raw target
-      // state is serialized, never the parent's policy or scope metadata.
-      for (const key of Object.keys(state)) {
-        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
-      }
-      return result;
-    }, { agentId: scope.agentId });
-  });
-}
-
-module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
-
-},
-"src/runner-command.cjs": function(module, exports, __require) {
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-
-function encode(value) {
-  return Buffer.from(value, 'utf8').toString('base64');
-}
-
-function quotePosix(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
-function quotePowerShell(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-function windowsJobGuardPrelude() {
-  const guardPath = Buffer.from(path.join(__dirname, 'windows-job-guard.cs'), 'utf8').toString('base64');
-  return [
-    `$jobPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${guardPath}'))`,
-    '$jobReady = $false',
-    'try { $jobSource = [IO.File]::ReadAllText($jobPath); Add-Type -TypeDefinition $jobSource -ErrorAction Stop | Out-Null; $jobReady = [StssRunnerJob]::AttachCurrentProcess() } catch { $jobReady = $false }',
-    'if (-not $jobReady) { [Console]::Error.WriteLine("Stop That Shit: Windows process-tree containment is unavailable."); exit 1 }'
-  ].join('; ');
-}
-
-function isShellNeutralWindowsPath(value) {
-  return /^[A-Za-z]:\\[A-Za-z0-9_.~\\-]+$/.test(String(value || ''));
-}
-
-function sameWindowsPath(left, right) {
-  return path.win32.normalize(left).replace(/\\+$/, '').toLowerCase()
-    === path.win32.normalize(right).replace(/\\+$/, '').toLowerCase();
-}
-
-function getWindowsShortPath(powerShellPath) {
-  const encodedPath = Buffer.from(powerShellPath, 'utf16le').toString('base64');
-  const source = [
-    "$native = 'using System; using System.Text; using System.Runtime.InteropServices; public static class StssPath { [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint capacity); }'",
-    'Add-Type -TypeDefinition $native',
-    `$longPath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodedPath}'))`,
-    '$buffer = New-Object System.Text.StringBuilder 32768',
-    '$length = [StssPath]::GetShortPathName($longPath, $buffer, [uint32]$buffer.Capacity)',
-    'if ($length -eq 0 -or $length -ge $buffer.Capacity) { exit 5 }',
-    '[Console]::Out.Write($buffer.ToString())'
-  ].join('; ');
-  const result = spawnSync(powerShellPath, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', source], {
-    encoding: 'utf8', windowsHide: true, timeout: 5000, shell: false
-  });
-  if (result.error || result.status !== 0) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because Windows did not provide a usable short path.');
-  }
-  return String(result.stdout || '').trim();
-}
-
-function resolveWindowsPowerShell({ systemRoot = process.env.SystemRoot || process.env.WINDIR, fsApi = fs, shortPath = getWindowsShortPath } = {}) {
-  if (typeof systemRoot !== 'string' || !path.win32.isAbsolute(systemRoot)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because SystemRoot is not an absolute Windows path.');
-  }
-  let canonicalRoot;
-  let canonicalPowerShell;
-  try {
-    canonicalRoot = fsApi.realpathSync(systemRoot);
-    const candidate = path.win32.join(canonicalRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    canonicalPowerShell = fsApi.realpathSync(candidate);
-    if (!fsApi.statSync(canonicalPowerShell).isFile()) throw new Error('not a file');
-  } catch {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell executable could not be verified under SystemRoot.');
-  }
-  const relative = path.win32.relative(canonicalRoot, canonicalPowerShell);
-  if (!relative || relative === '..' || relative.startsWith(`..${path.win32.sep}`) || path.win32.isAbsolute(relative)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the PowerShell executable resolves outside SystemRoot.');
-  }
-
-  if (isShellNeutralWindowsPath(canonicalPowerShell)) return canonicalPowerShell;
-
-  let short;
-  try { short = shortPath(canonicalPowerShell); }
-  catch { short = null; }
-  if (!isShellNeutralWindowsPath(short)) {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the system PowerShell path contains shell-sensitive characters and no usable short path exists.');
-  }
-  try {
-    if (!sameWindowsPath(fsApi.realpathSync(short), canonicalPowerShell)) throw new Error('different file');
-  } catch {
-    throw new Error('A safe CMD/PowerShell launcher path is unavailable because the short path could not be verified as the system PowerShell executable.');
-  }
-  return short;
-}
-
-function buildRunnerCommand({ executable, runnerPath, sessionId, dataDir, ticket, agentId, platform = process.platform, windowsPowerShellPath } = {}) {
-  const bootstrap = "require(Buffer.from(process.argv[1],'base64').toString('utf8')).run(Buffer.from(process.argv[2],'base64').toString('utf8'),Buffer.from(process.argv[3],'base64').toString('utf8'),process.argv[4],Buffer.from(process.argv[5]||'','base64').toString('utf8'))";
-  const args = [executable, '-e', bootstrap, encode(runnerPath), encode(sessionId), encode(dataDir), ticket, encode(agentId || '')];
-
-  if (platform === 'win32') {
-    const script = `${windowsJobGuardPrelude()}; & ${args.map(quotePowerShell).join(' ')}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE`;
-    const encodedScript = Buffer.from(script, 'utf16le').toString('base64');
-    // The absolute system path is either shell-neutral itself or a verified
-    // 8.3 alias. No executable from PATH launches the approved runner.
-    const powershell = windowsPowerShellPath || resolveWindowsPowerShell();
-    if (!isShellNeutralWindowsPath(powershell)) throw new Error('A safe CMD/PowerShell launcher path is unavailable.');
-    return `${powershell} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedScript}`;
-  }
-
-  return args.map(quotePosix).join(' ');
-}
-
-module.exports = { buildRunnerCommand, isShellNeutralWindowsPath, resolveWindowsPowerShell };
-
-},
-"src/dependency-handoff.cjs": function(module, exports, __require) {
-'use strict';
-
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const { canonicalPath, validHandoffMetadata } = __require("src/approval-record.cjs");
-const { approvalTempRoot, systemTempRoot } = __require("src/state.cjs");
-const createdHandoffs = new Set();
-
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
-}
-
-function bindingPayload(binding) {
-  if (!binding || typeof binding !== 'object' || Array.isArray(binding)
-      || typeof binding.sessionId !== 'string' || !binding.sessionId
-      || !/^evt_[0-9a-f-]{36}$/.test(binding.eventId || '')
-      || !/^[a-f0-9]{64}$/.test(binding.ticket || '')
-      || !/^[a-f0-9]{64}$/.test(binding.actionDigest || '')
-      || binding.agentId !== undefined && binding.agentId !== null
-        && (typeof binding.agentId !== 'string' || !binding.agentId.trim() || Buffer.byteLength(binding.agentId, 'utf8') > 4096)
-      || binding.policyDigest !== undefined && binding.policyDigest !== null && !/^[a-f0-9]{64}$/.test(binding.policyDigest)
-      || typeof binding.targetCwd !== 'string' || !path.isAbsolute(binding.targetCwd)
-      || !Array.isArray(binding.argv) || !binding.argv.every(value => typeof value === 'string')
-      || !binding.manager || typeof binding.manager !== 'object' || Array.isArray(binding.manager)) {
-    throw new Error('Invalid one-time handoff binding');
-  }
-  const payload = {
-    version: 1,
-    sessionId: binding.sessionId,
-    eventId: binding.eventId,
-    ticket: binding.ticket,
-    actionDigest: binding.actionDigest,
-    argv: binding.argv,
-    targetCwd: binding.targetCwd,
-    manager: binding.manager
-  };
-  if (binding.agentId) payload.agentId = binding.agentId;
-  if (binding.policyDigest) payload.policyDigest = binding.policyDigest;
-  return Buffer.from(JSON.stringify(canonical(payload)), 'utf8');
-}
-
-function fileIdentity(stat) {
-  if (!stat || !stat.isFile() || typeof stat.nlink !== 'bigint' || stat.nlink !== 1n
-      || typeof stat.ino !== 'bigint' || stat.ino === 0n
-      || typeof stat.dev !== 'bigint' || typeof stat.birthtimeNs !== 'bigint') return null;
-  return { dev: stat.dev.toString(), ino: stat.ino.toString(), birthtimeNs: stat.birthtimeNs.toString() };
-}
-
-function sameIdentity(left, right) {
-  return left && right && left.dev === right.dev && left.ino === right.ino
-    && left.birthtimeNs === right.birthtimeNs;
-}
-
-function statHasIdentity(stat, identity) {
-  return stat && typeof stat.dev === 'bigint' && typeof stat.ino === 'bigint'
-    && typeof stat.birthtimeNs === 'bigint'
-    && stat.dev.toString() === identity.dev && stat.ino.toString() === identity.ino
-    && stat.birthtimeNs.toString() === identity.birthtimeNs;
-}
-
-function validMetadata(handoff) {
-  return validHandoffMetadata(handoff, approvalTempRoot());
-}
-
-function handoffTempRoot() {
-  const parent = systemTempRoot();
-  const candidate = path.join(parent, 'stop-that-shit-handoffs');
-  fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
-  const root = fs.realpathSync(candidate);
-  if (canonicalPath(path.dirname(root)) !== canonicalPath(parent)
-      || path.basename(root) !== 'stop-that-shit-handoffs'
-      || !fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp directory is not canonical');
-  return root;
-}
-
-function cleanExpiredHandoffs(root, now = Date.now()) {
-  const cutoff = now - 60 * 60 * 1000;
-  for (const name of fs.readdirSync(root)) {
-    if (!/^\.sts-dependency-[a-f0-9]{64}\.(?:handoff|claim|discard)$/.test(name)) continue;
-    const file = path.join(root, name);
-    try {
-      const stat = fs.lstatSync(file, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== 1n || Number(stat.mtimeMs) >= cutoff) continue;
-      fs.unlinkSync(file);
-    } catch {}
-  }
-}
-
-function readHandle(fd) {
-  const stat = fs.fstatSync(fd, { bigint: true });
-  if (stat.size > 65536n) throw new Error('One-time handoff contents are oversized');
-  const bytes = Buffer.alloc(Number(stat.size));
-  const bytesRead = fs.readSync(fd, bytes, 0, bytes.length, 0);
-  if (BigInt(bytesRead) !== stat.size) throw new Error('One-time handoff contents changed while reading');
-  return bytes;
-}
-
-function createHandoff(binding) {
-  const bytes = bindingPayload(binding);
-  const tempRoot = handoffTempRoot();
-  cleanExpiredHandoffs(tempRoot);
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const file = path.join(tempRoot, `.sts-dependency-${crypto.randomBytes(32).toString('hex')}.handoff`);
-    let fd;
-    try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(fd, bytes);
-      fs.fsyncSync(fd);
-      const opened = fs.fstatSync(fd, { bigint: true });
-      const named = fs.lstatSync(file, { bigint: true });
-      const identity = fileIdentity(opened);
-      if (!identity || !sameIdentity(identity, fileIdentity(named))) throw new Error('One-time handoff file identity is unavailable');
-      const handoff = { version: 1, path: file, tempRoot, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), identity };
-      createdHandoffs.add(file);
-      return handoff;
-    } catch (error) {
-      if (error.code === 'EEXIST') continue;
-      try { fs.unlinkSync(file); } catch {}
-      throw error;
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
-    }
-  }
-  throw new Error('Could not allocate a unique one-time handoff file');
-}
-
-function handoffAvailable(handoff, binding) {
-  if (!validMetadata(handoff)) return false;
-  let fd;
-  try {
-    if (canonicalPath(handoffTempRoot()) !== canonicalPath(handoff.tempRoot)) return false;
-    const expected = bindingPayload(binding);
-    if (crypto.createHash('sha256').update(expected).digest('hex') !== handoff.sha256) return false;
-    fd = fs.openSync(handoff.path, 'r');
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (!sameIdentity(fileIdentity(stat), handoff.identity)) return false;
-    const named = fs.lstatSync(handoff.path, { bigint: true });
-    return !named.isSymbolicLink() && sameIdentity(fileIdentity(named), handoff.identity)
-      && readHandle(fd).equals(expected);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-function consumeHandoff(handoff, binding) {
-  if (!validMetadata(handoff) || canonicalPath(handoffTempRoot()) !== canonicalPath(handoff.tempRoot)) {
-    throw new Error('One-time handoff is unavailable or invalid');
-  }
-  const expected = bindingPayload(binding);
-  if (crypto.createHash('sha256').update(expected).digest('hex') !== handoff.sha256) {
-    throw new Error('One-time handoff binding digest mismatch');
-  }
-  let fd;
-  let claimedPath;
-  try {
-    const named = fs.lstatSync(handoff.path, { bigint: true });
-    if (named.isSymbolicLink() || !sameIdentity(fileIdentity(named), handoff.identity)) throw new Error('One-time handoff path identity changed');
-    // rename is the atomic winner election. Only its winner opens the claimed
-    // path, so losing contenders do not keep delete-pending handles on Windows.
-    claimedPath = path.join(handoff.tempRoot, `.sts-dependency-${crypto.randomBytes(32).toString('hex')}.claim`);
-    fs.renameSync(handoff.path, claimedPath);
-    const claimed = fs.lstatSync(claimedPath, { bigint: true });
-    if (claimed.isSymbolicLink() || !sameIdentity(fileIdentity(claimed), handoff.identity)) {
-      throw new Error('Claimed handoff path identity changed');
-    }
-    fd = fs.openSync(claimedPath, 'r');
-    const opened = fs.fstatSync(fd, { bigint: true });
-    if (!sameIdentity(fileIdentity(opened), handoff.identity)) throw new Error('Claimed handoff identity changed');
-    const bytes = readHandle(fd);
-    if (!bytes.equals(expected) || crypto.createHash('sha256').update(bytes).digest('hex') !== handoff.sha256) {
-      throw new Error('One-time handoff contents changed');
-    }
-    try {
-      fs.lstatSync(handoff.path);
-      throw new Error('One-time handoff source path was replaced during claim');
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    fs.unlinkSync(claimedPath);
-    const after = fs.fstatSync(fd, { bigint: true });
-    if (!statHasIdentity(after, handoff.identity) || after.nlink !== 0n) {
-      throw new Error('One-time handoff was not atomically unlinked');
-    }
-    fs.closeSync(fd);
-    fd = undefined;
-    for (const file of [handoff.path, claimedPath]) try {
-      fs.lstatSync(file);
-      throw new Error('One-time handoff path was replaced during consumption');
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    createdHandoffs.delete(handoff.path);
-    return true;
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('One-time handoff is already consumed or unavailable');
-    throw error;
-  } finally {
-    if (claimedPath) {
-      try {
-        const stat = fs.lstatSync(claimedPath, { bigint: true });
-        if (!stat.isSymbolicLink() && statHasIdentity(stat, handoff.identity)) fs.unlinkSync(claimedPath);
-      } catch {}
-    }
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-function discardHandoff(handoff) {
-  if (!validMetadata(handoff)) return false;
-  let fd;
-  let claimedPath;
-  try {
-    fd = fs.openSync(handoff.path, 'r');
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (!sameIdentity(fileIdentity(stat), handoff.identity)) return false;
-    const bytes = readHandle(fd);
-    if (crypto.createHash('sha256').update(bytes).digest('hex') !== handoff.sha256) return false;
-    claimedPath = path.join(handoff.tempRoot, `.sts-dependency-${crypto.randomBytes(32).toString('hex')}.discard`);
-    fs.renameSync(handoff.path, claimedPath);
-    const moved = fs.lstatSync(claimedPath, { bigint: true });
-    if (moved.isSymbolicLink() || !sameIdentity(fileIdentity(moved), handoff.identity)) return false;
-    fs.unlinkSync(claimedPath);
-    const discarded = fs.fstatSync(fd, { bigint: true }).nlink === 0n;
-    if (discarded) createdHandoffs.delete(handoff.path);
-    return discarded;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined && claimedPath) {
-      try {
-        const stat = fs.lstatSync(claimedPath, { bigint: true });
-        if (!stat.isSymbolicLink() && statHasIdentity(stat, handoff.identity)) fs.unlinkSync(claimedPath);
-      } catch {}
-    }
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-function bindingForRecord(sessionId, record, ticket = record?.ticket) {
-  if (!record || typeof record !== 'object') throw new Error('Approval record is unavailable');
-  return { sessionId, agentId: record.scopeAgentId || null, policyDigest: record.policyDigest || null,
-    eventId: record.eventId, ticket, actionDigest: record.digest,
-    argv: record.argv, targetCwd: record.targetCwd, manager: record.manager };
-}
-
-function cleanupCreatedHandoffs() {
-  for (const file of createdHandoffs) {
-    try {
-      const stat = fs.lstatSync(file, { bigint: true });
-      if (!stat.isSymbolicLink() && stat.isFile()) fs.unlinkSync(file);
-    } catch {}
-  }
-  createdHandoffs.clear();
-}
-
-module.exports = { bindingForRecord, createHandoff, consumeHandoff, discardHandoff, handoffAvailable,
-  validMetadata, cleanupCreatedHandoffs };
-
-},
-"src/dependency-runner.cjs": function(module, exports, __require) {
-'use strict';
-
-const fs = require('node:fs');
-const { spawn } = require('node:child_process');
-const { withCoordinationLock } = __require("src/state.cjs");
-const { live, proposalStillAllowed } = __require("src/action-approval.cjs");
-const { bindingForRecord, consumeHandoff } = __require("src/dependency-handoff.cjs");
-const { unchanged } = __require("src/dependency-manager.cjs");
-const { decide } = __require("src/decision.cjs");
-const { inspectDelegation } = __require("src/delegation-state.cjs");
-const scopedState = __require("src/scoped-state.cjs");
-
-function claim(sessionId, dataDir, ticket, agentId = '') {
-  return withCoordinationLock(sessionId, dataDir, () => {
-    const state = scopedState.read({ sessionId, agent: agentId ? { agentId } : null }, { dataDir });
-    if (!state.scope.available) throw new Error('Child-scoped approval is unavailable');
-    if (agentId && state.storageError) throw new Error('Approval policy state is unavailable');
-    const { contract } = state;
-    const record = state.actionApproval;
-    if (state.storageError || !live(record) || record.status !== 'issued' || record.ticket !== ticket
-        || (agentId ? record.scopeAgentId !== agentId : record.scopeAgentId !== undefined)
-        || contract.mode !== 'change' || contract.level !== 'guard'
-        || contract.dependencyPolicy !== 'ask'
-        || !proposalStillAllowed(record, contract, state)) throw new Error('Approval is unavailable or expired');
-    if (!record.requestedCwd || !record.targetCwd || fs.realpathSync(record.requestedCwd) !== record.targetCwd
-        || fs.realpathSync(record.targetCwd) !== record.targetCwd || !fs.statSync(record.targetCwd).isDirectory()) throw new Error('Approved directory changed');
-    if (!unchanged(record.manager.entry)
-        || record.manager.kind === 'native' && (!record.manager.launchPath || fs.realpathSync(record.manager.launchPath) !== record.manager.entry.path)
-        || record.manager.kind === 'node' && !unchanged(record.manager.executable)) throw new Error('Approved package manager changed');
-    if (!record.approvedAction || typeof record.approvedAction !== 'object') throw new Error('Approved action facts unavailable');
-    const action = { ...record.approvedAction, cwd: record.targetCwd, dependencyIntent: false };
-    const decision = decide({ contract, action, delegation: inspectDelegation(state.delegation), state });
-    if (decision.outcome !== 'allow') throw new Error(`Approved operation no longer satisfies current policy: ${decision.reasonCode}`);
-    consumeHandoff(record.handoff, bindingForRecord(sessionId, record, ticket));
-    return { cwd: record.targetCwd, manager: record.manager, args: record.argv.slice(1) };
-  });
-}
-
-function main(sessionId, dataDir, ticket, agentId = '') {
-  if (!sessionId || !dataDir || !/^[a-f0-9]{64}$/.test(ticket || '')) throw new Error('Invalid approval ticket');
-  if (agentId && (typeof agentId !== 'string' || !agentId.trim() || Buffer.byteLength(agentId, 'utf8') > 4096)) {
-    throw new Error('Invalid approval scope');
-  }
-  const operation = claim(sessionId, dataDir, ticket, agentId);
-  const executable = operation.manager.kind === 'node' ? operation.manager.executable.path : operation.manager.launchPath;
-  const args = operation.manager.kind === 'node' ? [operation.manager.entry.path, ...operation.args] : operation.args;
-  const child = spawn(executable, args, { cwd: operation.cwd, shell: false, stdio: 'inherit' });
-  const forwardInterrupt = () => child.kill('SIGINT');
-  const forwardTermination = () => child.kill('SIGTERM');
-  process.on('SIGINT', forwardInterrupt);
-  process.on('SIGTERM', forwardTermination);
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      process.off('SIGINT', forwardInterrupt);
-      process.off('SIGTERM', forwardTermination);
-    };
-    child.once('error', error => { cleanup(); reject(error); });
-    child.once('exit', (status, signal) => {
-      cleanup();
-      resolve(Number.isInteger(status) ? status : signal === 'SIGINT' ? 130 : 1);
-    });
-  });
-}
-
-async function run(sessionId, dataDir, ticket, agentId = '') {
-  try { process.exitCode = await main(sessionId, dataDir, ticket, agentId); }
-  catch (error) { process.stderr.write(`Stop That Shit: controlled dependency operation failed: ${error.message}\n`); process.exitCode = 1; }
-}
-
-if (require.main === module) run(...process.argv.slice(2));
-module.exports = { run };
-
-},
-"src/adapters/hermes-tool-classifier.cjs": function(module, exports, __require) {
-'use strict';
-
-const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-
-const nodePath = require('node:path');
-const { analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
-const { detectDependencyIntent: detectCodexDependencyIntent } = __require("src/adapters/codex-tool-classifier.cjs");
-const { detectHashIntent: detectToolHashIntent } = __require("src/hash-intent.cjs");
-
-const READ_TOOLS = new Set([
-  'read_file',
-  'search_files',
-  'web_search',
-  'web_extract',
-  'vision_analyze'
-]);
-const WRITE_TOOLS = new Set(['write_file', 'patch']);
-const DELEGATE_TOOLS = new Set(['delegate_task']);
-const CONTROL_TOOLS = new Set(['clarify', 'todo']);
-const DELEGATE_CONTROL_ACTIONS = new Set(['list', 'steer', 'stop']);
-
-function isHermesDelegationControl(toolName, toolInput) {
-  const action = toolInput && typeof toolInput === 'object' ? toolInput.action : null;
-  return toolName === 'delegate_task'
-    && DELEGATE_CONTROL_ACTIONS.has(String(action || '').toLowerCase());
-}
-
-function countHermesDelegation(toolName, toolInput) {
-  if (toolName !== 'delegate_task' || isHermesDelegationControl(toolName, toolInput)) return 0;
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  let tasks = input.tasks;
-  // Match Hermes' task-list normalization: recover only JSON arrays; an empty
-  // array falls back to goal. Invalid strings are rejected before any spawn.
-  if (typeof tasks === 'string') {
-    try { tasks = JSON.parse(tasks); } catch { return 0; }
-    if (!Array.isArray(tasks)) return 0;
-  }
-  if (Array.isArray(tasks) && tasks.length) return tasks.length;
-  if (typeof input.goal === 'string' && input.goal.trim()) return 1;
-  return 0;
-}
-
-function classifyHermesTool(toolName, toolInput) {
-  const name = String(toolName || '');
-  if (READ_TOOLS.has(name)) return 'read';
-  if (WRITE_TOOLS.has(name)) return 'write';
-  if (isHermesDelegationControl(name, toolInput)) return 'control';
-  if (DELEGATE_TOOLS.has(name)) return 'delegate';
-  if (CONTROL_TOOLS.has(name)) return 'control';
-  if (name === 'terminal') return classifyShell(toolInput && toolInput.command);
-  return 'unknown';
-}
-
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
-}
-
-function normalizePath(value, cwd) {
-  const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
-  if (!raw) return '';
-
-  const base = String(cwd || '');
-  if (isWindowsAbsolute(raw)) {
-    const relative = isWindowsAbsolute(base) ? nodePath.win32.relative(base, raw) : raw;
-    return relative.replace(/\\/g, '/').replace(/^\.\//, '');
-  }
-
-  let normalized = raw.replace(/\\/g, '/');
-  if (base && nodePath.posix.isAbsolute(normalized)) {
-    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
-  }
-  return normalized.replace(/^\.\//, '');
-}
-
-function extractAffectedPaths(toolName, toolInput, cwd) {
-  const name = String(toolName || '');
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-
-  if (name === 'write_file') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (name !== 'patch') return [];
-
-  const mode = input.mode || 'replace';
-  if (mode === 'replace') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (mode !== 'patch') return [];
-
-  const paths = [];
-  for (const line of String(input.patch || '').split(/\r?\n/)) {
-    const file = /^\*\*\*\s*(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
-    if (file) {
-      paths.push(normalizePath(file[1], cwd));
-      continue;
-    }
-    const move = /^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$/.exec(line);
-    if (move) paths.push(normalizePath(move[1], cwd), normalizePath(move[2], cwd));
-  }
-  return [...new Set(paths.filter(Boolean))];
-}
-
-function codexIntentInput(toolName, toolInput) {
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
-  return { path: input.path, content: input.new_string };
-}
-
-function codexToolName(toolName, toolInput) {
-  if (toolName === 'terminal') return 'exec_command';
-  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
-  if (toolName === 'write_file') return 'Write';
-  return String(toolName || '');
-}
-
-function detectDependencyIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
-  const name = codexToolName(toolName, toolInput);
-  const input = codexIntentInput(toolName, toolInput);
-  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
-  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
-  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
-  return detectCodexDependencyIntent(name, input);
-}
-
-function detectHashIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
-  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
-}
-
-function analyzeHermesTool(toolName, toolInput, cwd) {
-  const analysis = toolName === 'terminal'
-    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
-    : {
-      mutability: classifyHermesTool(toolName, toolInput),
-      hashIntent: detectHashIntent(toolName, toolInput),
-      dependencyIntent: detectDependencyIntent(toolName, toolInput)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
-}
-
-module.exports = {
-  analyzeHermesTool,
-  classifyHermesTool,
-  countHermesDelegation,
-  extractAffectedPaths,
-  detectDependencyIntent,
-  detectHashIntent,
-  isHermesDelegationControl
-};
-
-},
-"src/manifest-dependencies.cjs": function(module, exports, __require) {
-'use strict';
-
-const MANIFEST = /(?:^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|Cargo\.toml|go\.mod|composer\.json|Gemfile)$/i;
-const FIELD = /["']?(?:dependencies|devDependencies|optionalDependencies|peerDependencies|require|require-dev)["']?\s*[:=]/i;
-const REQUIREMENT = /^\s*[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[^\]\r\n]+\])?\s*(?:(?:===|==|~=|!=|<=|>=|<|>|@)\s*\S+)?(?:\s*;.*)?\s*$/;
-
-function sectionKey(section) {
-  // Bare TOML keys may also be quoted or padded around their separators.
-  return section.trim().replace(/(^|\.)\s*(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*(?=\.|$)/g,
-    (_, dot, bare, double, single) => dot + (bare ?? double ?? single));
-}
-
-function dependencySection(filePath, section) {
-  const file = String(filePath || '').replace(/\\/g, '/').split('/').pop().toLowerCase();
-  return file === 'cargo.toml'
-    ? /(?:^|\.)(?:dependencies|dev-dependencies|build-dependencies)(?:\.|$)/.test(section)
-    : file === 'pyproject.toml' && /(?:^|\.)(?:dependencies|dev-dependencies|optional-dependencies)(?:\.|$)/.test(section);
-}
-
-function jsonDeclarations(filePath, content, fragment) {
-  if (!/(?:^|\/)(?:package|composer)\.json$/i.test(String(filePath || '').replace(/\\/g, '/'))) return null;
-  let manifest;
-  try { manifest = JSON.parse(String(content)); } catch { return null; }
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
-  const fields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'require', 'require-dev'];
-  // Native edits can supply only a dependency map, without its enclosing field.
-  // Keep the existing version hints, comparing entries so removals can continue.
-  if (fragment && !fields.some(field => Object.hasOwn(manifest, field))) {
-    return Object.entries(manifest)
-      .filter(([, version]) => typeof version === 'string' && /(?:==|>=|~=|\^\d)/.test(version))
-      .map(entry => JSON.stringify(entry));
-  }
-  const declarations = [];
-  for (const field of fields) {
-    const entries = manifest[field];
-    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue;
-    for (const [name, version] of Object.entries(entries)) declarations.push(JSON.stringify([field, name, version]));
-  }
-  return declarations;
-}
-
-function fragmentHeader(content) {
-  const lines = String(content || '').split(/\r?\n/).map(line => line.trim())
-    .filter(line => line && !line.startsWith('#'));
-  const header = lines.length === 1 ? /^\[([^\]]+)\](?:\s*#.*)?$/.exec(lines[0]) : null;
-  return header ? sectionKey(header[1]) : null;
-}
-
-// Resolve declaration roles before comparing old and new fragments. A line
-// moved out of metadata becomes a dependency even when its text stays the same.
-// These are syntax hints from the supplied tool input, not a full manifest diff.
-function dependencyLines(filePath, content, fragment = false) {
-  const match = MANIFEST.exec(String(filePath || '').replace(/\\/g, '/'));
-  if (!match) return [];
-  const json = jsonDeclarations(filePath, content, fragment);
-  if (json) return json;
-  const file = match[1].toLowerCase();
-  let section = '';
-  let dependencyBlock = false;
-  const declarations = [];
-  for (const text of String(content || '').split(/\r?\n/)) {
-    const line = text.trim();
-    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-    const header = /^\[([^\]]+)\]/.exec(line);
-    if (header) section = sectionKey(header[1]);
-    let declaration = false;
-    if (file.startsWith('requirements')) {
-      declaration = REQUIREMENT.test(line.replace(/\s+#.*$/, ''));
-    } else if (file === 'cargo.toml') {
-      declaration = dependencySection(filePath, section)
-        && /^[\w-]+\s*=\s*(?:["']|\{)/.test(line);
-    } else if (file === 'go.mod') {
-      declaration = /^(?:require\s+)?[A-Za-z0-9_.\/-]+\s+v\d/.test(line);
-    } else if (file === 'gemfile') {
-      declaration = /^gem\s+["']/.test(line);
-    } else {
-      const field = FIELD.test(line);
-      declaration = field || (dependencyBlock && /^["'][^"']+["']/.test(line));
-      if (file === 'pyproject.toml') {
-        declaration ||= dependencySection(filePath, section)
-          && /^[\w"'-]+\s*=/.test(line);
-      }
-      if (field) dependencyBlock = /[\[{]/.test(line) && !/[\]}]\s*,?\s*$/.test(line);
-      else if (/^[\]}]/.test(line) || header) dependencyBlock = false;
-    }
-    // Preserve version hints for native fragments that omit their section.
-    if (fragment && !section && /(?:==|>=|~=|\^\d)/.test(line)) declaration = true;
-    if (declaration) declarations.push(JSON.stringify([section, line.replace(/,\s*$/, '')]));
-  }
-  return declarations;
-}
-
-function manifestDependencyIntent(filePath, content) {
-  return dependencyLines(filePath, content).length > 0;
-}
-
-function manifestEditDependencyIntent(filePath, oldText, newText, oldPath = filePath) {
-  // A header-only edit can reclassify entries outside the supplied fragment.
-  // Merely appending an empty table, or moving dependencies back to metadata,
-  // does not introduce a dependency declaration.
-  const oldHeader = fragmentHeader(oldText);
-  const newHeader = fragmentHeader(newText);
-  if (oldHeader && newHeader && (oldHeader !== newHeader || !dependencySection(oldPath, oldHeader))
-      && dependencySection(filePath, newHeader)) return true;
-  const remaining = new Map();
-  for (const key of dependencyLines(oldPath, oldText, true)) {
-    remaining.set(key, (remaining.get(key) || 0) + 1);
-  }
-  for (const key of dependencyLines(filePath, newText, true)) {
-    const count = remaining.get(key) || 0;
-    if (!count) return true;
-    remaining.set(key, count - 1);
-  }
-  return false;
-}
-
-function patchDependencyIntent(patch) {
-  let filePath = '';
-  let oldPath = '';
-  let before = [];
-  let after = [];
-  const addedDependency = () => manifestEditDependencyIntent(filePath, before.join('\n'), after.join('\n'), oldPath);
-  for (const line of String(patch || '').split(/\r?\n/)) {
-    const move = /^\*\*\*\s*Move to:\s*(.+?)\s*$/.exec(line);
-    if (move) {
-      filePath = move[1];
-      continue;
-    }
-    const header = /^\*\*\*\s*(?:Add|Update)\s+File:\s*(.+?)\s*$/.exec(line);
-    if (header || /^\*\*\*/.test(line)) {
-      if (addedDependency()) return true;
-      filePath = header ? header[1] : '';
-      oldPath = filePath;
-      before = []; after = [];
-    } else if (line.startsWith('@@')) {
-      // Separate hunks have no guaranteed intervening section context.
-      if (addedDependency()) return true;
-      before = []; after = [];
-      if (line.slice(2).trim()) { before.push(line.slice(2).trim()); after.push(line.slice(2).trim()); }
-    } else {
-      if (/^[- ]/.test(line)) before.push(line.slice(1));
-      if (/^[+ ]/.test(line)) after.push(line.slice(1));
-    }
-  }
-  return addedDependency();
-}
-
-module.exports = { manifestDependencyIntent, manifestEditDependencyIntent, patchDependencyIntent };
 
 },
 "src/adapters/codex-tool-classifier.cjs": function(module, exports, __require) {
