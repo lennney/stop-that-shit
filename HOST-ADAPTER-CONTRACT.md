@@ -700,8 +700,18 @@ store the reason code, not command text or argument values.
 | Hermes surface | Status | Evidence and boundary |
 | --- | --- | --- |
 | Hermes CLI + native Plugin | Supported and tested offline | Real Hermes envelopes, adapter/controller cases, lifecycle entrypoint tests, and parallel active-reservation tests. |
+| Hermes Telegram via Gateway 0.23.5 | First-line directives, tested offline | Synthetic Telegram updates, native admission and tool dispatch. Delivery over Telegram is unverified. |
 | Hermes Gateway | Reload after lifecycle changes | Run `hermes gateway restart` after enabling, disabling, updating, rolling back, or reinstalling the plugin; it is not required on every use. |
 | cron, Kanban worker, ACP, Desktop, or paths bypassing the standard tool dispatcher | Not supported or declared | No adapter contract or matching test exists for these surfaces. |
+
+Telegram can lose native formatting information when Hermes queues a message.
+The plugin checks the original text and entities in `pre_gateway_dispatch`,
+matches the same text and route after authorization in `post_gateway_admission`,
+then consumes the match once in `pre_llm_call`. It checks the actual event,
+update, sender, session and thread against the Gateway's task-local bindings.
+This depends on Hermes 0.23.5's private `_SESSION_TURN_EVENT`. A missing or
+inconsistent binding leaves permissions unchanged. Sender labels, quoted
+replies, channel history and other model-facing additions stay out of parsing.
 
 Host-specific event names, tool classification, paths, and response JSON belong
 inside the Adapter. Model identity is evaluation metadata, not a new Adapter.

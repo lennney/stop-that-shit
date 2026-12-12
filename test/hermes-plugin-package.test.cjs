@@ -239,6 +239,15 @@ print('behavior-ok')
   assert.equal(result.stdout.trim(), 'behavior-ok');
 });
 
+test('Hermes Telegram binds commands to one admitted original message, never to the rendered prompt (#154)', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-telegram-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = spawnSync(pythonCommand, ['-B', path.join(__dirname, 'fixtures', 'hermes-telegram.py')], {
+    encoding: 'utf8', env: pythonPluginEnv({ HERMES_HOME: home }), timeout: 20000
+  });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+});
+
 test('packaged Hermes CLI binds switches and history to main user turns, including repeated delivery', t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-cli-turn-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -261,7 +270,10 @@ assert state()['contract']['taskId'] == first
 assert 'Started a new task' in prompt('new review', 'second')['context']
 second = state()['contract']['taskId']
 assert second != first
-for args in [dict(platform='subagent'), dict(platform='telegram'), dict(platform='kanban'),
+# A rendered Gateway prompt with no bound source must never reach the parser.
+for text in ['new change', 'change', 'timeline']:
+    assert prompt(text, platform='telegram') is None
+for args in [dict(platform='subagent'), dict(platform='kanban'),
              dict(parent_session_id='another'), dict(synthetic=True), dict(turn='')]:
     assert 'Only an identified' in prompt('new change', **args)['context']
     assert prompt('timeline', **args) is None
