@@ -27,9 +27,12 @@ OMP Extension         ----> OMP Adapter ----------/           |
 ```
 
 - `src/decision.cjs` contains host-independent decisions.
-- `src/contracts.cjs` owns contract values, defaults, legacy budget conversion,
-  and prompt parsing. Saved-state loading reuses its contract normalization.
-- `src/controller.cjs` stores the current contract and applies decisions.
+- `src/contracts.cjs` owns contract defaults, legacy budget conversion, directive
+  parsing and child restrictions. Saved-state loading reuses its normalization.
+- `src/control-format.cjs` recognizes runtime commands and formats context,
+  decisions and query replies without reading or writing session data.
+- `src/controller.cjs` routes host events, coordinates state updates and runs
+  runtime queries.
 - `src/shell-analysis.cjs` owns the shared static shell analysis: mutability,
   hash intent, dependency intent, and analysis reason codes. Host classifiers
   reuse it without translating shell calls into Codex tool names. Legacy shell

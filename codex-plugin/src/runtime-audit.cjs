@@ -5,15 +5,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const packageJson = require('../package.json');
 const { PROTOCOL_VERSION, isShellAnalysisReason } = require('./control-protocol.cjs');
+const { controlState, defaultContract } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 const { readAnnotations } = require('./runtime-annotations.cjs');
 const { appendJsonl, scanJsonl, runtimeRoot } = require('./runtime-storage.cjs');
 const { sessionKey } = require('./state.cjs');
 
-function controlState(contract) {
-  if (contract.level === 'off') return 'off';
-  return contract.level === 'watch' ? 'observing' : 'armed';
-}
+const defaults = defaultContract();
 
 function eventPath(sessionId, options) {
   return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
@@ -74,13 +72,13 @@ function recordDecision(facts, options = {}) {
     },
     ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
     contract: {
-      mode: String(contract.mode || 'unconfirmed'),
-      level: String(contract.level || 'watch'),
-      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : Number.MAX_SAFE_INTEGER,
+      mode: String(contract.mode || defaults.mode),
+      level: String(contract.level || defaults.level),
+      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : defaults.agentBudget,
       reservedUpperBound: activity.reservedUpperBound,
       countUnproven: activity.unresolvedReasons.length > 0,
-      hashPolicy: String(contract.hashPolicy || 'deny'),
-      dependencyPolicy: String(contract.dependencyPolicy || 'ask'),
+      hashPolicy: String(contract.hashPolicy || defaults.hashPolicy),
+      dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
       allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
     },
     ...(facts.approval ? { approval: facts.approval } : {}),
