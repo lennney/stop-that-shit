@@ -170,18 +170,20 @@ function correctionProse(prompt) {
 function naturalCorrection(prompt, previous) {
   const text = correctionProse(prompt);
 
-  if (/^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i.test(text)) {
+  // A mail reply constraint is local to the reply. Keep independent user
+  // restrictions, including a standalone stop line next to the preamble.
+  const taskText = text.replace(
+    /\bwhen you (?:answer|reply to) (?:[\w-]+[ \t]+)?(?:mail|messages?),[ \t]+answer only what (?:it asks|they ask)\b/gi, ' '
+  );
+  const hasMailRule = taskText !== text;
+  const stop = /^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i;
+  if (stop.test(text) || (hasMailRule && text.split('\n').some(line => stop.test(line.trim())))) {
     return { mode: 'answer', source: 'explicit-stop' };
   }
   if (/\breview only\b|\b(?:do not|don't) (?:edit|change|fix) (?:anything|the (?:repo|repository|files?|code))\b/i.test(text)
       || /(?:^|[\n，,。.!！；;])[ \t]*(?:(?:请你|你|请|注意[：:]?|这次|本次|现在|接下来|先)[ \t]*)*(?:只审查|只看不改|不要修改(?:任何|代码|文件))/u.test(text)) {
     return { mode: 'review', source: 'natural-explicit' };
   }
-  // A reply constraint in a conditional mail instruction limits the content
-  // of that reply. Keep looking for an independent task-level instruction.
-  const taskText = text.replace(
-    /\bwhen you (?:answer|reply to) (?:[\w-]+[ \t]+)?(?:mail|messages?),[ \t]+answer only what (?:it asks|they ask)\b/gi, ' '
-  );
   if (/\banswer only\b|只回答/i.test(taskText)) {
     return { mode: 'answer', source: 'natural-explicit' };
   }
@@ -195,7 +197,7 @@ function naturalCorrection(prompt, previous) {
   const wasNonMutating = ['answer', 'review', 'monitor'].includes(previous.mode);
   const explicitChange = /^(?:please\s+)?(?:fix|implement|change|apply|patch)\b|^(?:请)?(?:修复|修改|实现|应用补丁)|^把.+(?:修复|修改|改掉)/i.test(text);
   // Ignoring a mail rule must not make a worker preamble grant write access.
-  if (wasNonMutating && explicitChange && taskText === text) {
+  if (wasNonMutating && explicitChange && !hasMailRule) {
     return { mode: 'change', source: 'natural-explicit' };
   }
 

@@ -21,6 +21,14 @@ test('an instruction about how to answer mail does not change the whole task (#1
   assert.equal(parseContractPrompt(rule + '\nMonitor only.', previous).contract.mode, 'monitor');
   assert.equal(parseContractPrompt(rule + '\n不要修改文件。', previous).contract.mode, 'review');
   assert.equal(parseContractPrompt('Stop.', previous).contract.mode, 'answer');
+  for (const stop of ['Stop.', 'Stop now!', '停止。', '停下来！']) {
+    for (const text of [rule + '\n' + stop, stop + '\n' + rule]) {
+      assert.equal(parseContractPrompt(text, previous).contract.source, 'explicit-stop');
+    }
+  }
+  for (const line of ['> Stop.', '    Stop.', '"停止。"', 'Stop the old worker.', '`Stop.`']) {
+    assert.deepEqual(parseContractPrompt(rule + '\n' + line, previous).contract, previous);
+  }
   const review = parseContractPrompt('$stop-that-shit review', previous).contract;
   assert.deepEqual(parseContractPrompt(rule, review).contract, review);
   assert.deepEqual(parseContractPrompt('Implement the job. ' + rule, review).contract, review);

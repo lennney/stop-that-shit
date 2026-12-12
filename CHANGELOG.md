@@ -14,8 +14,8 @@
 
 - Codex and Claude Code command hooks can now return after receiving a
   complete JSON event even when the host keeps its input pipe open (#165).
-- A conditional instruction about how to answer agent mail preserves the
-  task's permissions. A separate request to answer only still applies (#164).
+- An instruction about how to answer agent mail no longer puts the whole
+  task in answer mode. Separate stop and read-only requests still apply (#164).
 - On Hermes Gateway 0.23.5, verify Telegram group and topic directives
   against the admitted message. Ignore commands in quoted history, forwards
   and code examples. Telegram events without a verifiable source leave the
