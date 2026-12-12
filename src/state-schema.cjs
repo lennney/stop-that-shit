@@ -127,6 +127,11 @@ function normalizeState(parsed, facts) {
   const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.delegationByAgent ? {
+      delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)
+        .map(([key, value]) => [key, normalizeDelegation(value)])),
+      delegationPartitionCount: source.delegationPartitionCount
+    } : {}),
     ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
@@ -176,6 +181,18 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
+// The count guards against a dropped ledger or a missing map. It is never
+// used as capacity. Earlier roots have neither field until a successful reset.
+function validPartitions(state) {
+  const { delegationByAgent, delegationPartitionCount } = state;
+  if (delegationByAgent === undefined && delegationPartitionCount === undefined) return true;
+  return state.schemaVersion === TASK_VERSION && delegationByAgent
+    && typeof delegationByAgent === 'object' && !Array.isArray(delegationByAgent)
+    && Object.keys(delegationByAgent).length === delegationPartitionCount
+    && Object.entries(delegationByAgent).every(([key, ledger]) =>
+      /^[0-9a-f]{24}$/.test(key) && validStoredDelegation(ledger));
+}
+
 function validPromptReceipts(receipts) {
   return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
     && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
@@ -193,6 +210,7 @@ function decodeState(parsed, facts = {}) {
         || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
+      || !validPartitions(parsed)
       || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');

@@ -89,19 +89,20 @@ function children(sessionId, dataDir) {
   const directory = path.dirname(childStatePath(sessionId, 'unused', dataDir));
   let names;
   try {
-    names = fs.readdirSync(directory).filter(name => name.endsWith('.json')).sort();
+    names = fs.readdirSync(directory).filter(name => /^[0-9a-f]{24}\.json$/.test(name));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     names = [];
   }
-  const parentContract = readState(sessionId, dataDir).contract;
+  const parent = readState(sessionId, dataDir);
+  const keys = new Set(names.map(name => name.slice(0, -'.json'.length)));
+  for (const key of Object.keys(parent.delegationByAgent || {})) keys.add(key);
   return {
     schemaVersion: 1,
     sessionKey: sessionKey(sessionId),
-    children: names.map((name) => {
-      const agentKey = name.slice(0, -'.json'.length);
-      const state = readState(sessionId, dataDir, { agentKey });
-      const contract = narrowContract(parentContract, state.contract);
+    children: [...keys].sort().map(agentKey => {
+      const state = readState(sessionId, dataDir, { agentKey }, parent);
+      const contract = narrowContract(parent.contract, state.contract);
       return {
         agentKey,
         mode: contract.mode,
