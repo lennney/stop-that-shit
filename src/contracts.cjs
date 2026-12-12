@@ -31,15 +31,28 @@ function directiveHead(prompt, matchEnd) {
   return tail.slice(0, end).trim();
 }
 
-function parseDirective(prompt) {
+function directiveTokens(prompt) {
   // A directive starts the first non-empty line, outside quoted/code content.
   // Four spaces or a tab denote an indented code example, not an invocation.
   const mention = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit(?=$|[\s,:])/i.exec(prompt);
   if (!mention) return null;
 
   const head = directiveHead(prompt, mention.index + mention[0].length);
-  const tokens = head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+  return head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+}
+
+function requestsTaskSwitch(prompt) {
+  return directiveTokens(prompt)?.[0]?.toLowerCase() === 'new';
+}
+
+function parseDirective(prompt) {
+  const tokens = directiveTokens(prompt);
+  if (!tokens) return null;
   const parsed = { mentioned: true, error: null, warning: null };
+  if (tokens[0]?.toLowerCase() === 'new') {
+    parsed.newTask = true;
+    tokens.shift();
+  }
 
   function setField(field, value, token) {
     if (Object.hasOwn(parsed, field) && JSON.stringify(parsed[field]) !== JSON.stringify(value)) {
@@ -110,6 +123,9 @@ function parseDirective(prompt) {
     };
   }
 
+  if (parsed.newTask && !parsed.mode && !parsed.error) {
+    parsed.error = { code: 'NEW_TASK_MODE_REQUIRED', message: 'Choose a task mode, for example $stop-that-shit new review.' };
+  }
   return parsed;
 }
 
@@ -298,8 +314,8 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   const text = String(prompt || '');
   const directive = parseDirective(text);
   const correction = naturalCorrection(text, previous);
-  const next = { ...previous };
-  let changed = false;
+  const next = directive?.newTask ? defaultContract() : { ...previous };
+  let changed = Boolean(directive?.newTask);
 
   if (directive) {
     if (directive.error) {
@@ -363,6 +379,7 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   return {
     contract: next,
     changed,
+    ...(directive?.newTask ? { newTask: true } : {}),
     directive: Boolean(directive),
     correction: Boolean(correction),
     warning: directive ? directive.warning : unarmedDirectiveWarning(text),
@@ -383,5 +400,6 @@ module.exports = {
   widensFileBoundary,
   narrowContract,
   normalizeContract,
+  requestsTaskSwitch,
   parseContractPrompt
 };

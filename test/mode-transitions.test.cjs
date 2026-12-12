@@ -135,10 +135,12 @@ test('mode audit failure reports warning while persisting the contract', t => {
 test('mode audit retains supported host family names', t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-host-audit-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const { recordModeChange } = require('../src/runtime-audit.cjs');
+  const { contractTransition, recordTransition } = require('../src/runtime-audit.cjs');
+  const previous = require('../src/contracts.cjs').defaultContract();
+  const fact = contractTransition(previous, { ...previous, mode: 'change', source: 'directive' });
   const { sessionKey } = require('../src/state.cjs');
   for (const family of ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent']) {
-    recordModeChange({ sessionId: family, host: { family } }, 'unconfirmed', { mode: 'change', source: 'directive' }, { dataDir });
+    recordTransition({ sessionId: family, host: { family } }, fact, { dataDir });
     const record = JSON.parse(fs.readFileSync(path.join(dataDir, 'runtime', 'mode-changes', `${sessionKey(family)}.jsonl`), 'utf8').trim());
     assert.equal(record.hostFamily, family);
   }

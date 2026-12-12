@@ -299,6 +299,14 @@ Each child keeps its saved restrictions and inherits the current root task.
 Approval proposals, answers and permits must belong to that same task. A
 missing identity matches only a session that also lacks one.
 
+A native adapter supplies `userMessageId` only for a verified user submission.
+The controller accepts `new <mode>` in a root session and stores a digest of
+that delivery with the result of the switch in the same state update.
+Active or unresolved delegation leaves the task and its permissions intact.
+A refused delivery stays refused after completion. A fresh submission can
+retry, even with identical text. An ordinary correction retains prior limits.
+The delegation ledger belongs to the session across all of its tasks.
+
 The older v4 runtime treats a v5 root as damaged. It can deny even child
 reads, and cannot claim an unspent child approval. Use a task-aware runtime
 or start a fresh session on downgrade. Preserve the newer files and their

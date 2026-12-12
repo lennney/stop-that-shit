@@ -572,15 +572,28 @@ function directiveHead(prompt, matchEnd) {
   return tail.slice(0, end).trim();
 }
 
-function parseDirective(prompt) {
+function directiveTokens(prompt) {
   // A directive starts the first non-empty line, outside quoted/code content.
   // Four spaces or a tab denote an indented code example, not an invocation.
   const mention = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit(?=$|[\s,:])/i.exec(prompt);
   if (!mention) return null;
 
   const head = directiveHead(prompt, mention.index + mention[0].length);
-  const tokens = head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+  return head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+}
+
+function requestsTaskSwitch(prompt) {
+  return directiveTokens(prompt)?.[0]?.toLowerCase() === 'new';
+}
+
+function parseDirective(prompt) {
+  const tokens = directiveTokens(prompt);
+  if (!tokens) return null;
   const parsed = { mentioned: true, error: null, warning: null };
+  if (tokens[0]?.toLowerCase() === 'new') {
+    parsed.newTask = true;
+    tokens.shift();
+  }
 
   function setField(field, value, token) {
     if (Object.hasOwn(parsed, field) && JSON.stringify(parsed[field]) !== JSON.stringify(value)) {
@@ -651,6 +664,9 @@ function parseDirective(prompt) {
     };
   }
 
+  if (parsed.newTask && !parsed.mode && !parsed.error) {
+    parsed.error = { code: 'NEW_TASK_MODE_REQUIRED', message: 'Choose a task mode, for example $stop-that-shit new review.' };
+  }
   return parsed;
 }
 
@@ -839,8 +855,8 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   const text = String(prompt || '');
   const directive = parseDirective(text);
   const correction = naturalCorrection(text, previous);
-  const next = { ...previous };
-  let changed = false;
+  const next = directive?.newTask ? defaultContract() : { ...previous };
+  let changed = Boolean(directive?.newTask);
 
   if (directive) {
     if (directive.error) {
@@ -904,6 +920,7 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   return {
     contract: next,
     changed,
+    ...(directive?.newTask ? { newTask: true } : {}),
     directive: Boolean(directive),
     correction: Boolean(correction),
     warning: directive ? directive.warning : unarmedDirectiveWarning(text),
@@ -924,6 +941,7 @@ module.exports = {
   widensFileBoundary,
   narrowContract,
   normalizeContract,
+  requestsTaskSwitch,
   parseContractPrompt
 };
 
@@ -1223,13 +1241,14 @@ module.exports = {
 "src/controller.cjs": function(module, exports, __require) {
 'use strict';
 
-const { defaultContract, parseContractPrompt, widensFileBoundary } = __require("src/contracts.cjs");
+const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = __require("src/contracts.cjs");
+const { isUserMessage, switchTask } = __require("src/task-switch.cjs");
 const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = __require("src/control-format.cjs");
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
 const delegationState = __require("src/delegation-state.cjs");
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = __require("src/decision.cjs");
-const { readRuntime, recordDecision, recordModeChange } = __require("src/runtime-audit.cjs");
+const { contractTransition, readRuntime, recordDecision, recordTransition } = __require("src/runtime-audit.cjs");
 const { recordAnnotation } = __require("src/runtime-annotations.cjs");
 const { recoveryState } = __require("src/state.cjs");
 const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = __require("src/approval-reply.cjs");
@@ -1371,6 +1390,13 @@ function handlePrompt(event, state, options = {}) {
     state.lastPromptContext = null;
     return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
   }
+  if (parsed.newTask) {
+    const notice = switchTask(event, state, parsed.contract);
+    const reply = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
+    if (notice) return promptNotice(notice, context(reply));
+    state.lastPromptContext = reply;
+    return promptNotice('Started a new task.', context(reply));
+  }
   if (state.scope?.child && widensFileBoundary(state.contract.allowedPaths, parsed.contract.allowedPaths)
       && parsed.contract.allowedPaths !== state.childContract.allowedPaths) {
     state.directiveError = { code: 'FILE_BOUNDARY_WIDEN',
@@ -1396,21 +1422,19 @@ function handlePrompt(event, state, options = {}) {
 }
 
 function updatePromptAndAudit(event, options) {
-  let modeChange = null;
+  let transition;
   const response = scopedState.update(event, options, state => {
-    const previousMode = state.contract.mode;
+    const previous = state.contract;
     const result = handlePrompt(event, state, options);
-    if (previousMode !== state.contract.mode) {
-      modeChange = { previousMode, contract: { ...state.contract } };
-    }
+    transition = contractTransition(previous, state.contract, options);
     return result;
   });
-  // A mode transition is evidence of a committed contract, not an attempted
-  // update. Emit it only after the state transaction succeeds.
-  if (modeChange) {
-    try { recordModeChange(event, modeChange.previousMode, modeChange.contract, options); }
+  // Only a successful save can produce a contract transition, including a
+  // new task whose visible settings are identical to the previous ones.
+  if (transition) {
+    try { recordTransition(event, transition, options); }
     catch {
-      return promptNotice('MODE_AUDIT_UNAVAILABLE: mode transition metadata could not be recorded.', response);
+      return promptNotice('MODE_AUDIT_UNAVAILABLE: contract transition metadata could not be recorded.', response);
     }
   }
   return response;
@@ -1621,6 +1645,9 @@ function handleControlEvent(rawEvent, options = {}) {
   }
   switch (event.kind) {
     case 'prompt.submit': {
+      if ((event.agent || !isUserMessage(event)) && requestsTaskSwitch(event.prompt)) {
+        return promptNotice('Only an identified user message in the main session can start a new task. The current task is unchanged.');
+      }
       const command = runtimeCommand(event.prompt);
       if (command) {
         const state = scopedState.read(ordinaryScope(event, options), options);
@@ -2469,21 +2496,6 @@ function eventPath(sessionId, options) {
   return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
 }
 
-function recordModeChange(event, previousMode, contract, options = {}) {
-  // Separate from decision events so existing runtime readers retain their schema.
-  // Never persist prompts or host-provided free text.
-  const record = {
-    schemaVersion: 1,
-    occurredAt: new Date().toISOString(),
-    previousMode,
-    nextMode: contract.mode,
-    source: contract.source,
-    eventKind: 'prompt.submit',
-    hostFamily: hostFamily(event)
-  };
-  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
-}
-
 function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
@@ -2679,7 +2691,7 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };
+module.exports = { readRuntime, recordDecision, contractTransition, recordTransition, readTransition };
 
 },
 "src/runtime-storage.cjs": function(module, exports, __require) {
@@ -2852,6 +2864,8 @@ function update(event, options, callback) {
       for (const key of Object.keys(state)) {
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
+      // A first switch (even a refused one on v4) adds only a root receipt.
+      if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
       return result;
     }, { agentId: scope.agentId });
   });
@@ -3340,6 +3354,7 @@ function normalizeState(parsed, facts) {
   const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
     actionApproval: live ? source.actionApproval : null,
@@ -3387,12 +3402,19 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
+function validSwitchReceipts(receipts) {
+  return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
+    && Object.entries(receipts).every(([key, outcome]) => /^[0-9a-f]{64}$/.test(key)
+      && (outcome === 'started' || outcome === 'refused'));
+}
+
 function decodeState(parsed, facts = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
       || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
         || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
+      || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }
@@ -3697,6 +3719,53 @@ module.exports = {
   withSessionLock,
   writeState
 };
+
+},
+"src/task-switch.cjs": function(module, exports, __require) {
+'use strict';
+
+const { createHash, randomUUID } = require('node:crypto');
+const { inspectDelegation } = __require("src/delegation-state.cjs");
+const { TASK_VERSION } = __require("src/state-schema.cjs");
+const { PROTOCOL_VERSION } = __require("src/control-protocol.cjs");
+
+// Only a host adapter that observed a native user submission can supply this
+// key. Never derive it from the prompt text, a timestamp or a tool invocation.
+function isUserMessage(event) {
+  return event.protocolVersion === PROTOCOL_VERSION
+    && typeof event.userMessageId === 'string' && Boolean(event.userMessageId.trim())
+    && typeof event.host?.family === 'string' && Boolean(event.host.family)
+    && (!event.sourceSessionId || event.sourceSessionId === event.sessionId);
+}
+
+function switchTask(event, state, next) {
+  if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
+  const delivery = createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
+  // Keep even refused deliveries. A retry after task completion or a lost
+  // acknowledgement must never make an old request newly effective.
+  const receipts = state.switchReceipts ??= {};
+  if (Object.hasOwn(receipts, delivery)) {
+    return receipts[delivery] === 'refused'
+      ? 'This switch was previously refused because of delegated work. Send a new request to try again.'
+      : 'This request already started a task. The current task is unchanged.';
+  }
+  const activity = inspectDelegation(state.delegation);
+  if (activity.reservedUpperBound > 0 || activity.unknownResults || activity.unresolvedReasons.length) {
+    receipts[delivery] = 'refused';
+    return 'Could not start a new task while delegated work is active or unresolved. The existing permissions remain in effect. Retry once it has finished.';
+  }
+  receipts[delivery] = 'started';
+  state.schemaVersion = TASK_VERSION;
+  state.contract = { ...next, taskId: randomUUID() };
+  state.actionApproval = null;
+  state.expiredApprovalEventId = null;
+  state.directiveError = null;
+  state.directiveWarning = null;
+  state.lastPromptContext = null;
+  return null;
+}
+
+module.exports = { isUserMessage, switchTask };
 
 },
 "src/tool-facts.cjs": function(module, exports, __require) {

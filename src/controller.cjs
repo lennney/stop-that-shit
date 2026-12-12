@@ -1,12 +1,13 @@
 'use strict';
 
-const { defaultContract, parseContractPrompt, widensFileBoundary } = require('./contracts.cjs');
+const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
+const { isUserMessage, switchTask } = require('./task-switch.cjs');
 const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = require('./control-format.cjs');
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = require('./decision.cjs');
-const { readRuntime, recordDecision, recordModeChange } = require('./runtime-audit.cjs');
+const { contractTransition, readRuntime, recordDecision, recordTransition } = require('./runtime-audit.cjs');
 const { recordAnnotation } = require('./runtime-annotations.cjs');
 const { recoveryState } = require('./state.cjs');
 const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = require('./approval-reply.cjs');
@@ -148,6 +149,13 @@ function handlePrompt(event, state, options = {}) {
     state.lastPromptContext = null;
     return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
   }
+  if (parsed.newTask) {
+    const notice = switchTask(event, state, parsed.contract);
+    const reply = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
+    if (notice) return promptNotice(notice, context(reply));
+    state.lastPromptContext = reply;
+    return promptNotice('Started a new task.', context(reply));
+  }
   if (state.scope?.child && widensFileBoundary(state.contract.allowedPaths, parsed.contract.allowedPaths)
       && parsed.contract.allowedPaths !== state.childContract.allowedPaths) {
     state.directiveError = { code: 'FILE_BOUNDARY_WIDEN',
@@ -173,21 +181,19 @@ function handlePrompt(event, state, options = {}) {
 }
 
 function updatePromptAndAudit(event, options) {
-  let modeChange = null;
+  let transition;
   const response = scopedState.update(event, options, state => {
-    const previousMode = state.contract.mode;
+    const previous = state.contract;
     const result = handlePrompt(event, state, options);
-    if (previousMode !== state.contract.mode) {
-      modeChange = { previousMode, contract: { ...state.contract } };
-    }
+    transition = contractTransition(previous, state.contract, options);
     return result;
   });
-  // A mode transition is evidence of a committed contract, not an attempted
-  // update. Emit it only after the state transaction succeeds.
-  if (modeChange) {
-    try { recordModeChange(event, modeChange.previousMode, modeChange.contract, options); }
+  // Only a successful save can produce a contract transition, including a
+  // new task whose visible settings are identical to the previous ones.
+  if (transition) {
+    try { recordTransition(event, transition, options); }
     catch {
-      return promptNotice('MODE_AUDIT_UNAVAILABLE: mode transition metadata could not be recorded.', response);
+      return promptNotice('MODE_AUDIT_UNAVAILABLE: contract transition metadata could not be recorded.', response);
     }
   }
   return response;
@@ -398,6 +404,9 @@ function handleControlEvent(rawEvent, options = {}) {
   }
   switch (event.kind) {
     case 'prompt.submit': {
+      if ((event.agent || !isUserMessage(event)) && requestsTaskSwitch(event.prompt)) {
+        return promptNotice('Only an identified user message in the main session can start a new task. The current task is unchanged.');
+      }
       const command = runtimeCommand(event.prompt);
       if (command) {
         const state = scopedState.read(ordinaryScope(event, options), options);

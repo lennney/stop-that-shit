@@ -18,21 +18,6 @@ function eventPath(sessionId, options) {
   return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
 }
 
-function recordModeChange(event, previousMode, contract, options = {}) {
-  // Separate from decision events so existing runtime readers retain their schema.
-  // Never persist prompts or host-provided free text.
-  const record = {
-    schemaVersion: 1,
-    occurredAt: new Date().toISOString(),
-    previousMode,
-    nextMode: contract.mode,
-    source: contract.source,
-    eventKind: 'prompt.submit',
-    hostFamily: hostFamily(event)
-  };
-  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
-}
-
 function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
@@ -228,4 +213,4 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };
+module.exports = { readRuntime, recordDecision, contractTransition, recordTransition, readTransition };
