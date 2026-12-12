@@ -325,6 +325,8 @@ Active or unresolved delegation leaves the task and its permissions intact.
 A refused delivery stays refused after completion. A fresh submission can
 retry, even with identical text. An ordinary correction retains prior limits.
 The delegation ledger belongs to the session across all of its tasks.
+When a native host assigns an identifier to a whole turn, the adapter
+distinguishes separate inputs before the controller records a receipt.
 
 The older v4 runtime treats a v5 root as damaged. It can deny even child
 reads, and cannot claim an unspent child approval. Use a task-aware runtime

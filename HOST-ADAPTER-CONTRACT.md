@@ -122,10 +122,12 @@ dialog. A later corrected directive can supply the missing task authority.
 ## Codex mapping
 
 The [native prompt hook](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
-supplies `turn_id` for the current submission. The candidate uses it to
-recognize a redelivery of `new <mode>` or an ordinary policy input within
-this session. An asynchronous approval reply can arrive within the same turn.
-It uses the registered question and approval state for its own identity.
+supplies `turn_id`. [Steering an active turn](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn)
+can submit more than one prompt with that ID. The hook has no individual
+message ID, so the adapter distinguishes different input within a verified
+turn using a digest of the turn ID and exact prompt. Identical input in the
+same turn counts as a redelivery. To intentionally repeat the same command,
+send it in a new turn. Approval still requires a matching registered question.
 The active task can change only at the root. Child history stays scoped to that child.
 Missing identity leaves the task in place and cannot expose its history.
 

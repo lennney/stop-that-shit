@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleControlEvent } = require('../controller.cjs');
 const approvalGate = require('./codex-approval.cjs');
@@ -61,9 +62,13 @@ function toControlEvent(input) {
 
   if (kind === 'prompt.submit') {
     event.prompt = String(input.prompt || '');
-    // Codex identifies the submission by turn, never by a tool call id.
-    const submission = verifiedPromptId(input, input.turn_id, input.prompt);
-    if (submission && (agent || !input.agent_type)) event.userMessageId = submission;
+    // A steer is another UserPromptSubmit in the same turn. The hook omits
+    // the app-server's item ID. Distinguish different inputs within that
+    // verified turn, and never treat text alone as proof of a submission.
+    const turn = verifiedPromptId(input, input.turn_id, input.prompt);
+    if (turn && (agent || !input.agent_type)) {
+      event.userMessageId = createHash('sha256').update(JSON.stringify([turn, event.prompt])).digest('hex');
+    }
   }
   if (kind === 'action.after') {
     // Delegation results and an exact registered native approval answer can

@@ -49,6 +49,45 @@ function fixture(t, host) {
   return { submit, current, invoke, tool, post, start, child, processPrompt, stateBytes, changes };
 }
 
+for (const initial of ['change', 'new change']) {
+  for (const correction of ['review', 'new review']) {
+    test('Codex steering in one turn enforces ' + correction + ' after ' + initial, t => {
+      const { current, submit, tool, changes, stateBytes } = fixture(t, 'codex');
+      const id = 'same-private-turn';
+      const first = initial + ' -- first private task';
+      const second = correction + ' -- private correction';
+      submit(id, first);
+      const before = current().contract.taskId;
+      const write = name => tool('Write', name, { file_path: 'test.txt', content: 'text' });
+      assert.equal(write('allowed'), null);
+      submit(id, second);
+      const after = current().contract.taskId;
+      assert.equal(current().contract.mode, 'review');
+      if (correction === 'new review') assert.ok(after && before !== after);
+      else assert.equal(after, before);
+      const count = changes().length;
+      submit(id, first);
+      submit(id, second);
+      assert.equal(write('denied').hookSpecificOutput.permissionDecision, 'deny');
+      assert.equal(current().contract.taskId, after);
+      assert.equal(changes().length, count);
+      assert.doesNotMatch(stateBytes().toString(), /same-private-turn|first private task|private correction/);
+      submit('deliberate-next-turn', first);
+      assert.equal(write('allowed-again'), null);
+    });
+  }
+}
+
+test('a new Codex steering instruction can explicitly permit work or tighten it with natural language', t => {
+  const { current, invoke, submit } = fixture(t, 'codex');
+  submit('same', 'review agents=0');
+  submit('same', 'change');
+  assert.equal(current().contract.mode, 'change');
+  invoke({ hook_event_name: 'UserPromptSubmit', turn_id: 'same', prompt: 'Review only.' });
+  assert.equal(current().contract.mode, 'review');
+  assert.equal(current().contract.agentBudget, 0);
+});
+
 for (const host of ['codex','claude']) {
   test(host + ' cannot restore old write permissions by resending a prior ordinary prompt', t => {
     const { current, processPrompt, changes } = fixture(t, host);

@@ -64,7 +64,9 @@ A pending one-time dependency approval is stored in private session state and ma
 
 Task identity and delivery receipts stay in private session state. For each
 identified policy input the receipt stores a SHA-256 digest of the host
-family and native delivery identity. This includes ordinary prompts that could
+family and native delivery identity. Codex can submit several inputs in one
+turn, so its identity includes a digest of the turn ID and exact prompt.
+This includes ordinary prompts that could
 be interpreted differently if replayed under a later policy. Switch receipts
 also record whether a task started or the switch was refused. Receipts last
 for the session and contain no prompt text. History queries add no receipts.

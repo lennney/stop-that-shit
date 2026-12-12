@@ -1507,10 +1507,7 @@ function handlePrompt(event, state, options = {}) {
     return none();
   }
   const parsed = parsePrompt(event, state);
-  // Codex can deliver the answer to a registered question within the turn
-  // that asked it. Such answers have their own binding and one-time checks.
-  const answer = event.host?.family === 'codex' && approvalReply(state.actionApproval, event.prompt);
-  if (isUserMessage(event) && !answer) {
+  if (isUserMessage(event)) {
     const key = deliveryKey(event);
     // An earlier "fix" may have been a no-op under change, yet widen a later
     // review. Remember even those submissions in the same write as the policy.
