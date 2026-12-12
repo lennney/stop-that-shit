@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const test = require('node:test');
-const { readState, sessionKey } = require('../src/state.cjs');
+const { readState, sessionKey, statePath } = require('../src/state.cjs');
 const { readJsonl } = require('../src/runtime-storage.cjs');
 
 const root = path.join(__dirname, '..');
@@ -201,6 +201,77 @@ for (const failure of ['fetch', 'session resolution', 'empty parts']) {
     ), /MODE_FORBIDS_MUTATION/);
   });
 }
+
+for (const text of ['$stop-that-shit change', '$stop-that-shit new change', 'continue']) {
+  test('V1 cannot revive a late ' + text + ' after reload but honors a fresh message', async t => {
+    const sessions = { root: { id: 'root' } };
+    const messages = { newer: message('root', 'newer', '$stop-that-shit new review') };
+    const first = await plugin(t, sessions, messages);
+    const late = textPart('root', 'older', 'trigger');
+    await sendPartEvent(first.hooks, late);
+    await sendPartEvent(first.hooks, messages.newer.parts[0]);
+    const current = readState('root', first.dataDir).contract;
+    messages.older = message('root', 'older', text);
+    await sendPartEvent(first.hooks, late);
+    assert.equal(first.client.calls.appAgents, 0);
+    assert.equal(first.client.prompts.length, 1);
+    assert.deepEqual(readState('root', first.dataDir).contract, current);
+
+    const { hooks } = await plugin(t, sessions, messages, { dataDir: first.dataDir });
+    await sendPartEvent(hooks, late);
+    const write = callID => hooks['tool.execute.before'](
+      { tool: 'write', sessionID: 'root', callID }, { args: { filePath: '/repo/a.txt', content: 'edit' } }
+    );
+    await assert.rejects(write('old'), /MODE_FORBIDS_MUTATION/);
+    assert.deepEqual(readState('root', first.dataDir).contract, current);
+    messages.fresh = message('root', 'fresh', text);
+    await sendPartEvent(hooks, messages.fresh.parts[0]);
+    await write('fresh');
+  });
+}
+
+test('V1 retries a late receipt after storage fails without granting the skipped change', async t => {
+  const sessions = { root: { id: 'root' } };
+  const messages = { newer: message('root', 'newer', '$stop-that-shit new review') };
+  const { client, hooks, dataDir } = await plugin(t, sessions, messages);
+  const late = textPart('root', 'older', 'trigger');
+  await sendPartEvent(hooks, late);
+  await sendPartEvent(hooks, messages.newer.parts[0]);
+  messages.older = message('root', 'older', '$stop-that-shit change');
+  const current = readState('root', dataDir);
+  const file = statePath('root', dataDir);
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('unavailable'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  try {
+    await sendPartEvent(hooks, late);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.deepEqual(readState('root', dataDir), current);
+  assert.match(client.prompts.at(-1).parts[0].text, /EIO/);
+  await sendPartEvent(hooks, late);
+  const reloaded = await plugin(t, sessions, messages, { dataDir });
+  await sendPartEvent(reloaded.hooks, late);
+  assert.deepEqual(readState('root', dataDir).contract, current.contract);
+});
+
+test('V1 preserves a recorded switch when a late delivery has the same ID', async t => {
+  const sessions = { root: { id: 'root' } };
+  const earlier = message('root', 'earlier', '$stop-that-shit new change');
+  const initial = await plugin(t, sessions, { earlier });
+  await sendPartEvent(initial.hooks, earlier.parts[0]);
+  const messages = { newer: message('root', 'newer', '$stop-that-shit new review') };
+  const { hooks, dataDir } = await plugin(t, sessions, messages, { dataDir: initial.dataDir });
+  await sendPartEvent(hooks, earlier.parts[0]);
+  await sendPartEvent(hooks, messages.newer.parts[0]);
+  const current = readState('root', dataDir);
+  messages.earlier = earlier;
+  await sendPartEvent(hooks, earlier.parts[0]);
+  assert.deepEqual(readState('root', dataDir), current);
+});
 
 test('a newer input in another root session does not suppress a pending retry', async (t) => {
   const { hooks, client, dataDir } = await plugin(t, { first: { id: 'first' }, second: { id: 'second' } }, {

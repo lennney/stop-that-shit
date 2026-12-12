@@ -249,10 +249,12 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     if (isControlSession && !retry) {
       const lastApplied = lastAppliedMessage.get(controlSessionID) || 0;
       // Late reads of an older message can still answer history queries.
-      // They must never restore an earlier directive or move the watermark back.
+      // Record skipped policy inputs so a reload cannot make them fresh again.
+      let ignoreStale = false;
       if (tracked.sequence < lastApplied) {
         const command = runtimeCommand(text);
-        if (command?.name !== 'timeline' && !command?.latest) return true;
+        if (command && command.name !== 'timeline' && !command.latest) return true;
+        ignoreStale = !command;
       }
       const input = {
         sessionID: controlSessionID,
@@ -261,10 +263,16 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
         messageID: info && info.id
       };
       const output = { message: info || {}, parts: [{ type: 'text', text }] };
-      const promoteReview = input.agent && shouldCheckEditPermission(controlSessionID, text, dataDir)
+      const promoteReview = !ignoreStale && input.agent && shouldCheckEditPermission(controlSessionID, text, dataDir)
         && await agentAllowsEdits(input.agent);
       result = handleOpenCodeMessage(input, output,
-        { controlSessionID, directory, promoteReview, userMessageId: info.id }, { dataDir });
+        { controlSessionID, directory, promoteReview, ignoreStale, userMessageId: info.id }, { dataDir });
+      if (ignoreStale) {
+        if (result.kind === 'none') return true;
+        // Delivery of the warning is not confirmation of a saved receipt.
+        await injectContext(sessionID, info, result.text);
+        return false;
+      }
       lastAppliedMessage.set(controlSessionID, Math.max(lastApplied, tracked.sequence));
       // Keep the original query snapshot. For changes keep only the notice:
       // replaying a prior contract could contradict the newly active one.

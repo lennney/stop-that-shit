@@ -12,7 +12,8 @@ const {
   handleOpenCodeToolAfter,
   promptText,
   toActionAfterEvent,
-  toActionEvent
+  toActionEvent,
+  toPromptEvent
 } = require('../src/adapters/opencode-hooks.cjs');
 const {
   classifyOpenCodeTool,
@@ -92,6 +93,18 @@ test('OpenCode prompt extraction ignores synthetic host messages', () => {
     { type: 'text', text: 'Fix everything', synthetic: true },
     { type: 'file', filename: 'x' }
   ]), '$stop-that-shit review -- inspect only');
+});
+
+test('only a verified root message can carry a late-delivery receipt', () => {
+  const [input, output] = message('root', 'continue');
+  input.messageID = 'known';
+  const late = { controlSessionID: 'root', userMessageId: 'known', ignoreStale: true, promoteReview: true };
+  const event = toPromptEvent(input, output, late);
+  assert.equal(event.host.ignoreStale, true);
+  assert.equal(event.host.promoteReview, undefined);
+  assert.equal(toPromptEvent({ ...input, sessionID: 'child' }, output, late).host.ignoreStale, undefined);
+  assert.equal(toPromptEvent(input, output, { ...late, userMessageId: 'different' }).host.ignoreStale, undefined);
+  assert.equal(toPromptEvent(input, { parts: [] }, late).host.ignoreStale, undefined);
 });
 
 test('review blocks OpenCode writes and records execution denial', (t) => {
