@@ -511,12 +511,24 @@ test('card reply accepts exactly the host UTF-8 truncation, not an arbitrary pre
  assert.equal(hostQuestionText('first\r\nsecond'),'first  second');
 });
 
-test('long card validates the exact host-rendered truncation and call identity',()=>{
- const {acceptReply,hostQuestionText}=require('../src/action-approval.cjs');
- const question='Allow this controlled child operation once '+ '字'.repeat(180);const record={digest:'a'.repeat(64),eventId:'evt_00000000-0000-0000-0000-000000000000',questionPrefix:'prefix',argv:['pnpm','install'],manager:{kind:'native',entry:{path:'manager'}},deniedActionId:'a',expires:Date.now()+30000,proposalExpires:Date.now()+30000,status:'question',question,questionCallId:'q',questionId:JSON.stringify(['request_user_input_async','q',0])};
- const answer=questionValue=>`<send_user_message_question_reply>\n${JSON.stringify([{questionItemId:record.questionId,question:questionValue,answer:'Allow this operation once'}])}\n</send_user_message_question_reply>`;
- acceptReply(record,answer(hostQuestionText(question).slice(0,-1)));assert.equal(record.status,'question');
- acceptReply(record,answer(hostQuestionText(question)));assert.equal(record.status,'approved');
+test('long card validates the exact host-rendered truncation and call identity', () => {
+  const { acceptAsyncAnswer, hostQuestionText } = require('../src/action-approval.cjs');
+  const { approvalReply } = require('../src/approval-reply.cjs');
+  const question = 'Allow this controlled child operation once ' + '字'.repeat(180);
+  const record = {
+    digest: 'a'.repeat(64), eventId: 'evt_00000000-0000-0000-0000-000000000000',
+    questionPrefix: 'prefix', argv: ['pnpm', 'install'], manager: { kind: 'native', entry: { path: 'manager' } },
+    deniedActionId: 'a', expires: Date.now() + 30000, proposalExpires: Date.now() + 30000, status: 'question',
+    question, questionCallId: 'q', questionId: JSON.stringify(['request_user_input_async', 'q', 0])
+  };
+  const answer = text => {
+    const items = [{ questionItemId: record.questionId, question: text, answer: 'Allow this operation once' }];
+    return approvalReply(record, `<send_user_message_question_reply>\n${JSON.stringify(items)}\n</send_user_message_question_reply>`);
+  };
+  acceptAsyncAnswer(record, answer(hostQuestionText(question).slice(0, -1)));
+  assert.equal(record.status, 'question');
+  acceptAsyncAnswer(record, answer(hostQuestionText(question)));
+  assert.equal(record.status, 'approved');
 });
 
 test('unsupported fields and credential-like arguments do not enter the visible approval question',t=>{
@@ -593,7 +605,8 @@ test('hook rejects invalid approval cards and acknowledges an exact user decisio
 });
 
 test('asynchronous approval has a 24-hour reply window and 10-minute consumption window', () => {
-  const { acceptReply, live } = require('../src/action-approval.cjs');
+  const { acceptAsyncAnswer, live } = require('../src/action-approval.cjs');
+  const { approvalReply } = require('../src/approval-reply.cjs');
   const now = Date.now();
   const question = 'Allow this controlled child operation once before a known UTC deadline: example';
   const makeRecord = age => ({
@@ -606,12 +619,12 @@ test('asynchronous approval has a 24-hour reply window and 10-minute consumption
   const reply = `<send_user_message_question_reply>\n${JSON.stringify([{questionItemId:'question-id',question,answer:'Allow this operation once'}])}\n</send_user_message_question_reply>`;
   for (const age of [67 * 60 * 1000, 23 * 60 * 60 * 1000 + 59 * 60 * 1000]) {
     const record = makeRecord(age);
-    assert.equal(acceptReply(record, reply, now).status, 'approved');
+    assert.equal(acceptAsyncAnswer(record, approvalReply(record, reply), now).status, 'approved');
     assert.equal(record.expires, now + 10 * 60 * 1000);
     assert.equal(live(record, now + 10 * 60 * 1000 + 1), false);
   }
   const expired = makeRecord(24 * 60 * 60 * 1000 + 1);
-  assert.equal(acceptReply(expired, reply, now).status, 'unavailable');
+  assert.equal(acceptAsyncAnswer(expired, approvalReply(expired, reply), now).status, 'unavailable');
   assert.equal(expired.status, 'question');
 });
 

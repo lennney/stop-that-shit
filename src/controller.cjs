@@ -427,5 +427,4 @@ function handleControlEvent(rawEvent, options = {}) {
   }
 }
 
-// Keep older adapters working while they move their format imports.
-module.exports = { contractContext, handleControlEvent, runtimeCommand };
+module.exports = { handleControlEvent };

@@ -6,7 +6,7 @@ const path = require('node:path');
 const { directDependencyArguments } = require('./shell-analysis.cjs');
 const { resolveManager } = require('./dependency-manager.cjs');
 const { isLiveApproval, validDecisionAction } = require('./approval-record.cjs');
-const { PROPOSAL_PREFIX, approvalReply } = require('./approval-reply.cjs');
+const { PROPOSAL_PREFIX } = require('./approval-reply.cjs');
 const { readApprovalFacts } = require('./state.cjs');
 const { decide } = require('./decision.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
@@ -212,10 +212,6 @@ function hostQuestionText(question) {
   return result.replace(/[\r\n]/g, ' ');
 }
 
-function acceptReply(record, text, now = Date.now()) {
-  return acceptAsyncAnswer(record, approvalReply(record, text), now);
-}
-
 function acceptAsyncAnswer(record, data, now = Date.now()) {
   if (!data) return null;
   if (!live(record, now) || record.status !== 'question' || typeof record.questionId !== 'string') return { status: 'unavailable' };
@@ -264,4 +260,4 @@ function acceptNativeAnswer(record, action, now = Date.now()) {
   return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, cardStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, acceptAsyncAnswer, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, cardStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptAsyncAnswer, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };

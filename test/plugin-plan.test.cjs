@@ -100,6 +100,46 @@ test('release checks both committed plugin outputs', () => {
   assert.match(command, /npm run hermes:check/);
 });
 
+test('builds respond only to shipped dependencies, shared policy and the version', t => {
+  const { planPlugin } = require('../scripts/plugin-plan.cjs');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-build-consumers-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  for (const file of ['.codex-plugin', '.hermes-plugin', 'assets', 'dsh', 'hooks', 'src', 'skills', 'LICENSE', 'package.json']) {
+    fs.cpSync(path.join(root, file), path.join(base, file), { recursive: true });
+  }
+  const hosts = ['codex', 'hermes', 'dsh'];
+  const snapshot = () => hosts.map(host => planPlugin(base, host));
+  const before = snapshot();
+  const pkg = JSON.parse(read('package.json'));
+  pkg.devDependencies.unrelated = '1.2.3';
+  fs.writeFileSync(path.join(base, 'package.json'), JSON.stringify(pkg));
+  assert.deepEqual(snapshot(), before);
+  for (const [file, affected] of [
+    ['src/adapters/codex-hooks.cjs', ['codex']],
+    ['src/adapters/hermes-hooks.cjs', ['hermes']],
+    ['dsh/lib/bridge.cjs', ['dsh']],
+    ['src/decision.cjs', hosts]
+  ]) {
+    const target = path.join(base, file);
+    const original = fs.readFileSync(target);
+    fs.appendFileSync(target, '\n// shipped edit\n');
+    const after = snapshot();
+    for (const [index, name] of hosts.entries()) {
+      if (affected.includes(name)) assert.notDeepEqual(after[index], before[index], file + ' -> ' + name);
+      else assert.deepEqual(after[index], before[index], file + ' -> ' + name);
+    }
+    fs.writeFileSync(target, original);
+  }
+  for (const file of ['package.json', '.codex-plugin/plugin.json', '.hermes-plugin/plugin.yaml']) {
+    fs.writeFileSync(path.join(base, file), read(file).replace(version, '99.8.7'));
+  }
+  for (const [i, plan] of snapshot().entries()) {
+    const identity = plan.find(item => item.file === (hosts[i] === 'hermes' ? 'runtime/stop-that-shit.cjs' : 'package.json'));
+    assert.ok(identity.bytes.includes('99.8.7'), hosts[i]);
+    assert(!identity.bytes.includes(version), hosts[i]);
+  }
+});
+
 test('Codex follows declared assets and rejects unsafe inputs before replacing a known good plugin', t => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-codex-inputs-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));

@@ -31,6 +31,10 @@ OMP Extension         ----> OMP Adapter ----------/           |
   parsing and child restrictions. Saved-state loading reuses its normalization.
 - `src/control-format.cjs` recognizes runtime commands and formats context,
   decisions and query replies without reading or writing session data.
+- `src/hook-policy.cjs` keeps the original Codex Hook path and its context
+  formatter for installed callers. Adapters use the control protocol and their
+  own tool names. `src/legacy-tool-names.cjs` preserves the older name fallback
+  independently of additions to a host's native tools.
 - `src/controller.cjs` routes host events, coordinates decisions and scoped
   updates, reports committed changes and runs runtime queries.
 - `src/shell-analysis.cjs` owns the shared static shell analysis: mutability,
