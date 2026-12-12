@@ -48,6 +48,13 @@ OMP Extension         ----> OMP Adapter ----------/           |
   inside the event's single update. Only a committed handoff produces a
   rewritten command. A failed save discards only a newly created handoff.
   `src/approval-reply.cjs` preserves the unavailable reply for other hosts.
+- `src/dependency-execution.cjs` issues a handoff and claims it under the
+  same coordination lock used for contract updates. New handoffs bind the
+  approved facts and deadline as well as the command, directory and manager.
+  Earlier handoffs retain their original payload. The standalone
+  `src/dependency-runner.cjs` launches only after claim releases the lock.
+  The runner consumes the temporary handoff without editing the session file.
+  A launch failure still spends the approval.
 - `src/adapters/claude-*.cjs` classify Claude Code events and render Claude Hook
   responses.
 - `src/adapters/opencode-*.cjs` classify OpenCode messages and tool calls.

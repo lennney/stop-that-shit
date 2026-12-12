@@ -1,18 +1,12 @@
 'use strict';
 
-const path = require('node:path');
-const crypto = require('node:crypto');
 const approval = require('../action-approval.cjs');
 const { decisionMessage } = require('../control-format.cjs');
 const { decide } = require('../decision.cjs');
 const { inspectDelegation } = require('../delegation-state.cjs');
-const { bindingForRecord, createHandoff, discardHandoff, handoffAvailable } = require('../dependency-handoff.cjs');
-const { buildRunnerCommand } = require('../runner-command.cjs');
+const { issueOperation, issuedHandoffAvailable } = require('../dependency-execution.cjs');
 const { recordDecision } = require('../runtime-audit.cjs');
-const { dataRoot } = require('../state.cjs');
 const scopedState = require('../scoped-state.cjs');
-// The Codex plugin has to ship this executable alongside the issuing hook.
-require('../dependency-runner.cjs');
 
 function matchesScope(record, scope) {
   return record && (scope.child ? record.scopeAgentId === scope.agentId : record.scopeAgentId === undefined);
@@ -68,33 +62,10 @@ function handlesBefore(event, options) {
 function issue(event, state, options, decision) {
   const { action, sessionId, agent } = event;
   const record = state.actionApproval;
-  const reuse = record.status === 'issued';
-  const ticket = reuse ? record.ticket : crypto.randomBytes(32).toString('hex');
-  const command = buildRunnerCommand({
-    executable: process.execPath,
-    runnerPath: path.join(__dirname, '..', 'dependency-runner.cjs'),
-    sessionId, dataDir: dataRoot(options.dataDir), ticket, agentId: state.scope.agentId
-  });
-  const binding = bindingForRecord(sessionId, record, ticket);
-  if (reuse && !handoffAvailable(record.handoff, binding)) {
-    throw new Error('The issued one-time handoff is unavailable; it cannot be recreated.');
-  }
-  const approvedAction = {
-    mutability: action.mutability,
-    analysisReason: action.analysisReason,
-    hashIntent: Boolean(action.hashIntent),
-    reachability: action.reachability,
-    authorization: action.authorization,
-    affectedPaths: action.affectedPaths,
-    cwd: record.targetCwd,
-    unboundedDelegation: Boolean(action.unboundedDelegation),
-    delegationLifecycleUnproven: Boolean(action.delegationLifecycleUnproven)
-  };
-  const handoff = reuse ? record.handoff : createHandoff(binding);
-  Object.assign(record, { status: 'issued', handoff, approvedAction, issuedActionId: action.id, ticket });
+  const { command, discard } = issueOperation(sessionId, options.dataDir, record, action);
   return {
     response: { kind: 'rewrite', command },
-    discard: reuse ? null : () => discardHandoff(handoff),
+    discard,
     audit: { sessionId, agent, action, contract: state.contract, delegation: state.delegation, decision,
       responseOutcome: 'none', approval: { eventId: record.eventId, questionCallId: record.questionCallId, consumed: false } }
   };
@@ -145,7 +116,7 @@ function before(event, state, options) {
   const action = { ...event.action, duplicateActionId: summary.duplicateActionId };
   let result = decide({ contract, action, delegation: summary, state });
   if (matchesScope(record, scope) && record.status === 'issued' && approval.live(record)
-      && !handoffAvailable(record.handoff, bindingForRecord(event.sessionId, record))) {
+      && !issuedHandoffAvailable(event.sessionId, record)) {
     record.status = 'consumed';
     delete record.ticket;
     delete record.handoff;

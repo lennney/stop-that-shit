@@ -19,6 +19,7 @@ function bindingPayload(binding) {
       || !/^evt_[0-9a-f-]{36}$/.test(binding.eventId || '')
       || !/^[a-f0-9]{64}$/.test(binding.ticket || '')
       || !/^[a-f0-9]{64}$/.test(binding.actionDigest || '')
+      || binding.decisionDigest !== undefined && !/^[a-f0-9]{64}$/.test(binding.decisionDigest)
       || binding.agentId !== undefined && binding.agentId !== null
         && (typeof binding.agentId !== 'string' || !binding.agentId.trim() || Buffer.byteLength(binding.agentId, 'utf8') > 4096)
       || binding.policyDigest !== undefined && binding.policyDigest !== null && !/^[a-f0-9]{64}$/.test(binding.policyDigest)
@@ -39,6 +40,7 @@ function bindingPayload(binding) {
   };
   if (binding.agentId) payload.agentId = binding.agentId;
   if (binding.policyDigest) payload.policyDigest = binding.policyDigest;
+  if (binding.decisionDigest) payload.decisionDigest = binding.decisionDigest;
   return Buffer.from(JSON.stringify(canonical(payload)), 'utf8');
 }
 
@@ -114,6 +116,7 @@ function createHandoff(binding) {
       const identity = fileIdentity(opened);
       if (!identity || !sameIdentity(identity, fileIdentity(named))) throw new Error('One-time handoff file identity is unavailable');
       const handoff = { version: 1, path: file, tempRoot, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), identity };
+      if (binding.decisionDigest) handoff.bindsDecision = true;
       createdHandoffs.add(file);
       return handoff;
     } catch (error) {
@@ -241,9 +244,16 @@ function discardHandoff(handoff) {
 
 function bindingForRecord(sessionId, record, ticket = record?.ticket) {
   if (!record || typeof record !== 'object') throw new Error('Approval record is unavailable');
-  return { sessionId, agentId: record.scopeAgentId || null, policyDigest: record.policyDigest || null,
+  const binding = { sessionId, agentId: record.scopeAgentId || null, policyDigest: record.policyDigest || null,
     eventId: record.eventId, ticket, actionDigest: record.digest,
     argv: record.argv, targetCwd: record.targetCwd, manager: record.manager };
+  // A legacy v1 ticket has no decision digest. New tickets bind the exact
+  // approved facts and deadline, independent of unrelated policy changes.
+  if (record.handoff ? record.handoff.bindsDecision : record.approvedAction) {
+    const facts = canonical([record.approvedAction, record.requestedCwd, record.expires]);
+    binding.decisionDigest = crypto.createHash('sha256').update(JSON.stringify(facts)).digest('hex');
+  }
+  return binding;
 }
 
 function cleanupCreatedHandoffs() {

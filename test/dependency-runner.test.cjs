@@ -16,7 +16,7 @@ function attachHandoff(t, sessionId, record) {
   t.after(() => { try { fs.unlinkSync(record.handoff.path); } catch {} });
 }
 
-function issuedChild(t) {
+function issuedChild(t, hook = handleHook) {
   const { statePath } = require('../src/state.cjs');
   const { readRuntime } = require('../src/runtime-audit.cjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sts-child-claim-')));
@@ -35,7 +35,7 @@ function issuedChild(t) {
     });
   }
   const sessionId = 'approval', agentId = 'child';
-  const send = fields => handleHook({ session_id: sessionId, turn_id: 'turn', cwd: root, ...fields }, { dataDir: root });
+  const send = fields => hook({ session_id: sessionId, turn_id: 'turn', cwd: root, ...fields }, { dataDir: root });
   send({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit change deps=ask' });
   const parentFile = statePath(sessionId, root);
   const childFile = statePath(sessionId, root, { agentId });
@@ -75,8 +75,67 @@ function issuedChild(t) {
   const run = () => spawnSync(process.execPath, [
     path.join(__dirname, '../src/dependency-runner.cjs'), sessionId, root, record.ticket, agentId
   ], { cwd: root, encoding: 'utf8', timeout: 15000, windowsHide: true });
-  return { root, sessionId, agentId, parentFile, childFile, marker, record, run };
+  return { root, sessionId, agentId, parentFile, childFile, marker, record, run, command: retry.updatedInput.command };
 }
+
+test('the issuing hook does not load the standalone runner', () => {
+  assert.equal(Boolean(require.cache[require.resolve('../src/dependency-runner.cjs')]), false);
+});
+
+test('a relocated Codex plugin issues its own runnable command with a single-use ticket', t => {
+  const plugin = fs.mkdtempSync(path.join(os.tmpdir(), 'sts codex plugin '));
+  t.after(() => fs.rmSync(plugin, { recursive: true, force: true }));
+  fs.cpSync(path.join(__dirname, '../codex-plugin'), plugin, { recursive: true });
+  const { handleHook: installed } = require(path.join(plugin, 'src/hook-policy.cjs'));
+  const { root, command, marker, record, childFile } = issuedChild(t, installed);
+  const saved = fs.readFileSync(childFile);
+  const shell = process.platform === 'win32' ? process.env.ComSpec : '/bin/sh';
+  const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
+  const execute = () => spawnSync(shell, args, { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20000 });
+  const first = execute();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(fs.existsSync(record.handoff.path), false);
+  assert.notEqual(execute().status, 0);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+  assert.deepEqual(fs.readFileSync(childFile), saved);
+});
+
+test('a changed action, expiry or argument cannot use an issued handoff', t => {
+  const { childFile, record, run, marker } = issuedChild(t);
+  const original = fs.readFileSync(childFile);
+  for (const change of [
+    approval => { approval.approvedAction.mutability = 'read'; },
+    approval => { delete approval.handoff.bindsDecision; },
+    approval => { approval.expires += 60000; },
+    approval => { approval.argv.push('--force'); },
+    approval => { approval.requestedCwd = path.dirname(approval.targetCwd); }
+  ]) {
+    const state = JSON.parse(original);
+    change(state.actionApproval);
+    fs.writeFileSync(childFile, JSON.stringify(state));
+    assert.notEqual(run().status, 0, change.toString());
+    assert.equal(fs.existsSync(record.handoff.path), true);
+    assert.equal(fs.existsSync(marker), false);
+  }
+  fs.writeFileSync(childFile, original);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+});
+
+test('claim alone consumes the handoff, releases the lock and never starts the manager', t => {
+  const { root, sessionId, agentId, parentFile, childFile, record, marker, run } = issuedChild(t);
+  const { claimOperation } = require('../src/dependency-execution.cjs');
+  const { withCoordinationLock } = require('../src/state.cjs');
+  const original = [parentFile, childFile].map(file => fs.readFileSync(file));
+  const operation = claimOperation(sessionId, root, record.ticket, agentId);
+  assert.deepEqual(operation, { cwd: root, manager: record.manager, args: record.argv.slice(1) });
+  assert.equal(fs.existsSync(record.handoff.path), false);
+  withCoordinationLock(sessionId, root, () => assert.equal(fs.existsSync(marker), false));
+  assert.notEqual(run().status, 0);
+  assert.equal(fs.existsSync(marker), false);
+  assert.deepEqual([parentFile, childFile].map(file => fs.readFileSync(file)), original);
+});
 
 test('concurrent child hook processes preserve an issued approval, a reservation and a contract edit', async t => {
   const { root, sessionId, agentId, parentFile, childFile, record, run, marker } = issuedChild(t);
