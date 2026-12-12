@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { isTaskId } = require('./contracts.cjs');
 
 function canonicalPath(value) {
   return process.platform === 'win32' ? value.toLowerCase() : value;
@@ -24,6 +25,7 @@ function validHandoffMetadata(handoff, tempRoot) {
 
 function isLiveApproval(record, { now, tempRoot }) {
   return record && typeof record === 'object'
+    && (!Object.hasOwn(record, 'taskId') || isTaskId(record.taskId))
     && /^[a-f0-9]{64}$/.test(record.digest || '')
     && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
     && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
@@ -48,7 +50,8 @@ function isLiveApproval(record, { now, tempRoot }) {
       && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
     && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
     && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot));
+    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot)
+      && (record.taskId === undefined || record.handoff.bindsDecision === true));
 }
 
 function validDecisionAction(action) {

@@ -90,7 +90,7 @@ function proposalMessage(event, state, decision, auditEvent, responseOutcome) {
   let pending = null;
   if (available) {
     pending = approval.newPending(event, auditEvent?.eventId, Date.now(), {
-      agentId: scope.agentId, policyDigest: scope.child ? approval.policyDigest(contract) : null
+      taskId: contract.taskId, agentId: scope.agentId, policyDigest: scope.child ? approval.policyDigest(contract) : null
     });
     if (pending) {
       state.actionApproval = pending;

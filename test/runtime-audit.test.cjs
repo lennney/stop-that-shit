@@ -75,6 +75,22 @@ test('runtime audit appends metadata-only decisions with stable outcome dimensio
   }
 });
 
+test('decision evidence links the approval but omits private task and operation details', t => {
+  const directory = dataDir(t);
+  const options = { dataDir: directory };
+  const declined = recordDecision(facts(), options);
+  const taskId = '22222222-2222-4222-8222-222222222222';
+  const link = { eventId: declined.eventId, questionCallId: 'card', consumed: false };
+  const accepted = recordDecision(facts({
+    contract: { ...facts().contract, taskId },
+    approval: { ...link, taskId, question: 'PRIVATE_OPERATION', targetCwd: 'PRIVATE_DIRECTORY' }
+  }), options);
+  assert.equal(accepted.schemaVersion, 1);
+  assert.deepEqual(accepted.approval, link);
+  const file = path.join(directory, 'runtime', sessionKey(facts().sessionId) + '.jsonl');
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /PRIVATE|taskId|22222222-2222/);
+});
+
 test('runtime audit stores only a fixed analysis code and drops free-form metadata', (t) => {
   const directory = dataDir(t);
   const values = ['shell_execution_option', 'PRIVATE_COMMAND', 'toString', ['shell_execution_option'], { toString: () => 'shell_execution_option', untrustedInput: 'PRIVATE_CODE' }];

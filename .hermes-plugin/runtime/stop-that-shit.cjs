@@ -340,6 +340,7 @@ module.exports = { optionalIdentifier, readAsyncLaunched };
 'use strict';
 
 const path = require('node:path');
+const { isTaskId } = __require("src/contracts.cjs");
 
 function canonicalPath(value) {
   return process.platform === 'win32' ? value.toLowerCase() : value;
@@ -363,6 +364,7 @@ function validHandoffMetadata(handoff, tempRoot) {
 
 function isLiveApproval(record, { now, tempRoot }) {
   return record && typeof record === 'object'
+    && (!Object.hasOwn(record, 'taskId') || isTaskId(record.taskId))
     && /^[a-f0-9]{64}$/.test(record.digest || '')
     && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
     && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
@@ -387,7 +389,8 @@ function isLiveApproval(record, { now, tempRoot }) {
       && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
     && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
     && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot));
+    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot)
+      && (record.taskId === undefined || record.handoff.bindsDecision === true));
 }
 
 function validDecisionAction(action) {
@@ -451,6 +454,88 @@ function applyPromptReply(state, text, gate) {
 }
 
 module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
+
+},
+"src/contract-transition.cjs": function(module, exports, __require) {
+'use strict';
+
+const { MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES, isTaskId } = __require("src/contracts.cjs");
+
+const modes = new Set(['unconfirmed', ...MODES]);
+const hosts = new Set(['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent', 'other']);
+const sources = new Set(['default', 'directive', 'natural-explicit', 'explicit-stop', 'host', 'recovery', 'other']);
+const count = value => Number.isSafeInteger(value) && value >= 0;
+const changeValues = new Map([
+  ['mode', value => modes.has(value)], ['level', value => LEVELS.has(value)],
+  ['agents', count], ['deps', value => SCOPE_POLICIES.has(value)],
+  ['hash', value => HASH_POLICIES.has(value)], ['files', value => value === 'unbounded' || count(value)]
+]);
+
+function hostFamily(event) {
+  return hosts.has(event.host?.family) ? event.host.family : 'other';
+}
+
+function rules(paths) {
+  return Array.isArray(paths) ? [...new Set(paths)].sort() : null;
+}
+
+// Build the metadata inside the update, append it only after a successful
+// save. A reset can change identity while every visible setting stays equal.
+function contractTransition(previous, current, options = {}) {
+  const newTask = previous.taskId !== current.taskId;
+  if (previous.taskId !== undefined && !isTaskId(previous.taskId)
+      || newTask && !isTaskId(current.taskId)) throw new TypeError('Invalid task transition');
+  const changes = {};
+  const fields = { mode: 'mode', level: 'level', agentBudget: 'agents', hashPolicy: 'hash', dependencyPolicy: 'deps' };
+  for (const [field, key] of Object.entries(fields)) {
+    if (previous[field] !== current[field]) changes[key] = { from: previous[field], to: current[field] };
+  }
+  const before = rules(previous.allowedPaths);
+  const after = rules(current.allowedPaths);
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    changes.files = { from: before?.length ?? 'unbounded', to: after?.length ?? 'unbounded' };
+  }
+  if (!newTask && !Object.keys(changes).length) return null;
+  return {
+    occurredAt: (options.now ? options.now() : new Date()).toISOString(),
+    previousMode: previous.mode, nextMode: current.mode,
+    source: sources.has(current.source) ? current.source : 'other', changes, newTask
+  };
+}
+
+function readChanges(row) {
+  if (row.schemaVersion === 1) return { mode: { from: row.previousMode, to: row.nextMode } };
+  if (typeof row.newTask !== 'boolean' || !row.changes
+      || typeof row.changes !== 'object' || Array.isArray(row.changes)) return null;
+  const changes = {};
+  for (const [key, delta] of Object.entries(row.changes)) {
+    const valid = changeValues.get(key);
+    if (!valid || !delta || !valid(delta.from) || !valid(delta.to)) return null;
+    changes[key] = { from: delta.from, to: delta.to };
+  }
+  if (changes.mode ? changes.mode.from !== row.previousMode || changes.mode.to !== row.nextMode
+    : row.previousMode !== row.nextMode) return null;
+  return changes;
+}
+
+function readTransition(row) {
+  if (![1, 2].includes(row?.schemaVersion) || row.eventKind !== 'prompt.submit'
+      || typeof row.occurredAt !== 'string'
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(row.occurredAt)
+      || !Number.isFinite(Date.parse(row.occurredAt))
+      || !modes.has(row.previousMode) || !modes.has(row.nextMode)
+      || !hosts.has(row.hostFamily) || !sources.has(row.source)
+      || row.agentKey !== undefined && (typeof row.agentKey !== 'string' || !/^[0-9a-f]{24}$/.test(row.agentKey))) return null;
+  const changes = readChanges(row);
+  if (!changes) return null;
+  return {
+    kind: 'contract', occurredAt: row.occurredAt, hostFamily: row.hostFamily, source: row.source,
+    ...(row.agentKey ? { agentKey: row.agentKey } : {}),
+    changes, newTask: row.schemaVersion === 2 && row.newTask
+  };
+}
+
+module.exports = { contractTransition, hostFamily, readTransition };
 
 },
 "src/contracts.cjs": function(module, exports, __require) {
@@ -652,8 +737,13 @@ function validAgentBudget(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function isTaskId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+
 function normalizeContract(previousContract) {
   const supplied = previousContract && typeof previousContract === 'object' ? previousContract : {};
+  if (Object.hasOwn(supplied, 'taskId') && !isTaskId(supplied.taskId)) throw new SyntaxError('Invalid task identity');
   const previous = { ...defaultContract(), ...supplied };
   const suppliedAgentBudget = validAgentBudget(supplied.agentBudget);
   const concurrentAgentBudget = validAgentBudget(supplied.concurrentAgentBudget);
@@ -730,6 +820,9 @@ function narrowContract(parentContract, childContract) {
   if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
     return { ...parent };
   }
+  // A child's local restrictions survive a reset, its previous task does not.
+  if (parent.taskId === undefined) delete child.taskId;
+  else child.taskId = parent.taskId;
   return {
     ...child,
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
@@ -826,6 +919,7 @@ module.exports = {
   DEFAULT_AGENT_LIMIT,
   defaultContract,
   controlState,
+  isTaskId,
   boundaryContains,
   widensFileBoundary,
   narrowContract,
@@ -2367,6 +2461,7 @@ const { inspectDelegation } = __require("src/delegation-state.cjs");
 const { readAnnotations } = __require("src/runtime-annotations.cjs");
 const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
 const { sessionKey } = __require("src/state.cjs");
+const { contractTransition, hostFamily, readTransition } = __require("src/contract-transition.cjs");
 
 const defaults = defaultContract();
 
@@ -2384,7 +2479,7 @@ function recordModeChange(event, previousMode, contract, options = {}) {
     nextMode: contract.mode,
     source: contract.source,
     eventKind: 'prompt.submit',
-    hostFamily: ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent'].includes(event.host?.family) ? event.host.family : 'other'
+    hostFamily: hostFamily(event)
   };
   appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
 }
@@ -2393,9 +2488,31 @@ function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
 
+function recordTransition(event, transition, options = {}) {
+  const { occurredAt, previousMode, nextMode, source, changes, newTask } = transition;
+  const agentId = runtimeAgent(event);
+  const record = {
+    schemaVersion: 2, occurredAt, previousMode, nextMode, source, changes, newTask,
+    eventKind: 'prompt.submit', hostFamily: hostFamily(event),
+    ...(agentId ? { agentKey: sessionKey(agentId) } : {})
+  };
+  const checked = readTransition(record);
+  if (!checked) throw new TypeError('Invalid contract transition');
+  record.changes = checked.changes;
+  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', sessionKey(event.sessionId) + '.jsonl'), record);
+}
+
 function agentEventPath(sessionId, agentKey, options) {
   return path.join(runtimeRoot(options), 'children',
     sessionKey(sessionId), `${agentKey}.jsonl`);
+}
+
+function approvalLink(approval) {
+  if (!approval || typeof approval.eventId !== 'string' || !/^evt_[0-9a-f-]{36}$/.test(approval.eventId)
+      || typeof approval.questionCallId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(approval.questionCallId)
+      || typeof approval.consumed !== 'boolean') return null;
+  const { eventId, questionCallId, consumed } = approval;
+  return { eventId, questionCallId, consumed };
 }
 
 function recordDecision(facts, options = {}) {
@@ -2406,6 +2523,7 @@ function recordDecision(facts, options = {}) {
 
   const action = facts.action || {};
   const decision = facts.decision || {};
+  const approval = approvalLink(facts.approval);
   const activity = inspectDelegation(delegation);
   const event = {
     schemaVersion: 1,
@@ -2438,7 +2556,7 @@ function recordDecision(facts, options = {}) {
       dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
       allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
     },
-    ...(facts.approval ? { approval: facts.approval } : {}),
+    ...(approval ? { approval } : {}),
     decision: {
       policyOutcome: String(decision.outcome || 'allow'),
       family: decision.family || null,
@@ -2561,7 +2679,7 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange };
+module.exports = { readRuntime, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };
 
 },
 "src/runtime-storage.cjs": function(module, exports, __require) {
@@ -2687,15 +2805,25 @@ function effectiveChildContract(parentContract, childContract) {
   return effective;
 }
 
+function currentTask(view) {
+  // A child record holds its own policy. Only the effective contract can
+  // determine whether a saved proposal or permit still belongs to this task.
+  if (view.actionApproval && view.actionApproval.taskId !== view.contract.taskId) {
+    view.expiredApprovalEventId = view.actionApproval.eventId;
+    view.actionApproval = null;
+  }
+  return view;
+}
+
 function view(scope, state, parent) {
-  if (!scope.child) return { ...state, scope };
+  if (!scope.child) return currentTask({ ...state, scope });
   const storageError = parent.storageError || state.storageError;
   if (storageError) return { ...state, scope, storageError };
   try {
-    return {
+    return currentTask({
       ...state, scope, parentContract: parent.contract, childContract: state.contract,
       contract: effectiveChildContract(parent.contract, state.contract)
-    };
+    });
   } catch {
     return { ...state, scope, storageError: unavailable };
   }
@@ -3090,11 +3218,14 @@ const {
 } = __require("src/contracts.cjs");
 const { isLiveApproval } = __require("src/approval-record.cjs");
 
-const CURRENT_SCHEMA_VERSION = 4;
+// A complete delegation ledger became mandatory in v4. A normal session
+// stays there until a root user starts a new task.
+const LEDGER_VERSION = 4;
+const TASK_VERSION = 5;
 
 function freshState() {
   return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
+    schemaVersion: LEDGER_VERSION,
     contract: defaultContract(),
     delegation: {
       reservations: {},
@@ -3178,7 +3309,8 @@ function normalizeState(parsed, facts) {
   if (source.delegationLifecycleUnproven === true) delegation.unresolved['legacy:unproven'] = 'legacy_history_unverified';
   // Older versions could erase running work or omit it from the ledger. Even
   // an empty persisted ledger cannot establish a clean execution history.
-  if (source.schemaVersion === undefined || source.schemaVersion < CURRENT_SCHEMA_VERSION) {
+  const legacy = source.schemaVersion === undefined || source.schemaVersion < LEDGER_VERSION;
+  if (legacy) {
     delegation.unresolved['legacy:history'] = 'legacy_history_unverified';
   }
   const directiveWarning = source.directiveWarning && typeof source.directiveWarning === 'object'
@@ -3200,14 +3332,14 @@ function normalizeState(parsed, facts) {
     && Object.prototype.hasOwnProperty.call(source.delegation, 'stoppedAgentIds')
     && Object.prototype.hasOwnProperty.call(source.delegation, 'acceptedActions')
     && !Object.prototype.hasOwnProperty.call(source.delegation, 'totalAgentsUsed');
-  const migrated = source.schemaVersion !== CURRENT_SCHEMA_VERSION
+  const migrated = legacy
     || !hasCurrentContract
     || !hasCurrentDelegation
     || directiveWarning === null && source.directiveWarning !== null
     || directiveError === null && source.directiveError !== null;
   const live = isLiveApproval(source.actionApproval, facts);
   return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
+    schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
     contract,
     delegation,
     actionApproval: live ? source.actionApproval : null,
@@ -3221,6 +3353,8 @@ function normalizeState(parsed, facts) {
 }
 
 function validStoredContract(contract, schemaVersion) {
+  if (schemaVersion === TASK_VERSION && !Object.hasOwn(contract, 'taskId')) return false;
+  const strict = schemaVersion >= LEDGER_VERSION;
   const checks = {
     mode: value => value === 'unconfirmed' || MODES.has(value),
     level: value => LEVELS.has(value),
@@ -3230,7 +3364,7 @@ function validStoredContract(contract, schemaVersion) {
     allowedPaths: value => value === null || Array.isArray(value) && value.every(item => typeof item === 'string')
   };
   return Object.entries(checks).every(([key, check]) =>
-    !Object.hasOwn(contract, key) && schemaVersion !== CURRENT_SCHEMA_VERSION || check(contract[key]));
+    !strict && !Object.hasOwn(contract, key) || check(contract[key]));
 }
 
 function validStoredDelegation(value) {
@@ -3256,16 +3390,16 @@ function validStoredDelegation(value) {
 function decodeState(parsed, facts = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
       || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
-        || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
+        || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
-      || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
+      || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }
   return normalizeState(parsed, facts);
 }
 
-module.exports = { decodeState, freshState, recoveryState };
+module.exports = { TASK_VERSION, decodeState, freshState, recoveryState };
 
 },
 "src/state.cjs": function(module, exports, __require) {

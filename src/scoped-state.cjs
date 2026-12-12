@@ -45,15 +45,25 @@ function effectiveChildContract(parentContract, childContract) {
   return effective;
 }
 
+function currentTask(view) {
+  // A child record holds its own policy. Only the effective contract can
+  // determine whether a saved proposal or permit still belongs to this task.
+  if (view.actionApproval && view.actionApproval.taskId !== view.contract.taskId) {
+    view.expiredApprovalEventId = view.actionApproval.eventId;
+    view.actionApproval = null;
+  }
+  return view;
+}
+
 function view(scope, state, parent) {
-  if (!scope.child) return { ...state, scope };
+  if (!scope.child) return currentTask({ ...state, scope });
   const storageError = parent.storageError || state.storageError;
   if (storageError) return { ...state, scope, storageError };
   try {
-    return {
+    return currentTask({
       ...state, scope, parentContract: parent.contract, childContract: state.contract,
       contract: effectiveChildContract(parent.contract, state.contract)
-    };
+    });
   } catch {
     return { ...state, scope, storageError: unavailable };
   }

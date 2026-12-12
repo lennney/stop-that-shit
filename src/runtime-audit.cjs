@@ -10,6 +10,7 @@ const { inspectDelegation } = require('./delegation-state.cjs');
 const { readAnnotations } = require('./runtime-annotations.cjs');
 const { appendJsonl, scanJsonl, runtimeRoot } = require('./runtime-storage.cjs');
 const { sessionKey } = require('./state.cjs');
+const { contractTransition, hostFamily, readTransition } = require('./contract-transition.cjs');
 
 const defaults = defaultContract();
 
@@ -27,7 +28,7 @@ function recordModeChange(event, previousMode, contract, options = {}) {
     nextMode: contract.mode,
     source: contract.source,
     eventKind: 'prompt.submit',
-    hostFamily: ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent'].includes(event.host?.family) ? event.host.family : 'other'
+    hostFamily: hostFamily(event)
   };
   appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
 }
@@ -36,9 +37,31 @@ function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
 
+function recordTransition(event, transition, options = {}) {
+  const { occurredAt, previousMode, nextMode, source, changes, newTask } = transition;
+  const agentId = runtimeAgent(event);
+  const record = {
+    schemaVersion: 2, occurredAt, previousMode, nextMode, source, changes, newTask,
+    eventKind: 'prompt.submit', hostFamily: hostFamily(event),
+    ...(agentId ? { agentKey: sessionKey(agentId) } : {})
+  };
+  const checked = readTransition(record);
+  if (!checked) throw new TypeError('Invalid contract transition');
+  record.changes = checked.changes;
+  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', sessionKey(event.sessionId) + '.jsonl'), record);
+}
+
 function agentEventPath(sessionId, agentKey, options) {
   return path.join(runtimeRoot(options), 'children',
     sessionKey(sessionId), `${agentKey}.jsonl`);
+}
+
+function approvalLink(approval) {
+  if (!approval || typeof approval.eventId !== 'string' || !/^evt_[0-9a-f-]{36}$/.test(approval.eventId)
+      || typeof approval.questionCallId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(approval.questionCallId)
+      || typeof approval.consumed !== 'boolean') return null;
+  const { eventId, questionCallId, consumed } = approval;
+  return { eventId, questionCallId, consumed };
 }
 
 function recordDecision(facts, options = {}) {
@@ -49,6 +72,7 @@ function recordDecision(facts, options = {}) {
 
   const action = facts.action || {};
   const decision = facts.decision || {};
+  const approval = approvalLink(facts.approval);
   const activity = inspectDelegation(delegation);
   const event = {
     schemaVersion: 1,
@@ -81,7 +105,7 @@ function recordDecision(facts, options = {}) {
       dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
       allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
     },
-    ...(facts.approval ? { approval: facts.approval } : {}),
+    ...(approval ? { approval } : {}),
     decision: {
       policyOutcome: String(decision.outcome || 'allow'),
       family: decision.family || null,
@@ -204,4 +228,4 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange };
+module.exports = { readRuntime, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };

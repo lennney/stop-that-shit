@@ -8,6 +8,94 @@ const test = require('node:test');
 const { readState, statePath, freshState, writeState, updateSession } = require('../src/state.cjs');
 const { parseContractPrompt } = require('../src/contracts.cjs');
 
+test('v4 remains strict and trusted, v5 persists across corrections, only pre-v4 history is uncertain', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-state-version-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const { PROTOCOL_VERSION } = require('../src/control-protocol.cjs');
+  const { inspectDelegation } = require('../src/delegation-state.cjs');
+  const sessionId = 'versions';
+  const file = statePath(sessionId, dataDir);
+  const currentTask = '22222222-2222-4222-8222-222222222222';
+  const correct = () => handleControlEvent({ kind: 'prompt.submit', sessionId, protocolVersion: PROTOCOL_VERSION,
+    prompt: '$stop-that-shit change hash=allow' }, { dataDir });
+  for (const schemaVersion of [3, 4, 5]) {
+    const state = freshState();
+    state.schemaVersion = schemaVersion;
+    state.lastPromptContext = 'saved';
+    if (schemaVersion === 5) state.contract.taskId = currentTask;
+    writeState(sessionId, state, dataDir);
+    const initial = readState(sessionId, dataDir);
+    assert.equal(initial.storageError, undefined);
+    assert.equal(initial.lastPromptContext, schemaVersion === 3 ? null : 'saved');
+    assert.equal(inspectDelegation(initial.delegation).unresolvedReasons.length, schemaVersion === 3 ? 1 : 0);
+    correct();
+    const saved = JSON.parse(fs.readFileSync(file));
+    assert.equal(saved.schemaVersion, schemaVersion === 5 ? 5 : 4);
+    assert.equal(saved.contract.hashPolicy, 'allow');
+    assert.equal(saved.contract.taskId, state.contract.taskId);
+    assert.equal(inspectDelegation(saved.delegation).unresolvedReasons.length, schemaVersion === 3 ? 1 : 0);
+    if (schemaVersion < 4) continue;
+    for (const corrupt of [
+      record => { delete record.contract.mode; },
+      record => { record.delegation = null; },
+      record => { record.delegation = {}; }
+    ]) {
+      const malformed = structuredClone(saved);
+      corrupt(malformed);
+      writeState(sessionId, malformed, dataDir);
+      assert.equal(readState(sessionId, dataDir).storageError.code, 'STATE_DAMAGED');
+    }
+  }
+});
+
+test('invalid task identities and future state enter read-only recovery without rewriting the session', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-task-damage-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const { PROTOCOL_VERSION } = require('../src/control-protocol.cjs');
+  const sessionId = 'damaged';
+  const file = statePath(sessionId, dataDir);
+  const send = (kind, fields) => handleControlEvent({ kind, protocolVersion: PROTOCOL_VERSION, sessionId, ...fields }, { dataDir });
+  const id = '22222222-2222-4222-8222-222222222222';
+  const invalid = ['', null, false, 1, [id], 'invalid', '22222222-2222-2222-2222-222222222222'];
+  for (const [schemaVersion, taskId] of [[6, id], [5, undefined], ...invalid.flatMap(value => [[4, value], [5, value]])]) {
+    const state = freshState();
+    state.schemaVersion = schemaVersion;
+    state.contract = { ...state.contract, mode: 'change', level: 'guard', taskId };
+    writeState(sessionId, state, dataDir);
+    const before = fs.readFileSync(file);
+    assert.equal(readState(sessionId, dataDir).storageError?.code, 'STATE_DAMAGED');
+    assert.equal(send('action.before', { action: { name: 'read', mutability: 'read' } }).kind, 'none');
+    assert.equal(send('action.before', { action: { name: 'write', mutability: 'write' } }).kind, 'deny');
+    send('prompt.submit', { prompt: '$stop-that-shit change' });
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+});
+
+test('only the latest parent owns task identity, even with a stricter child contract', t => {
+  const scopedState = require('../src/scoped-state.cjs');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-task-scope-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sessionId = 'parent';
+  const agent = { agentId: 'worker' };
+  const parent = freshState();
+  parent.contract = parseContractPrompt('$stop-that-shit change').contract;
+  const child = freshState();
+  child.contract = parseContractPrompt('$stop-that-shit review files=src/**').contract;
+  child.contract.taskId = '11111111-1111-4111-8111-111111111111';
+  writeState(sessionId, child, dataDir, agent);
+  const inherited = () => scopedState.read({ sessionId, agent }, { dataDir }).contract;
+  writeState(sessionId, parent, dataDir);
+  assert.equal(inherited().taskId, undefined);
+  parent.contract.taskId = '22222222-2222-4222-8222-222222222222';
+  writeState(sessionId, parent, dataDir);
+  assert.equal(inherited().taskId, parent.contract.taskId);
+  assert.equal(inherited().mode, 'review');
+  assert.deepEqual(inherited().allowedPaths, ['src/**']);
+  assert.deepEqual(readState(sessionId, dataDir, agent).contract, child.contract);
+});
+
 test('a child update persists its own restrictions and ledger without copying the effective contract', t => {
   const scopedState = require('../src/scoped-state.cjs');
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-scoped-state-'));

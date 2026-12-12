@@ -55,7 +55,8 @@ OMP Extension         ----> OMP Adapter ----------/           |
 - `src/dependency-execution.cjs` issues a handoff and claims it under the
   same coordination lock used for contract updates. New handoffs bind the
   approved facts and deadline as well as the command, directory and manager.
-  Earlier handoffs retain their original payload. The standalone
+  Task-scoped handoffs also bind the private task identity. Earlier handoffs
+  without a task identity retain their original payload. The standalone
   `src/dependency-runner.cjs` launches only after claim releases the lock.
   The runner consumes the temporary handoff without editing the session file.
   A launch failure still spends the approval.
@@ -290,6 +291,24 @@ or replacing its header can introduce dependency intent. Unchanged declarations,
 removals and newly appended empty tables remain permitted. Full writes supply
 only new content, so this is intent detection, not a semantic dependency diff.
 Fragments that omit their section may remain unrecognized.
+
+Session schema v4 introduced mandatory contracts and delegation ledgers.
+Older records retain uncertain history. Ordinary v4 sessions stay at v4.
+The first successful task switch stores a v5 root with a fresh private UUID.
+Each child keeps its saved restrictions and inherits the current root task.
+Approval proposals, answers and permits must belong to that same task. A
+missing identity matches only a session that also lacks one.
+
+The older v4 runtime treats a v5 root as damaged. It can deny even child
+reads, and cannot claim an unspent child approval. Use a task-aware runtime
+or start a fresh session on downgrade. Preserve the newer files and their
+version numbers.
+
+Control events and evidence have independent versions. Decisions remain v1.
+`src/contract-transition.cjs` reads v1 mode changes and v2 contract changes.
+The latter record the fact of a switch even when all settings stay the same.
+Only committed updates enter history. File rules are reduced to counts and
+private task identities stay out of audit records.
 
 A damaged control-state file is preserved. Current-schema contract and ledger
 fields are validated before normalization; malformed counts cannot become free

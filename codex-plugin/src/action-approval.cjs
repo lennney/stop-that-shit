@@ -9,6 +9,7 @@ const { isLiveApproval, validDecisionAction } = require('./approval-record.cjs')
 const { PROPOSAL_PREFIX } = require('./approval-reply.cjs');
 const { readApprovalFacts } = require('./state.cjs');
 const { decide } = require('./decision.cjs');
+const { isTaskId } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 
 const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -68,6 +69,10 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   if (Buffer.byteLength(questionPrefix, 'utf8') > 8192) return null;
   const record = { digest: actionDigest, eventId, questionPrefix, argv, manager,
     deniedActionId: event.action.id, expires: proposalExpires, proposalExpires, status: 'pending' };
+  if (scope.taskId !== undefined) {
+    if (!isTaskId(scope.taskId)) return null;
+    record.taskId = scope.taskId;
+  }
   record.proposedAction = {
     mutability: event.action.mutability || 'unknown',
     analysisReason: event.action.analysisReason || null,
@@ -94,7 +99,7 @@ function live(record, now) {
 
 function proposalStillAllowed(record, contract, state = {}) {
   if (!live(record) || contract?.mode !== 'change' || contract?.level !== 'guard'
-      || contract?.dependencyPolicy !== 'ask') return false;
+      || contract?.dependencyPolicy !== 'ask' || record.taskId !== contract.taskId) return false;
   const saved = record.status === 'issued' ? record.approvedAction : record.proposedAction;
   if (!validDecisionAction(saved)) return saved === undefined;
   const action = { ...saved, cwd: record.targetCwd || saved.cwd, dependencyIntent: false };
