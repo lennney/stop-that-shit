@@ -75,6 +75,11 @@ the task and continue independent necessary work. Change methods when they can
 resolve the gap; an unrelated successful command cannot replace the missing
 evidence. Report an unresolved blocker accurately without claiming completion.
 
+When the same check fails again, continue only if a changed input, concrete
+counterexample, or different check can advance the diagnosis. If the feedback
+contains only a repeated failure verdict and no actionable way forward remains,
+report the unresolved behavior or missing evidence and end the turn.
+
 ## Keep the deliverable focused
 
 Report the result and relevant verification. Include a tradeoff, warning, or
