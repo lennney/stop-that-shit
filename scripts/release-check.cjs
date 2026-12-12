@@ -150,11 +150,14 @@ if (!fs.existsSync(path.join(root, 'omp', 'stop-that-shit.ts'))) fail('OMP Exten
 const hermesManifest = './.hermes-plugin/plugin.yaml';
 const hermesEntrypoint = './.hermes-plugin/__init__.py';
 const hermesRuntime = './.hermes-plugin/runtime/stop-that-shit.cjs';
-const hermesWindowsJobGuard = './.hermes-plugin/runtime/windows-job-guard.cs';
-for (const hermesPath of [hermesManifest, hermesEntrypoint, hermesRuntime, hermesWindowsJobGuard]) {
+for (const hermesPath of [hermesManifest, hermesEntrypoint, hermesRuntime, './.hermes-plugin/README.md']) {
   if (!fs.existsSync(path.join(root, hermesPath))) {
     fail(`Hermes release path is missing: ${hermesPath}`);
   }
+}
+for (const name of ['dependency-runner.cjs', 'windows-job-guard.cs']) {
+  if (!fs.existsSync(path.join(root, 'codex-plugin', 'src', name))) fail('Missing Codex runner asset: ' + name);
+  if (fs.existsSync(path.join(root, '.hermes-plugin', 'runtime', name))) fail('Unexpected Hermes runtime asset: ' + name);
 }
 if (fs.existsSync(path.join(root, 'hooks', 'stop-that-shit-hermes.cjs'))) {
   fail('legacy Hermes Shell Hook entrypoint must be removed');

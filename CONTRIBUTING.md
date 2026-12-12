@@ -56,6 +56,17 @@ After changing Codex plugin sources, run `npm run codex:build`, commit the
 generated `codex-plugin/` files, and run `npm run codex:check` to verify they
 match the sources.
 
+`scripts/plugin-plan.cjs` lists the destination, source files and expected bytes
+for Codex, Hermes and DSH. Use direct static relative CommonJS imports or Node
+built-ins in these runtimes. Declare assets and executables launched by path in
+the plan. Only the audit module reads the root package version at runtime.
+The Codex mirror and Hermes runtime are generated in a staging directory before
+replacement. Their checks permit Git checkout line endings in text files.
+
+For a DSH change run `npm run dsh:build`. It builds offline and compares the
+extracted archive with the plan. To check the same archive without rebuilding,
+run `npm run dsh:build -- --check`. Both commands accept an output directory.
+
 After changing the shared core, Hermes adapter, or package metadata, regenerate
 the Hermes bundle with `npm run hermes:build`. After changing the CaseBundle
 schema, regenerate its validator with `npm run schema:build`. Commit generated

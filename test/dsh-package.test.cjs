@@ -32,7 +32,15 @@ test('the packed DSH bundle runs its bridge outside the STS checkout', async (t)
   for (const field of ['private', 'dependencies', 'peerDependencies', 'scripts']) {
     assert.equal(manifest[field], undefined, `bundle has no ${field} field`);
   }
-  assert.ok(fs.existsSync(path.join(installed, 'src', 'windows-job-guard.cs')));
+  const { compareDirectory } = require('../scripts/plugin-files.cjs');
+  const plan = require('../scripts/plugin-plan.cjs').planPlugin(path.resolve(__dirname, '..'), 'dsh');
+  assert.deepEqual(compareDirectory(installed, plan), []);
+  for (const file of ['windows-job-guard.cs', 'dependency-runner.cjs', 'runner-command.cjs']) {
+    assert(!fs.existsSync(path.join(installed, 'src', file)), file);
+  }
+  const check = spawnSync(process.execPath, [require.resolve('../scripts/build-dsh-bundle.cjs'), '--check', temporary],
+    { cwd: temporary, encoding: 'utf8', timeout: 10000 });
+  assert.equal(check.status, 0, check.stderr);
   const patch = fs.readFileSync(path.join(installed, manifest.dsh.bundle.patch), 'utf8');
   assert.match(patch, /^\s+name: stop-that-shit-dsh\s*$/m);
 
@@ -58,4 +66,7 @@ test('the packed DSH bundle runs its bridge outside the STS checkout', async (t)
   assert.match(denied.reason, /MODE_FORBIDS_MUTATION/);
   const downstream = { kind: 'allow' };
   assert.equal(await beforeTool({ ...input, name: 'read', callId: 'read-1' }, () => downstream), downstream);
+  const { events } = require('../src/runtime-audit.cjs').readRuntime({}, { dataDir: path.join(temporary, 'sts-data') });
+  const event = events.find(item => item.decision.reasonCode === 'MODE_FORBIDS_MUTATION');
+  assert.equal(event?.policyRevision.pluginVersion, version);
 });

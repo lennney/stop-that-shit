@@ -10,7 +10,7 @@ const test = require('node:test');
 const root = path.join(__dirname, '..');
 const pluginRoot = path.join(root, '.hermes-plugin');
 const runtimePath = path.join(pluginRoot, 'runtime', 'stop-that-shit.cjs');
-const windowsJobGuardPath = path.join(pluginRoot, 'runtime', 'windows-job-guard.cs');
+const { copyBuildInputs } = require('./fixtures/plugin-build.cjs');
 const pythonCommand = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 
 function pythonPluginEnv(extra = {}) {
@@ -70,11 +70,9 @@ test('Hermes installation docs explain CLI and Gateway activation lifecycle', ()
 
 test('Hermes runtime is self-contained and handles an existing prompt envelope', () => {
   assert.ok(fs.statSync(runtimePath).isFile(), 'generated Hermes runtime must exist');
-  assert.ok(fs.statSync(windowsJobGuardPath).isFile(), 'generated Windows runner helper must sit beside the bundled runtime');
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-runtime-'));
   const copied = path.join(tempHome, 'stop-that-shit.cjs');
   fs.copyFileSync(runtimePath, copied);
-  fs.copyFileSync(windowsJobGuardPath, path.join(tempHome, 'windows-job-guard.cs'));
   const input = JSON.stringify({ hook_event_name: 'pre_llm_call', session_id: 'bundle-test-session', extra: { user_message: 'review this read-only task' } });
   const result = spawnSync(process.execPath, [copied], { input: `${input}\n`, encoding: 'utf8', env: { ...process.env, HERMES_HOME: tempHome } });
   assert.equal(result.status, 0, result.stderr);
@@ -82,51 +80,40 @@ test('Hermes runtime is self-contained and handles an existing prompt envelope',
   fs.rmSync(tempHome, { recursive: true, force: true });
 });
 
-test('hermes:check detects a modified generated runtime', () => {
+test('hermes:check validates the committed generated runtime', () => {
   const result = spawnSync(process.execPath, ['scripts/build-hermes-plugin.cjs', '--check'], { cwd: root, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /unchanged|up to date|deterministic/i);
 });
 
-test('hermes:check detects a missing generated Windows runner helper', t => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-helper-check-'));
+function isolatedHermesCheckout(t) {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-build-'));
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-  fs.cpSync(path.join(root, 'src'), path.join(tempRoot, 'src'), { recursive: true });
-  fs.mkdirSync(path.join(tempRoot, 'scripts'), { recursive: true });
-  fs.mkdirSync(path.join(tempRoot, '.hermes-plugin', 'runtime'), { recursive: true });
-  fs.copyFileSync(path.join(root, 'package.json'), path.join(tempRoot, 'package.json'));
-  fs.copyFileSync(path.join(root, 'scripts', 'build-hermes-plugin.cjs'), path.join(tempRoot, 'scripts', 'build-hermes-plugin.cjs'));
-  fs.cpSync(path.dirname(require.resolve('acorn/package.json')), path.join(tempRoot, 'node_modules/acorn'), { recursive: true });
-  fs.copyFileSync(runtimePath, path.join(tempRoot, '.hermes-plugin', 'runtime', 'stop-that-shit.cjs'));
-  const result = spawnSync(process.execPath, ['scripts/build-hermes-plugin.cjs', '--check'], {
+  copyBuildInputs(tempRoot, 'build-hermes-plugin.cjs', ['src', '.hermes-plugin', 'package.json']);
+  return tempRoot;
+}
+
+test('hermes:check reports missing, extra and edited files without rewriting them', t => {
+  const tempRoot = isolatedHermesCheckout(t);
+  const dir = path.join(tempRoot, '.hermes-plugin', 'runtime');
+  const file = path.join(dir, 'stop-that-shit.cjs');
+  const check = () => spawnSync(process.execPath, ['scripts/build-hermes-plugin.cjs', '--check'], {
     cwd: tempRoot, encoding: 'utf8'
   });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /stale/i);
+  fs.unlinkSync(file);
+  assert.match(check().stderr, /missing stop-that-shit\.cjs/);
+  assert.equal(fs.existsSync(file), false);
+  fs.writeFileSync(file, 'outdated');
+  fs.writeFileSync(path.join(dir, 'windows-job-guard.cs'), 'obsolete');
+  const stale = check();
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /stale stop-that-shit\.cjs/);
+  assert.match(stale.stderr, /extra windows-job-guard\.cs/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'outdated');
 });
 
 test('hermes:check is invariant to CRLF checkout conversion', (t) => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-hermes-crlf-checkout-'));
-  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-
-  fs.cpSync(path.join(root, 'src'), path.join(tempRoot, 'src'), { recursive: true });
-  fs.mkdirSync(path.join(tempRoot, 'scripts'), { recursive: true });
-  fs.mkdirSync(path.join(tempRoot, '.hermes-plugin', 'runtime'), { recursive: true });
-  fs.copyFileSync(path.join(root, 'package.json'), path.join(tempRoot, 'package.json'));
-  fs.copyFileSync(
-    path.join(root, 'scripts', 'build-hermes-plugin.cjs'),
-    path.join(tempRoot, 'scripts', 'build-hermes-plugin.cjs')
-  );
-  fs.cpSync(path.dirname(require.resolve('acorn/package.json')), path.join(tempRoot, 'node_modules/acorn'), { recursive: true });
-  fs.copyFileSync(
-    runtimePath,
-    path.join(tempRoot, '.hermes-plugin', 'runtime', 'stop-that-shit.cjs')
-  );
-  fs.copyFileSync(
-    windowsJobGuardPath,
-    path.join(tempRoot, '.hermes-plugin', 'runtime', 'windows-job-guard.cs')
-  );
-
+  const tempRoot = isolatedHermesCheckout(t);
   const convertTreeToCrlf = (target) => {
     for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
       const child = path.join(target, entry.name);
