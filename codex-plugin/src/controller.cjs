@@ -2,7 +2,7 @@
 
 const { defaultContract, parseContractPrompt, widensFileBoundary } = require('./contracts.cjs');
 const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = require('./control-format.cjs');
-const { assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
+const { REASONS, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = require('./decision.cjs');
@@ -31,7 +31,7 @@ function temporaryStateDenial(event, options, error, state = null) {
   const result = {
     outcome: 'deny_and_explain',
     family: 'S',
-    reasonCode: 'SESSION_STATE_UNAVAILABLE',
+    reasonCode: REASONS.SESSION_STATE_UNAVAILABLE,
     explanation: 'The session state could not be verified or updated, so this delegated action was denied temporarily.',
     nextStep: 'Retry after session state storage is available.'
   };
@@ -80,7 +80,7 @@ function handlePromptStorageFailure(event, options, error) {
     state = scopedState.read(event, options);
   } catch (readError) {
     if (!isStateStorageError(readError)) throw readError;
-    return promptNotice(`SESSION_STATE_UNAVAILABLE (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
+    return promptNotice(`${REASONS.SESSION_STATE_UNAVAILABLE} (${storageErrorCode(readError)}): this prompt result could not be confirmed. Check $stop-that-shit status before relying on a contract change.`);
   }
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   const parsed = parsePrompt(event, state);

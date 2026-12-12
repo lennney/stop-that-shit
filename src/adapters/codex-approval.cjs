@@ -1,6 +1,7 @@
 'use strict';
 
 const approval = require('../action-approval.cjs');
+const { REASONS } = require('../control-protocol.cjs');
 const { decisionMessage } = require('../control-format.cjs');
 const { decide } = require('../decision.cjs');
 const { inspectDelegation } = require('../delegation-state.cjs');
@@ -121,7 +122,7 @@ function before(event, state, options) {
     delete record.ticket;
     delete record.handoff;
   }
-  if (result.reasonCode === 'DEPENDENCY_NOT_AUTHORIZED' && matchesScope(record, scope)
+  if (result.reasonCode === REASONS.DEPENDENCY_NOT_AUTHORIZED && matchesScope(record, scope)
       && ['approved', 'issued'].includes(record.status) && action.id !== record.deniedActionId
       && approval.digest(event) === record.digest && approval.cardStillAllowed(record, state)) {
     const remaining = decide({ contract, action: { ...action, dependencyIntent: false }, delegation: summary, state });
@@ -129,7 +130,7 @@ function before(event, state, options) {
       try { return issue(event, state, options, remaining); }
       catch (error) {
         result = {
-          outcome: 'deny_and_explain', family: 'S', reasonCode: 'APPROVED_LAUNCHER_UNAVAILABLE',
+          outcome: 'deny_and_explain', family: 'S', reasonCode: REASONS.APPROVED_LAUNCHER_UNAVAILABLE,
           explanation: error.message,
           nextStep: 'The one-time approval remains unused. Retry after restoring a verifiable system PowerShell launcher path.'
         };
@@ -137,7 +138,7 @@ function before(event, state, options) {
     }
   }
   if (result.outcome === 'allow' && isQuestion(action) && !register(state, action)) {
-    result = { outcome: 'deny_and_explain', family: 'S', reasonCode: 'APPROVAL_QUESTION_INVALID',
+    result = { outcome: 'deny_and_explain', family: 'S', reasonCode: REASONS.APPROVAL_QUESTION_INVALID,
       explanation: 'The approval question is expired, already registered, no longer allowed by the current contract, or does not match the pending operation and an existing absolute directory.',
       nextStep: 'Request a fresh approval for the specific operation; do not display an unbound card.' };
   }
@@ -146,7 +147,7 @@ function before(event, state, options) {
     : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
   const auditEvent = recordDecision({ sessionId: event.sessionId, agent: event.agent, action: event.action,
     contract, delegation: state.delegation, decision: result, responseOutcome }, options);
-  const message = denied && result.reasonCode === 'DEPENDENCY_NOT_AUTHORIZED' && contract.dependencyPolicy === 'ask'
+  const message = denied && result.reasonCode === REASONS.DEPENDENCY_NOT_AUTHORIZED && contract.dependencyPolicy === 'ask'
       && contract.mode === 'change' && contract.level === 'guard'
     ? proposalMessage(event, state, result, auditEvent, responseOutcome)
     : decisionMessage(result, contract, auditEvent, responseOutcome);

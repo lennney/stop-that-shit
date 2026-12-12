@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const pluginVersion = require('../package.json').version;
-const { PROTOCOL_VERSION, isShellAnalysisReason } = require('./control-protocol.cjs');
+const { REASONS, PROTOCOL_VERSION, isShellAnalysisReason } = require('./control-protocol.cjs');
 const { controlState, defaultContract } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 const { readAnnotations } = require('./runtime-annotations.cjs');
@@ -85,7 +85,7 @@ function recordDecision(facts, options = {}) {
     decision: {
       policyOutcome: String(decision.outcome || 'allow'),
       family: decision.family || null,
-      reasonCode: String(decision.reasonCode || 'WITHIN_CONTRACT'),
+      reasonCode: String(decision.reasonCode || REASONS.WITHIN_CONTRACT),
       ...(typeof facts.storageErrorCode === 'string' && /^[A-Z][A-Z0-9_]*$/.test(facts.storageErrorCode)
         ? { storageErrorCode: facts.storageErrorCode } : {}),
       responseOutcome: String(facts.responseOutcome || 'none'),

@@ -108,6 +108,11 @@ if (!fs.existsSync(path.join(root, openCodeEntrypoint))) fail('OpenCode package 
 const stsEntrypoint = './scripts/sts.cjs';
 const stsPackageFiles = [
   'scripts/sts.cjs',
+  'scripts/host-doctor.cjs',
+  'scripts/case-report.cjs',
+  'scripts/writing-cases.cjs',
+  'scripts/response-acceptance.cjs',
+  'evals/stss/cases/',
   'scripts/case-bundle-lib.cjs',
   'scripts/generated/case-bundle-v1-validator.cjs'
 ];

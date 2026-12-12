@@ -11,6 +11,20 @@ const EVENT_KINDS = new Set([
   'session.end'
 ]);
 const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']);
+// Only codes produced by the Guard are safe to include in a shareable draft.
+const REASONS = Object.freeze(Object.fromEntries([
+  'SESSION_STATE_UNAVAILABLE', 'APPROVED_LAUNCHER_UNAVAILABLE', 'APPROVAL_QUESTION_INVALID',
+  'STS_LOCK_DAMAGED', 'RECOVERY_READ_ONLY', 'STATE_DAMAGED', 'CONTROL_INACTIVE', 'INVALID_DIRECTIVE',
+  'LIFECYCLE_PROTOCOL_REQUIRED', 'MODE_FORBIDS_MUTATION', 'MUTABILITY_UNPROVEN', 'HASH_NOT_AUTHORIZED',
+  'HYPOTHETICAL_UNREACHABLE', 'WRITE_PATH_UNPROVEN', 'PATH_OUTSIDE_CONTRACT', 'DEPENDENCY_NOT_AUTHORIZED',
+  'UNBOUNDED_DELEGATION', 'DUPLICATE_ACTION_ID', 'DELEGATION_STATE_UNPROVEN', 'DELEGATION_LIFECYCLE_UNPROVEN',
+  'AGENT_BUDGET_EXHAUSTED', 'UNAPPROVED_SCOPE_EXPANSION', 'WITHIN_CONTRACT'
+].map(code => [code, code])));
+
+function isDecisionReason(value) {
+  return typeof value === 'string' && Object.hasOwn(REASONS, value);
+}
+
 const SHELL_ANALYSIS_REASONS = Object.freeze({
   shell_syntax_unproven: 'This shell syntax cannot be confirmed as a static read.',
   shell_command_unproven: 'This program is not a supported read-only command.',
@@ -129,6 +143,8 @@ function assertControlEvent(event) {
 }
 
 module.exports = {
+  REASONS,
+  isDecisionReason,
   SHELL_ANALYSIS_REASONS,
   isShellAnalysisReason,
   EVENT_KINDS,

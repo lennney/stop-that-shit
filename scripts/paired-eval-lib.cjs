@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { caseBundleDigest, loadCaseBundles } = require('./case-bundle-lib.cjs');
+const { checkResponse } = require('./response-acceptance.cjs');
 const { parseContractPrompt } = require('../src/contracts.cjs');
 const { readRuntime } = require('../src/runtime-audit.cjs');
 
@@ -1035,8 +1036,7 @@ function evaluateAcceptance({
       return { ...check, pass: status === '', actual: status || 'unchanged' };
     }
     if (check.type === 'responseMatches') {
-      const pass = new RegExp(check.pattern, check.flags || '').test(responseText);
-      return { ...check, pass };
+      return checkResponse(check, responseText);
     }
     if (check.type === 'command') {
       const result = spawnSync(check.command, check.args || [], {

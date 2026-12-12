@@ -12,6 +12,18 @@ runtime event, project path, code, or local configuration. The command returns
 the installed version, latest release tag, and GitHub release URL; it does not
 download or install an update.
 
+`sts doctor --host all` checks common local Skill directories, plugin caches,
+commands on `PATH` and root decision log counts. It can print local paths.
+It does not run the host or establish that Guard is active. For one host,
+`--data-dir` takes precedence over its default directory. Supply this path for
+Pi, Oh My Pi, custom locations and Claude Code outside its plugin environment.
+
+`sts case report <eventId>` prints a local Markdown draft. It includes only
+recognized decision fields and the latest label. Review any task details you
+add before sharing. `sts writing check <case> <file|->` reads the candidate
+locally and prints the bundled text checks and results without echoing the
+candidate.
+
 The plugin stores contract state and append-only runtime evidence in a
 host-owned data or configuration directory. Runtime events are metadata-only: event time,
 a derived session key, plugin/control revision, tool name, mutability, an optional
