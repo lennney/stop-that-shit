@@ -12,6 +12,21 @@ function decideTool(contract, name, input, cwd = '/repo') {
   });
 }
 
+test('DSH terminal and message tools keep native mutability and independent path fallback', () => {
+  const input = { file_path: 'docs/extra.md' };
+  for (const [name, mutability, paths, reason] of [
+    ['terminal_read', 'read', [], 'WITHIN_CONTRACT'],
+    ['terminal_send', 'write', ['docs/extra.md'], 'PATH_OUTSIDE_CONTRACT'],
+    ['terminal_signal', 'write', [], 'WRITE_PATH_UNPROVEN'],
+    ['send_message', 'control', ['docs/extra.md'], 'PATH_OUTSIDE_CONTRACT']
+  ]) {
+    const action = analyzeDshTool(name, input, '/repo');
+    assert.equal(action.mutability, mutability, name);
+    assert.deepEqual(action.affectedPaths, paths, name);
+    assert.equal(decideTool({ mode: 'change', allowedPaths: ['src/**'] }, name, input).reasonCode, reason, name);
+  }
+});
+
 test('DSH review blocks scheduled-task mutations and lets schedule inspection continue', () => {
   const contract = { mode: 'review' };
   const mutations = [

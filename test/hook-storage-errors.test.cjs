@@ -161,21 +161,31 @@ test('a failed reservation write denies launch and a later successful write can 
   const { dataDir, sessionId } = fixture(t, 'write-failure', {
     mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
   });
+  const file = statePath(sessionId, dataDir);
+  const saved = fs.readFileSync(file);
   const before = id => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId,
     kind: 'action.before', action: { id, name: 'Agent', mutability: 'delegate' }
   }, { dataDir });
   const original = fs.renameSync;
   fs.renameSync = function (source, destination, ...args) {
-    if (destination === statePath(sessionId, dataDir)) throw Object.assign(new Error('write failure'), { code: 'EIO' });
+    if (destination === file) throw Object.assign(new Error('write failure'), { code: 'EIO' });
     return original.call(this, source, destination, ...args);
   };
   try {
-    assert.equal(before('A').decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    const failed = before('A');
+    assert.equal(failed.kind, 'deny');
+    assert.equal(failed.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.match(failed.message, /SESSION_STATE_UNAVAILABLE \(EIO\)/);
+    const audit = readRuntime({ sessionId, eventId: failed.eventId }, { dataDir }).events[0];
+    assert.equal(audit.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.equal(audit.decision.storageErrorCode, 'EIO');
   } finally {
     fs.renameSync = original;
   }
+  assert.deepEqual(fs.readFileSync(file), saved);
   assert.equal(inspectDelegation(readState(sessionId, dataDir).delegation).reservedUpperBound, 0);
   assert.equal(before('B').kind, 'none');
+  assert.deepEqual(readState(sessionId, dataDir).delegation.acceptedActions, { B: 1 });
   assert.equal(before('C').decision.reasonCode, 'AGENT_BUDGET_EXHAUSTED');
 });
 

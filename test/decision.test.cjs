@@ -101,6 +101,63 @@ test('file boundary requires approval when an unknown action omits affected path
   assert.equal(actual.reasonCode, 'WRITE_PATH_UNPROVEN');
 });
 
+test('file boundaries preserve decisions across 10,000 combinations of policy, action, and path', () => {
+  const within = ['allow', 'WITHIN_CONTRACT'];
+  const allWithin = Array(5).fill(within);
+  const inactive = Array(5).fill(['allow', 'CONTROL_INACTIVE']);
+  const changes = (reject, ask) => {
+    const outside = [reject, 'PATH_OUTSIDE_CONTRACT'];
+    const unproven = [ask, 'WRITE_PATH_UNPROVEN'];
+    const scoped = [within, within, outside, outside, unproven];
+    return [scoped, scoped, allWithin, [within, outside, outside, outside, unproven], allWithin];
+  };
+  const reviews = (reject, ask) => {
+    const write = [reject, 'MODE_FORBIDS_MUTATION'];
+    return Array(5).fill([within, write, write, write, [ask, 'MUTABILITY_UNPROVEN']]);
+  };
+  const profiles = [
+    ['change', 'guard', changes('deny_and_explain', 'require_user_approval')],
+    ['change', 'watch', changes('report_and_defer', 'report_and_defer')],
+    ['review', 'guard', reviews('deny_and_explain', 'require_user_approval')],
+    ['review', 'watch', reviews('report_and_defer', 'report_and_defer')],
+    ['change', 'off', Array(5).fill(inactive)],
+  ];
+  const windowsPath = (value) => value.replaceAll('/', '\\');
+  const pathForms = [
+    ['/repo', (value) => value],
+    ['/repo', (value) => `/repo/${value}`],
+    ['/repo', (value) => `./${value}`],
+    ['/repo', (value) => `/repo/other/../${value}`],
+    ['D:\\repo', windowsPath],
+    ['D:\\repo', (value) => windowsPath(`D:/repo/${value}`)],
+    ['D:\\repo', (value) => windowsPath(`D:/repo/other/../${value}`)],
+    ['D:\\repo', (value) => `d:/REPO/${value.toUpperCase()}`],
+  ];
+  const directories = ['app', 'ui', '模块', 'my tools', 'nested/pkg', 'a.b', 'plugin-v2', 'workspace_1', 'legacy', 'pkg@next'];
+  let checked = 0;
+  for (const directory of directories) {
+    const target = `${directory}/conf.txt`;
+    const neighbor = `${directory}-extra/conf.txt`;
+    const scopes = [[target], [`${directory}/**`], ['**'], [], null];
+    const actions = [['read', []], ['write', [target]], ['write', [neighbor]], ['write', [target, neighbor]], ['unknown', []]];
+    for (const [cwd, form] of pathForms) {
+      for (const [mode, level, expectedByScope] of profiles) {
+        for (const [scopeIndex, allowedPaths] of scopes.entries()) {
+          for (const [actionIndex, [mutability, paths]] of actions.entries()) {
+            const contract = { mode, level, allowedPaths };
+            const action = { mutability, cwd, affectedPaths: paths.map(form) };
+            const { outcome, reasonCode } = decide({ contract, action });
+            assert.deepEqual([outcome, reasonCode], expectedByScope[scopeIndex][actionIndex],
+              JSON.stringify({ contract, action }));
+            checked++;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked, 10_000);
+});
+
 test('delegation limit checks the complete batch against active usage', () => {
   const allowed = decide({
     contract: { mode: 'change', level: 'guard', agentBudget: 3 },
