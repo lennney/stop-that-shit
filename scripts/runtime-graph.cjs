@@ -76,8 +76,10 @@ function collectImports({ id, source, imports }, resolve) {
   walk(syntax);
 }
 
+const nonPortablePath = /[\\:\0]/;
+
 function sourcePath(id) {
-  return id.startsWith('src/') && !/[\\:\0]/.test(id) && !id.split('/').includes('node_modules');
+  return id.startsWith('src/') && !id.split('/').includes('node_modules');
 }
 
 function resolveRelative(base, request, from, inspect) {
@@ -105,7 +107,7 @@ function collectRuntime(root, entries) {
   const stats = new Map();
   if (!fs.lstatSync(root).isDirectory()) throw new Error(`Expected a non-link runtime directory: ${root}`);
   for (const id of entries) {
-    if (id !== path.posix.normalize(id)
+    if (nonPortablePath.test(id) || id !== path.posix.normalize(id)
         || !(sourcePath(id) || id === 'hooks/stop-that-shit.cjs' || id === 'dsh/lib/bridge.cjs')) {
       throw new Error(`Unsupported runtime entry: ${id}`);
     }
@@ -145,6 +147,10 @@ function collectRuntime(root, entries) {
     if (isBuiltin(request)) return null;
     if (!/^\.{1,2}(\/|$)/.test(request)) {
       throw new Error(`Unsupported external require ${request} from ${from}`);
+    }
+    // Check before normalization: ".." can hide a Windows separator.
+    if (nonPortablePath.test(request)) {
+      throw new Error(`Unsupported non-portable require ${request} from ${from}`);
     }
     const base = path.posix.join(path.posix.dirname(from), request).replace(/\/$/, '');
     if (base === 'package.json') {

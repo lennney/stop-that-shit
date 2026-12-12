@@ -112,7 +112,8 @@ test('runtime files stay inside src or the explicitly selected launchers', t => 
   });
   for (const request of [
     'hidden', 'node:unknown', './node_modules/pkg', '../scripts/task.cjs', '../' + hook,
-    '../../outside.cjs', '/absolute', 'file:///absolute', '..\\scripts\\task.cjs'
+    '../../outside.cjs', '/absolute', 'file:///absolute', '..\\scripts\\task.cjs',
+    './sub\\inner/../hidden'
   ]) {
     fs.writeFileSync(path.join(root, 'src/start.cjs'), `require(${JSON.stringify(request)})`);
     assert.throws(() => collectRuntime(root, ['src/start.cjs']), /Unsupported.*src\/start\.cjs/, request);
