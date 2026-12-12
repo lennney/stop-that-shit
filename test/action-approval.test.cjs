@@ -18,6 +18,172 @@ test.after(() => {
   process.env.PATH = previousPath;
   fs.rmSync(managerFixture, { recursive: true, force: true });
 });
+function asyncCard(t, sessionId) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-async-card-'));
+  const { readState, statePath } = require('../src/state.cjs');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const base = { session_id: sessionId, cwd: process.cwd() };
+  const options = { dataDir };
+  const prompt = text => handleHook({ ...base, hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+  const before = (id, tool_name, tool_input) => handleHook({ ...base, hook_event_name: 'PreToolUse',
+    tool_name, tool_use_id: id, tool_input }, options);
+  const install = id => before(id, 'Bash', { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' });
+  prompt('$stop-that-shit change deps=ask -- work');
+  const denied = install('install');
+  const card = /Approval question: (.+)\nApproval options: (.+) \| (.+)/.exec(denied.hookSpecificOutput.permissionDecisionReason);
+  assert.ok(card);
+  const question = card[1].replace('<absolute canonical directory>', fs.realpathSync(base.cwd));
+  assert.equal(before('question', 'request_user_input_async', {
+    questions: [{ title: question, options: [card[2], card[3]] }]
+  }), null);
+  const questionItemId = JSON.stringify(['request_user_input_async', 'question', 0]);
+  const reply = answer => `<send_user_message_question_reply>${JSON.stringify([{ questionItemId, question, answer }])}</send_user_message_question_reply>`;
+  return { prompt, before, install, options, sessionId, yes: reply(card[2]), no: reply(card[3]),
+    file: statePath(sessionId, dataDir), approval: () => readState(sessionId, dataDir).actionApproval };
+}
+
+function failSave(file, operation) {
+  const rename = fs.renameSync;
+  fs.renameSync = (source, target) => {
+    if (target === file) throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' });
+    return rename(source, target);
+  };
+  try { return operation(); }
+  finally { fs.renameSync = rename; }
+}
+
+test('an async decision is acknowledged only after its session update commits', t => {
+  const card = asyncCard(t, 'failed-reply');
+  const original = fs.readFileSync(card.file);
+  for (const reply of [card.yes, card.no]) {
+    const result = failSave(card.file, () => card.prompt(reply));
+    assert.match(result.hookSpecificOutput.additionalContext, /No one-time approval was accepted/);
+    assert.deepEqual(fs.readFileSync(card.file), original);
+    assert.equal(card.install('before-recovery').hookSpecificOutput.permissionDecision, 'deny');
+  }
+  assert.match(card.prompt(card.yes).hookSpecificOutput.additionalContext, /One-time approval is available/);
+  assert.equal(card.approval().status, 'approved');
+  assert.equal(card.install('after-recovery').hookSpecificOutput.permissionDecision, 'allow');
+});
+
+test('only the Codex adapter can apply a matching reply to its registered question', t => {
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const { handleHermesHook } = require('../src/adapters/hermes-hooks.cjs');
+  const card = asyncCard(t, 'adapter-bound');
+  const pending = card.approval();
+  const event = { protocolVersion: 2, kind: 'prompt.submit', sessionId: card.sessionId,
+    host: { family: 'codex' }, prompt: card.yes };
+  assert.match(handleControlEvent(event, card.options).text, /No one-time approval was accepted/);
+  const hermes = text => handleHermesHook({ hook_event_name: 'pre_llm_call', session_id: card.sessionId,
+    extra: { user_message: text } }, card.options);
+  assert.equal(hermes('Continue the same task.'), null);
+  assert.match(hermes(card.yes).context, /No one-time approval was accepted/);
+  assert.deepEqual(card.approval(), pending);
+  assert.match(card.prompt(card.yes).hookSpecificOutput.additionalContext, /One-time approval is available/);
+  const approved = card.approval();
+  assert.equal(approved.status, 'approved');
+  assert.match(card.prompt(card.yes).hookSpecificOutput.additionalContext, /No one-time approval was accepted/);
+  assert.deepEqual(card.approval(), approved);
+});
+
+test('two hook processes submitting opposite answers can commit only one decision', async t => {
+  const invoke = require('node:util').promisify(require('node:child_process').execFile);
+  const card = asyncCard(t, 'answer-race');
+  const answer = async prompt => {
+    const { stdout } = await invoke(process.execPath, ['-e', `
+      const { handleHook } = require(process.argv[1]);
+      const result = handleHook(JSON.parse(process.argv[2]), { dataDir: process.cwd() });
+      process.stdout.write(result.hookSpecificOutput.additionalContext);
+    `, require.resolve('../src/hook-policy.cjs'), JSON.stringify({
+      hook_event_name: 'UserPromptSubmit', session_id: card.sessionId, prompt
+    })], { cwd: card.options.dataDir, timeout: 15000, windowsHide: true });
+    return stdout;
+  };
+  const [yes, no] = await Promise.all([answer(card.yes), answer(card.no)]);
+  const granted = card.approval().status === 'approved';
+  assert.match(granted ? yes : no, granted ? /One-time approval is available/ : /One-time approval .* was denied/);
+  assert.match(granted ? no : yes, /No one-time approval was accepted/);
+  assert.equal(card.install('retry').hookSpecificOutput.permissionDecision, granted ? 'allow' : 'deny');
+});
+
+test('an ordinary async clarification does not wait for or rewrite the approval ledger', t => {
+  const { acquireSessionLock } = require('../src/state.cjs');
+  const card = asyncCard(t, 'ordinary-async');
+  const pending = card.approval();
+  const release = acquireSessionLock(card.sessionId, card.options.dataDir);
+  try {
+    assert.equal(card.before('question', 'request_user_input_async', {
+      questions: [{ title: 'Which option should I use?', options: ['A', 'B'] }]
+    }), null);
+  } finally { release(); }
+  assert.deepEqual(card.approval(), pending);
+  assert.match(card.prompt(card.yes).hookSpecificOutput.additionalContext, /One-time approval is available/);
+});
+
+test('the command must still match the displayed approval both at reply and at handoff', t => {
+  const { readState, writeState } = require('../src/state.cjs');
+  const alterCommand = card => {
+    const state = readState(card.sessionId, card.options.dataDir);
+    state.actionApproval.argv.push('--different-operation');
+    writeState(card.sessionId, state, card.options.dataDir);
+  };
+  const first = asyncCard(t, 'before-answer');
+  alterCommand(first);
+  assert.match(first.prompt(first.yes).hookSpecificOutput.additionalContext, /No one-time approval was accepted/);
+  assert.equal(first.install('retry').hookSpecificOutput.permissionDecision, 'deny');
+
+  const second = asyncCard(t, 'before-issuance');
+  second.prompt('$stop-that-shit change deps=ask hash=allow');
+  assert.match(second.prompt(second.yes).hookSpecificOutput.additionalContext, /One-time approval is available/);
+  alterCommand(second);
+  assert.equal(second.install('retry').hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(second.approval().handoff, undefined);
+
+  const valid = asyncCard(t, 'same-command');
+  valid.prompt('$stop-that-shit change deps=ask hash=allow');
+  assert.match(valid.prompt(valid.yes).hookSpecificOutput.additionalContext, /One-time approval is available/);
+  valid.prompt('$stop-that-shit change deps=ask hash=deny');
+  assert.equal(valid.install('retry').hookSpecificOutput.permissionDecision, 'allow');
+});
+
+test('failed issuance discards only the new handoff and records no successful rewrite', t => {
+  const { readRuntime } = require('../src/runtime-audit.cjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sts-orphan-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const key of ['TEMP', 'TMP', 'TMPDIR']) {
+    const original = process.env[key];
+    process.env[key] = root;
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  const kept = asyncCard(t, 'issued');
+  const fresh = asyncCard(t, 'approved');
+  kept.prompt(kept.yes);
+  fresh.prompt(fresh.yes);
+  const first = kept.install('issue').hookSpecificOutput;
+  assert.equal(first.permissionDecision, 'allow');
+  const { handoff } = kept.approval();
+  const bytes = fs.readFileSync(handoff.path);
+  assert.equal(path.dirname(handoff.tempRoot), root);
+  const approvals = card => readRuntime({ sessionId: card.sessionId }, card.options).events.filter(event => event.approval);
+  for (const card of [fresh, kept]) {
+    const original = fs.readFileSync(card.file);
+    const count = approvals(card).length;
+    const refused = failSave(card.file, () => card.install('save-fails')).hookSpecificOutput;
+    assert.equal(refused.permissionDecision, 'deny');
+    assert.equal(refused.updatedInput, undefined);
+    assert.deepEqual(fs.readFileSync(card.file), original);
+    assert.deepEqual(fs.readdirSync(handoff.tempRoot), [path.basename(handoff.path)]);
+    assert.deepEqual(fs.readFileSync(handoff.path), bytes);
+    assert.equal(approvals(card).length, count);
+  }
+  assert.deepEqual(kept.install('reuse').hookSpecificOutput.updatedInput, first.updatedInput);
+  assert.equal(fresh.install('after-recovery').hookSpecificOutput.permissionDecision, 'allow');
+  assert.equal(approvals(fresh).length, 1);
+});
+
 test('explicit card authorizes only the exact denied dependency action once',t=>{
  const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'sts-action-'));t.after(()=>fs.rmSync(dataDir,{recursive:true,force:true}));const options={dataDir};const base={session_id:'approval-test',turn_id:'t',cwd:process.cwd()};
  const prompt=prompt=>handleHook({...base,hook_event_name:'UserPromptSubmit',prompt},options);
@@ -230,10 +396,10 @@ test('only the exact synchronous tool result can approve or deny the registered 
  const codexPost=toControlEvent({...base,hook_event_name:'PostToolUse',tool_name:'request_user_input',tool_use_id:'native-call',
   tool_input:{questions:[question]},tool_response:{answers:{'sync-question':{answers:[match[2]]}}}});
  expectedMtime=ageStateFile();
- for (const event of [{...codexPost,host:{family:'claude'}},{...codexPost,host:undefined}]) {
+ for (const event of [codexPost,{...codexPost,host:{family:'claude'}},{...codexPost,host:undefined}]) {
   handleControlEvent(event,opt);
   assert.equal(state().status,'question');
-  assert.equal(fs.statSync(stateFile).mtimeMs,expectedMtime,'unsupported host result does not write the session ledger');
+  assert.equal(fs.statSync(stateFile).mtimeMs,expectedMtime,'without the Codex adapter an answer cannot write the session ledger');
  }
  expectedMtime=ageStateFile();
  after('native-call',question,{answers:{'sync-question':{answers:[match[2]]}}},{cwd:os.tmpdir()});

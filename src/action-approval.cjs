@@ -6,6 +6,7 @@ const path = require('node:path');
 const { directDependencyArguments } = require('./shell-analysis.cjs');
 const { resolveManager } = require('./dependency-manager.cjs');
 const { isLiveApproval, validDecisionAction } = require('./approval-record.cjs');
+const { PROPOSAL_PREFIX, approvalReply } = require('./approval-reply.cjs');
 const { readApprovalFacts } = require('./state.cjs');
 const { decide } = require('./decision.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
@@ -14,7 +15,6 @@ const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const PERMIT_TTL_MS = 10 * 60 * 1000;
 const YES = 'Allow this operation once';
 const NO = 'Deny this operation';
-const PROPOSAL_PREFIX = 'Allow this controlled child operation once';
 const SYNC_HEADER = 'Approval';
 const YES_DESCRIPTION = 'Authorize this operation once.';
 const NO_DESCRIPTION = 'Do not authorize this operation.';
@@ -50,6 +50,10 @@ function policyDigest(contract) {
   return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
 }
 
+function operationText({ argv, manager, eventId }) {
+  return `${JSON.stringify(argv)} using ${JSON.stringify(manager.launchPath || manager.entry.path)} (${eventId}) in directory: `;
+}
+
 function newPending(event, eventId, now = Date.now(), scope = {}) {
   const actionDigest = digest(event);
   if (!actionDigest || !eventId) return null;
@@ -60,7 +64,7 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   const manager = resolveManager(argv[0]);
   if (!manager) return null;
   const proposalExpires = now + PROPOSAL_TTL_MS;
-  const questionPrefix = `${PROPOSAL_PREFIX}. Reply by ${new Date(proposalExpires).toISOString()}; if allowed, run once within 10 minutes after your reply: ${JSON.stringify(argv)} using ${JSON.stringify(manager.launchPath || manager.entry.path)} (${eventId}) in directory: `;
+  const questionPrefix = `${PROPOSAL_PREFIX}. Reply by ${new Date(proposalExpires).toISOString()}; if allowed, run once within 10 minutes after your reply: ${operationText({ argv, manager, eventId })}`;
   if (Buffer.byteLength(questionPrefix, 'utf8') > 8192) return null;
   const record = { digest: actionDigest, eventId, questionPrefix, argv, manager,
     deniedActionId: event.action.id, expires: proposalExpires, proposalExpires, status: 'pending' };
@@ -97,6 +101,17 @@ function proposalStillAllowed(record, contract, state = {}) {
   try {
     const result = decide({ contract, action, state, delegation: inspectDelegation(state.delegation) });
     return result.outcome === 'allow';
+  } catch { return false; }
+}
+
+function cardStillAllowed(record, state) {
+  if (!proposalStillAllowed(record, state.contract, state)
+      || !record.questionPrefix.endsWith(operationText(record))) return false;
+  if (record.status === 'pending') return true;
+  if (typeof record.requestedCwd !== 'string' || !path.isAbsolute(record.requestedCwd)
+      || record.question !== `${record.questionPrefix}${record.requestedCwd}?`) return false;
+  try {
+    return fs.realpathSync(record.requestedCwd) === record.targetCwd && fs.statSync(record.targetCwd).isDirectory();
   } catch { return false; }
 }
 
@@ -198,16 +213,11 @@ function hostQuestionText(question) {
 }
 
 function acceptReply(record, text, now = Date.now()) {
-  if (record?.questionToolName === 'request_user_input') return null;
-  const match = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(text);
-  if (!match) return null;
-  let data;
-  try { data = JSON.parse(match[1]); } catch { return null; }
-  if (!Array.isArray(data)) return null;
-  const related = data.some(item => item && typeof item === 'object' && !Array.isArray(item)
-    && (typeof item.question === 'string' && item.question.startsWith(PROPOSAL_PREFIX)
-      || record && item.questionItemId === record.questionId));
-  if (!related) return null;
+  return acceptAsyncAnswer(record, approvalReply(record, text), now);
+}
+
+function acceptAsyncAnswer(record, data, now = Date.now()) {
+  if (!data) return null;
   if (!live(record, now) || record.status !== 'question' || typeof record.questionId !== 'string') return { status: 'unavailable' };
   if (data.length > 32 || data.some(item => !item || typeof item !== 'object' || Array.isArray(item)
       || Object.keys(item).sort().join(',') !== 'answer,question,questionItemId'
@@ -254,4 +264,4 @@ function acceptNativeAnswer(record, action, now = Date.now()) {
   return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, cardStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, acceptAsyncAnswer, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
