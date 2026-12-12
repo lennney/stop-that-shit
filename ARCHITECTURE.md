@@ -152,8 +152,8 @@ Its supported UUID spawn results bind a child; confirmed matching wait results
 release it. The plugin does not register `SubagentStart` or `SubagentStop` for
 Codex. Payloads from older configurations remain ignored.
 
-Codex child state stores only the child's additional restrictions and its own
-delegation ledger. Each child directive, status and action resolves an effective
+Codex children keep their own restrictions and independent delegation budgets.
+Each child directive, status and action resolves an effective
 contract from the latest parent contract plus those restrictions. The stricter
 mode, level, agent budget, file boundary, hash policy, and dependency policy
 wins. A child can therefore narrow authority but cannot promote it, and a later
@@ -313,6 +313,16 @@ The first successful task switch stores a v5 root with a fresh private UUID.
 Each child keeps its saved restrictions and inherits the current root task.
 Approval proposals, answers and permits must belong to that same task. A
 missing identity matches only a session that also lacks one.
+
+Older sessions keep each child's delegation history in its own file. A root
+that lacks a complete set of child ledgers checks those files under the
+coordination lock before switching. Unreadable or unsettled ledgers leave
+the old task in place. The first successful switch commits the delegation
+history by child key alongside the new root identity. The child files remain
+unchanged. Subsequent switches check that root record without opening each
+child file. Codex reservations update the calling child's separate ledger in
+the root. Claude Code accounts for all callers against its session budget.
+Policy and approval changes still write only the relevant policy file.
 
 A native adapter supplies `userMessageId` only for a verified user submission.
 The controller records a digest for ordinary submissions in their own scope.

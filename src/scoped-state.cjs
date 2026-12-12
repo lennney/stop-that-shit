@@ -63,7 +63,7 @@ function view(scope, state, parent) {
   try {
     return currentTask({
       ...state, scope, parentContract: parent.contract, childContract: state.contract,
-      delegation: scope.sharedDelegation ? parent.delegation : state.delegation,
+      delegation: stateStore.childDelegation(parent, state, scope),
       contract: effectiveChildContract(parent.contract, state.contract)
     });
   } catch {
@@ -75,51 +75,65 @@ function read(event, options = {}) {
   const scope = resolve(event, options);
   if (!scope.available) return { scope, storageError: unavailable };
   const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  const state = stateStore.readLocalState(event.sessionId, options.dataDir, scope);
   return view(scope, state, parent);
 }
 
-function update(event, options, callback) {
+function updateDelegation(event, options, callback) {
+  return update(event, options, callback, true);
+}
+
+function update(event, options, callback, delegationOnly = false) {
   const scope = resolve(event, options);
   if (!scope.available) throw new ScopedStateUnavailableError();
   return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
-    // A shared reservation belongs to the session even when the caller has
-    // narrower authority. Only its ledger changes in the root transaction.
-    if (scope.sharedDelegation && event.kind !== 'prompt.submit') {
-      const child = stateStore.readState(event.sessionId, options.dataDir, scope);
-      return stateStore.updateSession(event.sessionId, options.dataDir, parent => {
-        const current = view(scope, child, parent);
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    // Root-owned reservations either share the session's capacity or use
+    // the caller's independent partition. Neither path writes child policy.
+    if (delegationOnly && (scope.sharedDelegation || parent?.delegationByAgent)) {
+      const child = stateStore.readLocalState(event.sessionId, options.dataDir, scope);
+      return stateStore.updateSession(event.sessionId, options.dataDir, root => {
+        const current = view(scope, child, root);
         if (current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-        current.directiveError ||= parent.directiveError;
+        if (scope.sharedDelegation) current.directiveError ||= root.directiveError;
         const result = callback(current);
-        parent.delegation = current.delegation;
+        if (scope.sharedDelegation) root.delegation = current.delegation;
+        else {
+          const key = stateStore.sessionKey(scope.agentId);
+          if (stateStore.hasDelegationHistory(current.delegation)) root.delegationByAgent[key] = current.delegation;
+          else delete root.delegationByAgent[key];
+          root.delegationPartitionCount = Object.keys(root.delegationByAgent).length;
+        }
         return result;
       });
     }
-    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
     return stateStore.updateSession(event.sessionId, options.dataDir, state => {
       const current = view(scope, state, parent);
       if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-      // Only a fresh root switch consumes this iterator. The coordination
-      // lock keeps descendants from changing until the root commit finishes.
-      if (!scope.child && event.kind === 'prompt.submit') {
-        current.childStates = stateStore.childStates(event.sessionId, options.dataDir);
+      // Before migration the root has no reliable index. Only a fresh root
+      // switch consumes the iterator, while the coordination lock is held.
+      if (!scope.child && !state.delegationByAgent && event.kind === 'prompt.submit') {
+        current.legacyChildDelegations = stateStore.legacyChildDelegations(event.sessionId, options.dataDir);
       }
       const result = callback(current);
       // The returned view keeps the effective contract. Only the raw target
       // state is serialized, never the parent's policy or scope metadata.
       for (const key of Object.keys(state)) {
-        if (scope.sharedDelegation && key === 'delegation') continue;
+        if ((scope.sharedDelegation || parent?.delegationByAgent) && key === 'delegation') continue;
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
+      if (!scope.child && !state.delegationByAgent && current.delegationByAgent) {
+        state.delegationByAgent = current.delegationByAgent;
+        state.delegationPartitionCount = Object.keys(current.delegationByAgent).length;
+      }
       return result;
     }, { agentId: scope.agentId });
   });
 }
 
-module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
+module.exports = { ScopedStateUnavailableError, resolve, read, update, updateDelegation, effectiveChildContract };

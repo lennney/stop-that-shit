@@ -1673,7 +1673,7 @@ function handleBeforeAction(event, options) {
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (changesDelegation) evaluated = scopedState.update(target, options, evaluate);
+    else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
     else {
       const state = scopedState.read(target, options);
       if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
@@ -1748,7 +1748,7 @@ function handleAfterAction(event, options) {
     }
     return none();
   };
-  return scopedState.update(ordinaryScope(event, options), options, update);
+  return scopedState.updateDelegation(ordinaryScope(event, options), options, update);
 }
 
 function handleLifecycleContext(event, options) {
@@ -1771,7 +1771,7 @@ function handleLifecycleContext(event, options) {
   const readOnly = event.kind === 'session.start'
     || event.kind === 'session.end' && event.allDelegationsStopped !== true;
   const target = ordinaryScope(event, options);
-  return readOnly ? update(scopedState.read(target, options)) : scopedState.update(target, options, update);
+  return readOnly ? update(scopedState.read(target, options)) : scopedState.updateDelegation(target, options, update);
 }
 
 function handleControlEvent(rawEvent, options = {}) {
@@ -3085,7 +3085,7 @@ function view(scope, state, parent) {
   try {
     return currentTask({
       ...state, scope, parentContract: parent.contract, childContract: state.contract,
-      delegation: scope.sharedDelegation ? parent.delegation : state.delegation,
+      delegation: stateStore.childDelegation(parent, state, scope),
       contract: effectiveChildContract(parent.contract, state.contract)
     });
   } catch {
@@ -3097,54 +3097,68 @@ function read(event, options = {}) {
   const scope = resolve(event, options);
   if (!scope.available) return { scope, storageError: unavailable };
   const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  const state = stateStore.readLocalState(event.sessionId, options.dataDir, scope);
   return view(scope, state, parent);
 }
 
-function update(event, options, callback) {
+function updateDelegation(event, options, callback) {
+  return update(event, options, callback, true);
+}
+
+function update(event, options, callback, delegationOnly = false) {
   const scope = resolve(event, options);
   if (!scope.available) throw new ScopedStateUnavailableError();
   return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
-    // A shared reservation belongs to the session even when the caller has
-    // narrower authority. Only its ledger changes in the root transaction.
-    if (scope.sharedDelegation && event.kind !== 'prompt.submit') {
-      const child = stateStore.readState(event.sessionId, options.dataDir, scope);
-      return stateStore.updateSession(event.sessionId, options.dataDir, parent => {
-        const current = view(scope, child, parent);
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    // Root-owned reservations either share the session's capacity or use
+    // the caller's independent partition. Neither path writes child policy.
+    if (delegationOnly && (scope.sharedDelegation || parent?.delegationByAgent)) {
+      const child = stateStore.readLocalState(event.sessionId, options.dataDir, scope);
+      return stateStore.updateSession(event.sessionId, options.dataDir, root => {
+        const current = view(scope, child, root);
         if (current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-        current.directiveError ||= parent.directiveError;
+        if (scope.sharedDelegation) current.directiveError ||= root.directiveError;
         const result = callback(current);
-        parent.delegation = current.delegation;
+        if (scope.sharedDelegation) root.delegation = current.delegation;
+        else {
+          const key = stateStore.sessionKey(scope.agentId);
+          if (stateStore.hasDelegationHistory(current.delegation)) root.delegationByAgent[key] = current.delegation;
+          else delete root.delegationByAgent[key];
+          root.delegationPartitionCount = Object.keys(root.delegationByAgent).length;
+        }
         return result;
       });
     }
-    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
     return stateStore.updateSession(event.sessionId, options.dataDir, state => {
       const current = view(scope, state, parent);
       if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-      // Only a fresh root switch consumes this iterator. The coordination
-      // lock keeps descendants from changing until the root commit finishes.
-      if (!scope.child && event.kind === 'prompt.submit') {
-        current.childStates = stateStore.childStates(event.sessionId, options.dataDir);
+      // Before migration the root has no reliable index. Only a fresh root
+      // switch consumes the iterator, while the coordination lock is held.
+      if (!scope.child && !state.delegationByAgent && event.kind === 'prompt.submit') {
+        current.legacyChildDelegations = stateStore.legacyChildDelegations(event.sessionId, options.dataDir);
       }
       const result = callback(current);
       // The returned view keeps the effective contract. Only the raw target
       // state is serialized, never the parent's policy or scope metadata.
       for (const key of Object.keys(state)) {
-        if (scope.sharedDelegation && key === 'delegation') continue;
+        if ((scope.sharedDelegation || parent?.delegationByAgent) && key === 'delegation') continue;
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
+      if (!scope.child && !state.delegationByAgent && current.delegationByAgent) {
+        state.delegationByAgent = current.delegationByAgent;
+        state.delegationPartitionCount = Object.keys(current.delegationByAgent).length;
+      }
       return result;
     }, { agentId: scope.agentId });
   });
 }
 
-module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
+module.exports = { ScopedStateUnavailableError, resolve, read, update, updateDelegation, effectiveChildContract };
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -3627,6 +3641,11 @@ function normalizeState(parsed, facts) {
   const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.delegationByAgent ? {
+      delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)
+        .map(([key, value]) => [key, normalizeDelegation(value)])),
+      delegationPartitionCount: source.delegationPartitionCount
+    } : {}),
     ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
@@ -3676,6 +3695,18 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
+// The count guards against a dropped ledger or a missing map. It is never
+// used as capacity. Earlier roots have neither field until a successful reset.
+function validPartitions(state) {
+  const { delegationByAgent, delegationPartitionCount } = state;
+  if (delegationByAgent === undefined && delegationPartitionCount === undefined) return true;
+  return state.schemaVersion === TASK_VERSION && delegationByAgent
+    && typeof delegationByAgent === 'object' && !Array.isArray(delegationByAgent)
+    && Object.keys(delegationByAgent).length === delegationPartitionCount
+    && Object.entries(delegationByAgent).every(([key, ledger]) =>
+      /^[0-9a-f]{24}$/.test(key) && validStoredDelegation(ledger));
+}
+
 function validPromptReceipts(receipts) {
   return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
     && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
@@ -3693,6 +3724,7 @@ function decodeState(parsed, facts = {}) {
         || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
+      || !validPartitions(parsed)
       || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
@@ -3745,11 +3777,34 @@ function readApprovalFacts(record, now = Date.now()) {
   return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
 }
 
-function readState(sessionId, override, scope = {}) {
-  return readStateFile(statePath(sessionId, override, scope), true);
+function readLocalState(sessionId, override, scope = {}) {
+  return readStateFile(statePath(sessionId, override, scope), { child: Boolean(scope.agentId || scope.agentKey) });
 }
 
-function readStateFile(file, allowMissing) {
+function childDelegation(parent, child, scope) {
+  if (scope.sharedDelegation) return parent.delegation;
+  if (!parent.delegationByAgent) return child.delegation;
+  const key = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
+  return parent.delegationByAgent[key] ?? freshState().delegation;
+}
+
+// Empty policy/approval files need no partition. Settled calls and aliases
+// still identify late or repeated events, even when no slot is reserved.
+function hasDelegationHistory(ledger) {
+  return ledger.agentIdsSeen.length > 0 || ledger.stoppedAgentIds.length > 0
+    || Object.keys(ledger.reservations).length > 0 || Object.keys(ledger.unresolved).length > 0
+    || Object.keys(ledger.acceptedActions).length > 0 || Object.keys(ledger.agentAliases ?? {}).length > 0;
+}
+
+function readState(sessionId, override, scope = {}, parent) {
+  const local = readLocalState(sessionId, override, scope);
+  if (!scope.agentId && !scope.agentKey) return local;
+  const root = parent ?? readLocalState(sessionId, override);
+  if (root.storageError) return recoveryState(root.storageError);
+  return { ...local, delegation: childDelegation(root, local, scope) };
+}
+
+function readStateFile(file, { child, allowMissing = true }) {
   // Ordinary tool checks do not acquire the session lock. They must still
   // see a failed legacy lock migration instead of trusting stale authority.
   try {
@@ -3763,6 +3818,8 @@ function readStateFile(file, allowMissing) {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // A misplaced root is not evidence that this child has no descendants.
+    if (child && parsed?.delegationByAgent !== undefined) return recoveryState();
     // Reads may run without the session lock. Normalize in memory only;
     // the next locked mutation persists the current schema and latest ledger.
     return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
@@ -3777,19 +3834,23 @@ function readStateFile(file, allowMissing) {
 
 // All generations of a root session's agents use this one directory. A
 // missing directory is normal. A listed ledger that disappears is not.
-function* childStates(sessionId, override) {
+function* legacyChildDelegations(sessionId, override) {
   const directory = childDirectory(sessionId, override);
   let entries;
   try {
     entries = fs.readdirSync(directory, { withFileTypes: true });
     for (const entry of entries) {
       if (!/^[0-9a-f]{24}\.json$/.test(entry.name)) continue;
-      yield entry.isFile() ? readStateFile(path.join(directory, entry.name), false) : recoveryState();
+      const child = entry.isFile()
+        ? readStateFile(path.join(directory, entry.name), { child: true, allowMissing: false })
+        : recoveryState();
+      if (!child.storageError && !hasDelegationHistory(child.delegation)) continue;
+      yield { agentKey: entry.name.slice(0, -5), delegation: child.delegation, storageError: child.storageError };
     }
   } catch (error) {
     if (!entries && error.code === 'ENOENT') return;
     if (!error.code) throw error;
-    yield recoveryState();
+    yield { storageError: recoveryState().storageError };
   }
 }
 
@@ -3985,7 +4046,9 @@ function updateSession(sessionId, override, update, scope = {}) {
     return update(recoveryState({ code: error.code, message: error.message }));
   }
   return whileLocked(release, () => {
-    const state = readState(sessionId, override, scope);
+    // The projected child ledger belongs to the parent. Never serialize the
+    // projection into a child's policy or approval file.
+    const state = readLocalState(sessionId, override, scope);
     const damaged = Boolean(state.storageError);
     const result = update(state);
     if (!damaged) writeState(sessionId, state, override, scope);
@@ -4008,12 +4071,15 @@ module.exports = {
   updateSession,
   acquireSessionLock,
   approvalTempRoot,
+  childDelegation,
   childStatePath,
-  childStates,
   dataRoot,
   freshState,
+  hasDelegationHistory,
+  legacyChildDelegations,
   recoveryState,
   readApprovalFacts,
+  readLocalState,
   readState,
   removeChildState,
   sessionKey,
@@ -4066,13 +4132,22 @@ function switchTask(event, state, next) {
     receipts[delivery] = 'refused';
     return 'Could not start a new task while delegated work is active or unresolved. The existing permissions remain in effect. Retry once it has finished.';
   }
-  for (const child of state.childStates) {
-    if (!child.storageError && !unsettled(child.delegation)) continue;
+  // Only the first successful switch transfers ownership. Refusal and a
+  // failed root commit both leave all previously authoritative ledgers intact.
+  const partitions = state.delegationByAgent ?? {};
+  for (const child of state.legacyChildDelegations ?? []) {
+    if (!child.storageError) {
+      partitions[child.agentKey] = child.delegation;
+      continue;
+    }
     receipts[delivery] = 'refused';
-    return child.storageError
-      ? 'Could not verify delegated work because a child session could not be read. The existing permissions remain in effect. Restore the child state before retrying.'
-      : 'Could not start a new task while a child session has active or unresolved delegated work. The existing permissions remain in effect. Retry once it has finished.';
+    return 'Could not verify delegated work because a child session could not be read. The existing permissions remain in effect. Restore the child state before retrying.';
   }
+  if (Object.values(partitions).some(unsettled)) {
+    receipts[delivery] = 'refused';
+    return 'Could not start a new task while a child session has active or unresolved delegated work. The existing permissions remain in effect. Retry once it has finished.';
+  }
+  state.delegationByAgent = partitions;
   receipts[delivery] = 'started';
   state.schemaVersion = TASK_VERSION;
   state.contract = { ...next, taskId: randomUUID() };

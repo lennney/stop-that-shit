@@ -219,6 +219,13 @@ links the direct input and any slash expansion. A deliberate repeat gets
 a fresh `prompt_id`. A subagent has its own `agent_id`. A named main
 agent can have `agent_type` alone. Only the root can start a new task.
 
+Tool hooks apply the caller's effective restrictions and attribute decisions
+to that caller. All callers draw from the session's delegation budget. The
+adapter scopes a child tool call by caller and call ID. The agent ID in the
+tool result identifies the launched worker. Finish running delegations before
+upgrading when possible. An old unscoped reservation may remain unresolved if
+the caller of its completion cannot be established.
+
 `src/adapters/claude-hooks.cjs` maps:
 
 ```text
@@ -307,6 +314,11 @@ the native identity for task switches and history queries. The saved switch
 receipt survives plugin reloads and lost acknowledgments, including refusals.
 Repeated text with a fresh ID can start another task or request another copy
 of a query reply. A context delivery failure leaves the message retryable.
+While the plugin is running, it queues unsent answers in submission order.
+If it fetches an earlier directive after newer input has taken effect, it
+records the skipped delivery so a reload cannot restore old permissions.
+After a reload, retrying a pending query requires the host to redeliver it.
+V1 cannot recover the order of messages it never verified before shutdown.
 
 The existing host-mode path treats editable-agent messages as authorization.
 When a root-session user message containing no `$stop-that-shit` mention arrives

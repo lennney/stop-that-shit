@@ -66,10 +66,14 @@ Task identity and delivery receipts stay in private session state. For each
 identified policy input the receipt stores a SHA-256 digest of the host
 family and native delivery identity. Codex can submit several inputs in one
 turn, so its identity includes a digest of the turn ID and exact prompt.
-This includes ordinary prompts that could
-be interpreted differently if replayed under a later policy. Switch receipts
+Receipts cover ordinary prompts that could be interpreted differently if
+replayed under a later policy. Switch receipts
 also record whether a task started or the switch was refused. Receipts last
 for the session and contain no prompt text. History queries add no receipts.
+
+After a successful switch, the root session also stores child delegation
+history under derived agent keys. Keep the root and child records together
+when backing up or restoring a session.
 
 Contract transitions are stored under `runtime/mode-changes/` in the plugin
 data directory. Older entries contain the time, previous and next mode,

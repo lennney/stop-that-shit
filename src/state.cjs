@@ -39,11 +39,34 @@ function readApprovalFacts(record, now = Date.now()) {
   return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
 }
 
-function readState(sessionId, override, scope = {}) {
-  return readStateFile(statePath(sessionId, override, scope), true);
+function readLocalState(sessionId, override, scope = {}) {
+  return readStateFile(statePath(sessionId, override, scope), { child: Boolean(scope.agentId || scope.agentKey) });
 }
 
-function readStateFile(file, allowMissing) {
+function childDelegation(parent, child, scope) {
+  if (scope.sharedDelegation) return parent.delegation;
+  if (!parent.delegationByAgent) return child.delegation;
+  const key = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
+  return parent.delegationByAgent[key] ?? freshState().delegation;
+}
+
+// Empty policy/approval files need no partition. Settled calls and aliases
+// still identify late or repeated events, even when no slot is reserved.
+function hasDelegationHistory(ledger) {
+  return ledger.agentIdsSeen.length > 0 || ledger.stoppedAgentIds.length > 0
+    || Object.keys(ledger.reservations).length > 0 || Object.keys(ledger.unresolved).length > 0
+    || Object.keys(ledger.acceptedActions).length > 0 || Object.keys(ledger.agentAliases ?? {}).length > 0;
+}
+
+function readState(sessionId, override, scope = {}, parent) {
+  const local = readLocalState(sessionId, override, scope);
+  if (!scope.agentId && !scope.agentKey) return local;
+  const root = parent ?? readLocalState(sessionId, override);
+  if (root.storageError) return recoveryState(root.storageError);
+  return { ...local, delegation: childDelegation(root, local, scope) };
+}
+
+function readStateFile(file, { child, allowMissing = true }) {
   // Ordinary tool checks do not acquire the session lock. They must still
   // see a failed legacy lock migration instead of trusting stale authority.
   try {
@@ -57,6 +80,8 @@ function readStateFile(file, allowMissing) {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // A misplaced root is not evidence that this child has no descendants.
+    if (child && parsed?.delegationByAgent !== undefined) return recoveryState();
     // Reads may run without the session lock. Normalize in memory only;
     // the next locked mutation persists the current schema and latest ledger.
     return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
@@ -71,19 +96,23 @@ function readStateFile(file, allowMissing) {
 
 // All generations of a root session's agents use this one directory. A
 // missing directory is normal. A listed ledger that disappears is not.
-function* childStates(sessionId, override) {
+function* legacyChildDelegations(sessionId, override) {
   const directory = childDirectory(sessionId, override);
   let entries;
   try {
     entries = fs.readdirSync(directory, { withFileTypes: true });
     for (const entry of entries) {
       if (!/^[0-9a-f]{24}\.json$/.test(entry.name)) continue;
-      yield entry.isFile() ? readStateFile(path.join(directory, entry.name), false) : recoveryState();
+      const child = entry.isFile()
+        ? readStateFile(path.join(directory, entry.name), { child: true, allowMissing: false })
+        : recoveryState();
+      if (!child.storageError && !hasDelegationHistory(child.delegation)) continue;
+      yield { agentKey: entry.name.slice(0, -5), delegation: child.delegation, storageError: child.storageError };
     }
   } catch (error) {
     if (!entries && error.code === 'ENOENT') return;
     if (!error.code) throw error;
-    yield recoveryState();
+    yield { storageError: recoveryState().storageError };
   }
 }
 
@@ -279,7 +308,9 @@ function updateSession(sessionId, override, update, scope = {}) {
     return update(recoveryState({ code: error.code, message: error.message }));
   }
   return whileLocked(release, () => {
-    const state = readState(sessionId, override, scope);
+    // The projected child ledger belongs to the parent. Never serialize the
+    // projection into a child's policy or approval file.
+    const state = readLocalState(sessionId, override, scope);
     const damaged = Boolean(state.storageError);
     const result = update(state);
     if (!damaged) writeState(sessionId, state, override, scope);
@@ -302,12 +333,15 @@ module.exports = {
   updateSession,
   acquireSessionLock,
   approvalTempRoot,
+  childDelegation,
   childStatePath,
-  childStates,
   dataRoot,
   freshState,
+  hasDelegationHistory,
+  legacyChildDelegations,
   recoveryState,
   readApprovalFacts,
+  readLocalState,
   readState,
   removeChildState,
   sessionKey,

@@ -336,7 +336,7 @@ function handleBeforeAction(event, options) {
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (changesDelegation) evaluated = scopedState.update(target, options, evaluate);
+    else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
     else {
       const state = scopedState.read(target, options);
       if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
@@ -411,7 +411,7 @@ function handleAfterAction(event, options) {
     }
     return none();
   };
-  return scopedState.update(ordinaryScope(event, options), options, update);
+  return scopedState.updateDelegation(ordinaryScope(event, options), options, update);
 }
 
 function handleLifecycleContext(event, options) {
@@ -434,7 +434,7 @@ function handleLifecycleContext(event, options) {
   const readOnly = event.kind === 'session.start'
     || event.kind === 'session.end' && event.allDelegationsStopped !== true;
   const target = ordinaryScope(event, options);
-  return readOnly ? update(scopedState.read(target, options)) : scopedState.update(target, options, update);
+  return readOnly ? update(scopedState.read(target, options)) : scopedState.updateDelegation(target, options, update);
 }
 
 function handleControlEvent(rawEvent, options = {}) {

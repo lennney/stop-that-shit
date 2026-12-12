@@ -38,13 +38,22 @@ function switchTask(event, state, next) {
     receipts[delivery] = 'refused';
     return 'Could not start a new task while delegated work is active or unresolved. The existing permissions remain in effect. Retry once it has finished.';
   }
-  for (const child of state.childStates) {
-    if (!child.storageError && !unsettled(child.delegation)) continue;
+  // Only the first successful switch transfers ownership. Refusal and a
+  // failed root commit both leave all previously authoritative ledgers intact.
+  const partitions = state.delegationByAgent ?? {};
+  for (const child of state.legacyChildDelegations ?? []) {
+    if (!child.storageError) {
+      partitions[child.agentKey] = child.delegation;
+      continue;
+    }
     receipts[delivery] = 'refused';
-    return child.storageError
-      ? 'Could not verify delegated work because a child session could not be read. The existing permissions remain in effect. Restore the child state before retrying.'
-      : 'Could not start a new task while a child session has active or unresolved delegated work. The existing permissions remain in effect. Retry once it has finished.';
+    return 'Could not verify delegated work because a child session could not be read. The existing permissions remain in effect. Restore the child state before retrying.';
   }
+  if (Object.values(partitions).some(unsettled)) {
+    receipts[delivery] = 'refused';
+    return 'Could not start a new task while a child session has active or unresolved delegated work. The existing permissions remain in effect. Retry once it has finished.';
+  }
+  state.delegationByAgent = partitions;
   receipts[delivery] = 'started';
   state.schemaVersion = TASK_VERSION;
   state.contract = { ...next, taskId: randomUUID() };
