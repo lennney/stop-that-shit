@@ -189,6 +189,30 @@ test('a failed reservation write denies launch and a later successful write can 
   assert.equal(before('C').decision.reasonCode, 'AGENT_BUDGET_EXHAUSTED');
 });
 
+test('a failed child reservation reports a denial in the right scope and host format', t => {
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const { dataDir, sessionId } = fixture(t, 'child-reservation', {
+    mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
+  });
+  const agentId = 'scoped-worker';
+  const file = statePath(sessionId, dataDir, { agentId });
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('write failure'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  try {
+    const failure = handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId,
+      agent: { agentId }, kind: 'action.before', action: { id: 'nested', name: 'Agent', mutability: 'delegate' }
+    }, { dataDir, denialResponseOutcome: 'execution_denial_returned' });
+    assert.equal(failure.kind, 'deny');
+    const audit = readRuntime({ sessionId, agentId, eventId: failure.eventId }, { dataDir }).events[0];
+    assert.equal(audit?.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.equal(audit.decision.responseOutcome, 'execution_denial_returned');
+    assert.equal(readRuntime({ sessionId, agentId: 'other' }, { dataDir }).events.length, 0);
+  } finally { fs.renameSync = rename; }
+});
+
 test('a retained live lock owner blocks retries without undoing its committed launch', (t) => {
   const { handleControlEvent } = require('../src/controller.cjs');
   const { inspectDelegation } = require('../src/delegation-state.cjs');

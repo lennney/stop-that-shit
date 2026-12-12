@@ -87,6 +87,14 @@ test('OMP preserves both query answers and a refused command cannot take effect 
     assert.equal(response.indexOf('Stop That Shit timeline') < response.indexOf('latest Guard intervention'), order[0] === 'timeline');
     assert.deepEqual(fs.readFileSync(file), before);
   }
+  require('../src/state.cjs').updateSession('omp-history', dataDir, s => {
+    s.delegation.unresolved.work = 'uncertain';
+  });
+  for (const text of ['new change', 'timeline', 'explain latest']) {
+    root.emit('input', { source: 'interactive', text: '$stop-that-shit ' + text });
+  }
+  const mixed = root.emit('before_agent_start').message.content;
+  assert.match(mixed, /mode=review[\s\S]+Could not start a new task[\s\S]+Stop That Shit timeline[\s\S]+latest Guard intervention/);
 });
 
 test('OMP rejects malformed root input and returns query feedback through the native turn', t => {

@@ -123,8 +123,10 @@ dialog. A later corrected directive can supply the missing task authority.
 
 The [native prompt hook](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
 supplies `turn_id` for the current submission. The candidate uses it to
-recognize a redelivery of `new <mode>` within this session. The active task
-can change only at the root. Child history stays scoped to that child.
+recognize a redelivery of `new <mode>` or an ordinary policy input within
+this session. An asynchronous approval reply can arrive within the same turn.
+It uses the registered question and approval state for its own identity.
+The active task can change only at the root. Child history stays scoped to that child.
 Missing identity leaves the task in place and cannot expose its history.
 
 The shared parser accepts one directive at the start of the first non-empty

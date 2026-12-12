@@ -127,6 +127,7 @@ function normalizeState(parsed, facts) {
   const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
@@ -175,6 +176,11 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
+function validPromptReceipts(receipts) {
+  return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
+    && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
+}
+
 function validSwitchReceipts(receipts) {
   return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
     && Object.entries(receipts).every(([key, outcome]) => /^[0-9a-f]{64}$/.test(key)
@@ -187,7 +193,7 @@ function decodeState(parsed, facts = {}) {
         || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
-      || !validSwitchReceipts(parsed.switchReceipts)
+      || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }

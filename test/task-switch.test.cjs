@@ -156,6 +156,71 @@ test('a failed audit warns the caller without rolling back the switch or rotatin
   assert.equal(write().kind, 'deny');
 });
 
+test('replaying an older directive after restart cannot restore its authority', t => {
+  const { separate, prompt, state, write, transitions, file } = scenario(t);
+  separate('change', 'private-original');
+  assert.equal(state().schemaVersion, 4);
+  assert.equal(write().kind, 'none');
+  prompt('new review', 'new-review');
+  const task = state().contract.taskId;
+  separate('change', 'private-original');
+  assert.equal(write().kind, 'deny');
+  assert.equal(transitions().length, 2);
+  assert.equal(state().contract.taskId, task);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /private-original/);
+  prompt('change', 'fresh-original');
+  assert.equal(write().kind, 'none');
+  assert.equal(state().contract.taskId, task);
+});
+
+test('old corrections and host promotions cannot widen a later review, including earlier no-ops', t => {
+  const { send, prompt, state, write } = scenario(t);
+  const deliver = (id, text, promoteReview = false) => send({
+    kind: 'prompt.submit', prompt: text, userMessageId: id, host: { family: 'opencode', promoteReview }
+  });
+  prompt('review');
+  deliver('first', 'fix the docs');
+  assert.equal(write().kind, 'none');
+  deliver('noop', 'implement the docs');
+  deliver('promote', 'continue');
+  prompt('new review', 'switch');
+  deliver('first', 'fix the docs');
+  deliver('noop', 'implement the docs');
+  deliver('promote', 'continue', true);
+  assert.equal(write().kind, 'deny');
+  deliver('fresh', 'continue', true);
+  assert.equal(write().kind, 'none');
+  prompt('new review', 'next');
+  deliver('fresh', 'continue', true);
+  assert.equal(state().contract.mode, 'review');
+});
+
+test('the same message cannot be reinterpreted as a different kind of directive', t => {
+  const { prompt, state, write } = scenario(t);
+  prompt('review', 'ordinary');
+  prompt('new change', 'ordinary');
+  assert.equal(write().kind, 'deny');
+  assert.equal(state().schemaVersion, 4);
+  prompt('new review', 'switch');
+  prompt('change', 'switch');
+  assert.equal(write().kind, 'deny');
+  prompt('change', 'ordinary', { host: { family: 'claude-code' } });
+  assert.equal(write().kind, 'none');
+});
+
+test('a corrupt ordinary receipt cannot turn a retry into new authority', t => {
+  const { prompt, file, state } = scenario(t);
+  prompt('review', 'old');
+  const raw = JSON.parse(fs.readFileSync(file));
+  for (const invalid of [null, {}, ['raw-id'], [raw.promptReceipts[0], raw.promptReceipts[0]]]) {
+    fs.writeFileSync(file, JSON.stringify({ ...raw, promptReceipts: invalid }));
+    const before = fs.readFileSync(file);
+    prompt('change', 'new');
+    assert.equal(state().storageError.code, 'STATE_DAMAGED');
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+});
+
 test('a corrupt switch receipt cannot turn a retry into new authority', t => {
   const { prompt, file, state } = scenario(t);
   prompt('new review', 'once');

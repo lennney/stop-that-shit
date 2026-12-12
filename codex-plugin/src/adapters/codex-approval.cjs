@@ -2,7 +2,7 @@
 
 const approval = require('../action-approval.cjs');
 const { REASONS } = require('../control-protocol.cjs');
-const { decisionMessage } = require('../control-format.cjs');
+const { decisionMessage, decisionResponse } = require('../control-format.cjs');
 const { decide } = require('../decision.cjs');
 const { inspectDelegation } = require('../delegation-state.cjs');
 const { issueOperation, issuedHandoffAvailable } = require('../dependency-execution.cjs');
@@ -142,9 +142,7 @@ function before(event, state, options) {
       explanation: 'The approval question is expired, already registered, no longer allowed by the current contract, or does not match the pending operation and an existing absolute directory.',
       nextStep: 'Request a fresh approval for the specific operation; do not display an unbound card.' };
   }
-  const denied = ['deny_and_explain', 'require_user_approval'].includes(result.outcome);
-  const responseOutcome = denied ? options.denialResponseOutcome || 'permission_deny_returned'
-    : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
+  const { denied, responseOutcome } = decisionResponse(result, options);
   const auditEvent = recordDecision({ sessionId: event.sessionId, agent: event.agent, action: event.action,
     contract, delegation: state.delegation, decision: result, responseOutcome }, options);
   const message = denied && result.reasonCode === REASONS.DEPENDENCY_NOT_AUTHORIZED && contract.dependencyPolicy === 'ask'

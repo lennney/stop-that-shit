@@ -117,7 +117,15 @@ test('Pi delivers both scoped queries in submission order without replaying them
   assert.match(reply, /Could not start a new task/);
   assert.match(reply, /mode=review/);
   assert.match(reply, /latest Guard intervention/);
+  assert.ok(reply.indexOf('Could not start a new task') < reply.indexOf('latest Guard intervention'));
   assert.equal(deliver(), undefined);
+  submit('timeline');
+  submit('new change');
+  submit('explain latest');
+  submit('answer');
+  const mixed = deliver();
+  assert.match(mixed, /Stop That Shit timeline[\s\S]+Could not start a new task[\s\S]+latest Guard intervention[\s\S]+mode=answer/);
+  assert.doesNotMatch(mixed, /mode=review;/);
 });
 
 test('Pi Extension registers the documented tool and session lifecycle surface', () => {

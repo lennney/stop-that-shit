@@ -62,10 +62,12 @@ may delete that plugin data through their normal host data-management workflow.
 
 A pending one-time dependency approval is stored in private session state and may wait up to 24 hours for a reply, then is eligible for ten minutes after approval; expired records are discarded on the next state update. It contains an action digest, the question shown to the user (including the approved argument vector, resolved package manager path and working directory), the action and question identifiers, and approval state. It does not change the session dependency policy. Review session state before sharing it; the public runtime decision log does not include the input or question.
 
-Task identity and switch receipts stay in private session state. A receipt
-stores the SHA-256 digest of the host family and the native delivery identity,
-and whether the switch started a task or was refused. Receipts last for the
-session so restoring an older message cannot restart a task.
+Task identity and delivery receipts stay in private session state. For each
+identified policy input the receipt stores a SHA-256 digest of the host
+family and native delivery identity. This includes ordinary prompts that could
+be interpreted differently if replayed under a later policy. Switch receipts
+also record whether a task started or the switch was refused. Receipts last
+for the session and contain no prompt text. History queries add no receipts.
 
 Contract transitions are stored under `runtime/mode-changes/` in the plugin
 data directory. Older entries contain the time, previous and next mode,

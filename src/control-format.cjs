@@ -6,6 +6,13 @@ const { inspectDelegation } = require('./delegation-state.cjs');
 
 const defaults = defaultContract();
 
+function decisionResponse(result, options) {
+  const denied = result.outcome === 'deny_and_explain' || result.outcome === 'require_user_approval';
+  const responseOutcome = denied ? options.denialResponseOutcome || 'permission_deny_returned'
+    : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
+  return { denied, responseOutcome };
+}
+
 function runtimeCommand(prompt) {
   const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|timeline|runtime(?:[ \t]+all)?|explain[ \t]+(?:latest|(evt_[0-9a-f-]+))|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
   if (!match) return null;
@@ -181,4 +188,4 @@ function runtimeResultText(command, runtime, annotation) {
   ].join('\n');
 }
 
-module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };
+module.exports = { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };

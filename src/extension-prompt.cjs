@@ -18,22 +18,18 @@ function submissionId(dispatch) {
 function promptContexts() {
   const pending = new Map();
   function save(id, result) {
-    const entry = pending.get(id) ?? { answers: [], current: null };
-    if (result?.query) entry.answers.push(result.text);
-    else {
-      // Retain the notice when a later input supersedes the active policy.
-      // A read-only query does not supersede that policy or its notice.
-      if (entry.current?.notice) entry.answers.push(entry.current.notice);
-      entry.current = result?.kind === 'context' ? result : null;
-    }
-    if (entry.answers.length || entry.current) pending.set(id, entry);
-    else pending.delete(id);
+    const entry = pending.get(id) ?? { replies: [], current: null };
+    if (!result?.query) entry.current = result;
+    if (result?.kind === 'context') entry.replies.push(result);
+    if (entry.replies.length) pending.set(id, entry);
   }
   function take(id) {
     const entry = pending.get(id);
     if (!entry) return;
     pending.delete(id);
-    return [...entry.answers, entry.current?.text].filter(Boolean).join('\n');
+    // Keep earlier notices in place, but only show the latest active policy.
+    return entry.replies.map(reply => reply.query || reply === entry.current ? reply.text : reply.notice)
+      .filter(Boolean).join('\n') || undefined;
   }
   return { save, take };
 }

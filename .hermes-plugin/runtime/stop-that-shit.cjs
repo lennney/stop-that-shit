@@ -963,6 +963,13 @@ const { inspectDelegation } = __require("src/delegation-state.cjs");
 
 const defaults = defaultContract();
 
+function decisionResponse(result, options) {
+  const denied = result.outcome === 'deny_and_explain' || result.outcome === 'require_user_approval';
+  const responseOutcome = denied ? options.denialResponseOutcome || 'permission_deny_returned'
+    : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
+  return { denied, responseOutcome };
+}
+
 function runtimeCommand(prompt) {
   const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|timeline|runtime(?:[ \t]+all)?|explain[ \t]+(?:latest|(evt_[0-9a-f-]+))|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
   if (!match) return null;
@@ -1138,7 +1145,7 @@ function runtimeResultText(command, runtime, annotation) {
   ].join('\n');
 }
 
-module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };
+module.exports = { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };
 
 },
 "src/control-protocol.cjs": function(module, exports, __require) {
@@ -1331,8 +1338,8 @@ module.exports = {
 'use strict';
 
 const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = __require("src/contracts.cjs");
-const { isUserMessage, switchTask } = __require("src/task-switch.cjs");
-const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = __require("src/control-format.cjs");
+const { deliveryKey, isUserMessage, switchTask } = __require("src/task-switch.cjs");
+const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = __require("src/control-format.cjs");
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
 const delegationState = __require("src/delegation-state.cjs");
 const { inspectDelegation, applyDelegationFact } = delegationState;
@@ -1366,9 +1373,10 @@ function temporaryStateDenial(event, options, error, state = null) {
     explanation: 'The session state could not be verified or updated, so this delegated action was denied temporarily.',
     nextStep: 'Retry after session state storage is available.'
   };
-  const responseOutcome = 'permission_deny_returned';
+  const { responseOutcome } = decisionResponse(result, options);
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
+    agent: event.agent,
     action: { ...event.action, delegationCount: Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1 },
     contract: state ? state.contract : defaultContract(),
     delegation: state && state.delegation,
@@ -1482,6 +1490,20 @@ function handleRuntimeCommand(command, event, options) {
 function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   const parsed = parsePrompt(event, state);
+  // Codex can deliver the answer to a registered question within the turn
+  // that asked it. Such answers have their own binding and one-time checks.
+  if (isUserMessage(event) && !approvalReply(state.actionApproval, event.prompt)) {
+    const key = deliveryKey(event);
+    // An earlier "fix" may have been a no-op under change, yet widen a later
+    // review. Remember even those submissions in the same write as the policy.
+    if (state.promptReceipts?.includes(key) || (!parsed.newTask && state.switchReceipts?.[key])) {
+      if (parsed.error && state.directiveError?.code === parsed.error.code) {
+        return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
+      }
+      return context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning));
+    }
+    if (!parsed.newTask) (state.promptReceipts ??= []).push(key);
+  }
   if (parsed.error) {
     state.directiveError = parsed.error;
     state.directiveWarning = null;
@@ -1663,10 +1685,7 @@ function handleBeforeAction(event, options) {
   }
   const { state, result } = evaluated;
 
-  const denied = result.outcome === 'deny_and_explain' || result.outcome === 'require_user_approval';
-  const responseOutcome = denied
-    ? options.denialResponseOutcome || 'permission_deny_returned'
-    : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
+  const { denied, responseOutcome } = decisionResponse(result, options);
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
     agent: event.agent,
@@ -3080,7 +3099,9 @@ function update(event, options, callback) {
       for (const key of Object.keys(state)) {
         state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
       }
-      // A first switch (even a refused one on v4) adds only a root receipt.
+      // New receipts can appear on the first identified delivery. Only the
+      // root can record an attempted switch, including a refusal on v4.
+      if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
       return result;
     }, { agentId: scope.agentId });
@@ -3570,6 +3591,7 @@ function normalizeState(parsed, facts) {
   const live = isLiveApproval(source.actionApproval, facts);
   return {
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
+    ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
@@ -3618,6 +3640,11 @@ function validStoredDelegation(value) {
     && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
 }
 
+function validPromptReceipts(receipts) {
+  return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
+    && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
+}
+
 function validSwitchReceipts(receipts) {
   return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
     && Object.entries(receipts).every(([key, outcome]) => /^[0-9a-f]{64}$/.test(key)
@@ -3630,7 +3657,7 @@ function decodeState(parsed, facts = {}) {
         || parsed.schemaVersion < 1 || parsed.schemaVersion > TASK_VERSION)
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
-      || !validSwitchReceipts(parsed.switchReceipts)
+      || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
   }
@@ -3954,9 +3981,13 @@ function isUserMessage(event) {
     && (!event.sourceSessionId || event.sourceSessionId === event.sessionId);
 }
 
+function deliveryKey(event) {
+  return createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
+}
+
 function switchTask(event, state, next) {
   if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
-  const delivery = createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
+  const delivery = deliveryKey(event);
   // Keep even refused deliveries. A retry after task completion or a lost
   // acknowledgement must never make an old request newly effective.
   const receipts = state.switchReceipts ??= {};
@@ -3981,7 +4012,7 @@ function switchTask(event, state, next) {
   return null;
 }
 
-module.exports = { isUserMessage, switchTask };
+module.exports = { deliveryKey, isUserMessage, switchTask };
 
 },
 "src/tool-facts.cjs": function(module, exports, __require) {

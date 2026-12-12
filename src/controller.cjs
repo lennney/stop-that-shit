@@ -1,8 +1,8 @@
 'use strict';
 
 const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
-const { isUserMessage, switchTask } = require('./task-switch.cjs');
-const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
+const { deliveryKey, isUserMessage, switchTask } = require('./task-switch.cjs');
+const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
 const { inspectDelegation, applyDelegationFact } = delegationState;
@@ -36,9 +36,10 @@ function temporaryStateDenial(event, options, error, state = null) {
     explanation: 'The session state could not be verified or updated, so this delegated action was denied temporarily.',
     nextStep: 'Retry after session state storage is available.'
   };
-  const responseOutcome = 'permission_deny_returned';
+  const { responseOutcome } = decisionResponse(result, options);
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
+    agent: event.agent,
     action: { ...event.action, delegationCount: Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1 },
     contract: state ? state.contract : defaultContract(),
     delegation: state && state.delegation,
@@ -152,6 +153,20 @@ function handleRuntimeCommand(command, event, options) {
 function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   const parsed = parsePrompt(event, state);
+  // Codex can deliver the answer to a registered question within the turn
+  // that asked it. Such answers have their own binding and one-time checks.
+  if (isUserMessage(event) && !approvalReply(state.actionApproval, event.prompt)) {
+    const key = deliveryKey(event);
+    // An earlier "fix" may have been a no-op under change, yet widen a later
+    // review. Remember even those submissions in the same write as the policy.
+    if (state.promptReceipts?.includes(key) || (!parsed.newTask && state.switchReceipts?.[key])) {
+      if (parsed.error && state.directiveError?.code === parsed.error.code) {
+        return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
+      }
+      return context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning));
+    }
+    if (!parsed.newTask) (state.promptReceipts ??= []).push(key);
+  }
   if (parsed.error) {
     state.directiveError = parsed.error;
     state.directiveWarning = null;
@@ -333,10 +348,7 @@ function handleBeforeAction(event, options) {
   }
   const { state, result } = evaluated;
 
-  const denied = result.outcome === 'deny_and_explain' || result.outcome === 'require_user_approval';
-  const responseOutcome = denied
-    ? options.denialResponseOutcome || 'permission_deny_returned'
-    : result.outcome === 'report_and_defer' ? 'context_returned' : 'none';
+  const { denied, responseOutcome } = decisionResponse(result, options);
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
     agent: event.agent,

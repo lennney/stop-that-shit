@@ -14,9 +14,13 @@ function isUserMessage(event) {
     && (!event.sourceSessionId || event.sourceSessionId === event.sessionId);
 }
 
+function deliveryKey(event) {
+  return createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
+}
+
 function switchTask(event, state, next) {
   if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
-  const delivery = createHash('sha256').update(JSON.stringify([event.host.family, event.userMessageId])).digest('hex');
+  const delivery = deliveryKey(event);
   // Keep even refused deliveries. A retry after task completion or a lost
   // acknowledgement must never make an old request newly effective.
   const receipts = state.switchReceipts ??= {};
@@ -41,4 +45,4 @@ function switchTask(event, state, next) {
   return null;
 }
 
-module.exports = { isUserMessage, switchTask };
+module.exports = { deliveryKey, isUserMessage, switchTask };

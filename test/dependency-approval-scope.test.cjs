@@ -9,6 +9,7 @@ const { handleHook } = require('../src/hook-policy.cjs');
 const stateStore = require('../src/state.cjs');
 const contracts = require('../src/contracts.cjs');
 const scopedState = require('../src/scoped-state.cjs');
+const { randomUUID } = require('node:crypto');
 const { policyDigest } = require('../src/action-approval.cjs');
 const { spawnSync } = require('node:child_process');
 const { readRuntime } = require('../src/runtime-audit.cjs');
@@ -205,7 +206,7 @@ testWithoutScopedState('without scoped APIs, child dependency intents retain gen
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const install = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -293,7 +294,7 @@ test('an explicit child review contract denies dependency work while the parent 
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const install = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -318,7 +319,7 @@ test('a fresh child partial directive preserves PR109 raw child defaults and sta
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const action = (id, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id,
     tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
@@ -348,7 +349,7 @@ test('an uninitialized child enforces parent deps=ask with an independent approv
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const parentAction = () => handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash',
     tool_use_id: 'parent-action', tool_input: { command: 'pnpm install --offline --frozen-lockfile --ignore-scripts' } }, options);
   const childAction = () => handleHook({ ...base, agent_id, hook_event_name: 'PreToolUse', tool_name: 'Bash',
@@ -412,7 +413,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const base = { session_id, turn_id: 'turn-1', cwd: process.cwd() };
   const options = { dataDir };
   const prompt = (text, child = false) => handleHook({ ...base, ...(child ? { agent_id } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const command = 'pnpm install --offline --frozen-lockfile --ignore-scripts';
   const action = (id, tool_name, child = true, input = { command }) => handleHook({ ...base,
     ...(child ? { agent_id } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
@@ -458,7 +459,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const hashAgent = 'child-agent-hash-policy';
   const hashBase = { session_id: hashSession, turn_id: 'turn-1', cwd: process.cwd() };
   const hashPrompt = (text, child = false) => handleHook({ ...hashBase, ...(child ? { agent_id: hashAgent } : {}),
-    hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const hashAction = (id, tool_name, input = { command }, child = true) => handleHook({ ...hashBase,
     ...(child ? { agent_id: hashAgent } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
     tool_input: input }, options);
@@ -497,7 +498,7 @@ test('scoped answer and fresh runner process recheck the latest parent contract'
   const answerAgent = 'child-agent-answer-policy';
   const answerBase = { session_id: answerSession, turn_id: 'turn-1', cwd: process.cwd() };
   const answerPrompt = (text, child = false) => handleHook({ ...answerBase,
-    ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'UserPromptSubmit', prompt: text }, options);
+    ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'UserPromptSubmit', turn_id: randomUUID(), prompt: text }, options);
   const answerAction = (id, tool_name, child = true, input = { command }) => handleHook({ ...answerBase,
     ...(child ? { agent_id: answerAgent } : {}), hook_event_name: 'PreToolUse', tool_name, tool_use_id: id,
     tool_input: input }, options);

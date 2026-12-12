@@ -315,6 +315,10 @@ Approval proposals, answers and permits must belong to that same task. A
 missing identity matches only a session that also lacks one.
 
 A native adapter supplies `userMessageId` only for a verified user submission.
+The controller records a digest for ordinary submissions in their own scope.
+Even a prompt that needed no change at the time can look like a correction
+under a later policy. A redelivery reports the current policy without
+reapplying the prompt. Read-only queries do not change session state.
 The controller accepts `new <mode>` in a root session and stores a digest of
 that delivery with the result of the switch in the same state update.
 Active or unresolved delegation leaves the task and its permissions intact.

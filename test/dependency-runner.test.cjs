@@ -157,7 +157,7 @@ test('concurrent child hook processes preserve an issued approval, a reservation
   const [launch, edit] = await Promise.all([
     hook({ hook_event_name: 'PreToolUse', tool_name: 'spawn_agent', tool_use_id: 'delegation',
       tool_input: { task_name: 'review', message: 'Inspect the fixture.' } }),
-    hook({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit change agents=2' })
+    hook({ hook_event_name: 'UserPromptSubmit', turn_id: 'edit', prompt: '$stop-that-shit change agents=2' })
   ]);
   assert.equal(JSON.parse(launch.stdout), null);
   assert.match(JSON.parse(edit.stdout).hookSpecificOutput.additionalContext, /agents=\d+\/2/);

@@ -50,6 +50,17 @@ function fixture(t, host) {
 }
 
 for (const host of ['codex','claude']) {
+  test(host + ' cannot restore old write permissions by resending a prior ordinary prompt', t => {
+    const { current, processPrompt, changes } = fixture(t, host);
+    processPrompt('old', '$stop-that-shit change');
+    processPrompt('reset', '$stop-that-shit new review');
+    processPrompt('old', '$stop-that-shit change');
+    assert.equal(current().contract.mode, 'review');
+    assert.equal(changes().length, 2);
+    processPrompt('new', '$stop-that-shit change');
+    assert.equal(current().contract.mode, 'change');
+  });
+
   test(host + ' processes one verified delivery once even across hook processes', t => {
     const { current, submit, processPrompt, changes } = fixture(t, host);
     const text = host === 'codex' ? '$stop-that-shit new change' : '/stop-that-shit:stop-that-shit new change';

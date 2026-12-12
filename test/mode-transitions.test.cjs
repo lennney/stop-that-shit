@@ -71,10 +71,12 @@ test('Codex stdin preserves role-scoped review and honors explicit review bounda
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const entry = path.join(root, 'hooks', 'stop-that-shit.cjs');
   const { readState } = require('../src/state.cjs');
+  let turn = 0;
   const call = (session, event, fields) => {
+    if (event === 'UserPromptSubmit') turn++;
     const result = spawnSync(process.execPath, [entry], {
       env: { ...process.env, PLUGIN_DATA: dataDir, STS_RUNTIME_DATA: dataDir },
-      input: JSON.stringify({ session_id: session, turn_id: 't', hook_event_name: event, ...fields }), encoding: 'utf8'
+      input: JSON.stringify({ session_id: session, turn_id: 't' + turn, hook_event_name: event, ...fields }), encoding: 'utf8'
     });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout ? JSON.parse(result.stdout) : null;
