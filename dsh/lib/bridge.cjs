@@ -84,57 +84,44 @@ function plugin(ctx, config = {}) {
 
   // ---- listeners ----
 
-  ctx.on('session/created', (session) => {
-    const payload = fromNativeEvent('session/created', session);
-    if (payload) handleDshHook('session/created', payload, options);
-  });
+  function dispatch(point, native, context) {
+    const payload = fromNativeEvent(point, native, context);
+    return payload ? handleDshHook(point, payload, options) : null;
+  }
 
-  ctx.on('session/disposed', (session) => {
-    const payload = fromNativeEvent('session/disposed', session);
-    if (payload) handleDshHook('session/disposed', payload, options);
-  });
+  function observe(point) {
+    ctx.on(point, native => { dispatch(point, native); });
+  }
+
+  observe('session/created');
+  observe('session/disposed');
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const root = rootSession(payload.agent);
-    const normalized = fromNativeEvent('agent/pre-step', payload, { rootSessionId: root?.id ?? null });
-    if (!normalized) return next();
-    const result = handleDshHook('agent/pre-step', normalized, options);
-    if (!result) return next();
+    const result = dispatch('agent/pre-step', payload, { rootSessionId: root?.id ?? null });
     return applyDshDecision('agent/pre-step', result, next, preStepSink);
   });
 
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!exec.agent) return next();
     const root = rootSession(exec.agent);
-    const payload = fromNativeEvent('tools/pre-execute', exec, {
+    const result = dispatch('tools/pre-execute', exec, {
       rootSessionId: root?.id ?? null,
       contractCwd: root?.header.cwd,
       cwd: ctx.workingDirectory.get(exec.agent.session)
     });
-    if (!payload) return next();
-    const result = handleDshHook('tools/pre-execute', payload, options);
     return applyDshDecision('tools/pre-execute', result, next);
   });
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (!exec.agent) return next();
     const root = rootSession(exec.agent);
-    if (root) {
-      const payload = fromNativeEvent('tools/post-execute', exec, { result, rootSessionId: root.id });
-      handleDshHook('tools/post-execute', payload, options);
-    }
+    if (root) dispatch('tools/post-execute', exec, { result, rootSessionId: root.id });
     return next();
   });
 
-  ctx.on('subagent/start', (info) => {
-    const payload = fromNativeEvent('subagent/start', info);
-    if (payload) handleDshHook('subagent/start', payload, options);
-  });
-
-  ctx.on('subagent/end', (info) => {
-    const payload = fromNativeEvent('subagent/end', info);
-    if (payload) handleDshHook('subagent/end', payload, options);
-  });
+  observe('subagent/start');
+  observe('subagent/end');
 }
 
 const bridgeExports = {
