@@ -3,6 +3,107 @@
 'use strict';
 
 const __modules = {
+"package.json": function(module, exports, __require) {
+module.exports = {"version":"0.2.6"};
+},
+"src/adapters/codex-tool-classifier.cjs": function(module, exports, __require) {
+'use strict';
+
+const nodePath = require('node:path');
+const { analyzeShell, analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
+const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+const { detectHashIntent } = __require("src/hash-intent.cjs");
+
+const WRITE_NAME = /(?:^|__|_)(?:add|append|apply|archive|close|commit|copy|create|delete|deploy|edit|install|merge|move|patch|post|publish|push|remove|rename|send|set|submit|update|upload|write)(?:$|__|_)/i;
+const READ_NAME = /(?:^|__|_)(?:cat|check|diff|fetch|find|get|inspect|list|load|open|read|review|search|show|status|view)(?:$|__|_)/i;
+const CONTROL_TOOLS = new Set(['send_input', 'update_plan', 'request_user_input', 'request_user_input_async', 'wait', 'wait_agent', 'interrupt_agent', 'close_agent']);
+// Match the host's known flattened namespaces exactly; do not strip arbitrary
+// prefixes from MCP or third-party tool names.
+const CODEX_TOOL_NAMES = new Map([
+  ...['send_input', 'resume_agent', 'wait_agent', 'close_agent']
+    .map(name => [`multi_agent_v1${name}`, name]),
+  ...['spawn_agent', 'followup_task', 'send_message', 'list_agents', 'wait_agent', 'interrupt_agent']
+    .map(name => [`collaboration${name}`, name])
+]);
+
+function inputText(toolInput) {
+  if (typeof toolInput === 'string') return toolInput;
+  if (!toolInput || typeof toolInput !== 'object') return '';
+  return String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '');
+}
+
+function normalizePath(value, cwd) {
+  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  if (cwd && nodePath.isAbsolute(normalized)) {
+    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
+  }
+  return normalized.replace(/^\.\//, '');
+}
+
+function extractAffectedPaths(toolName, toolInput, cwd) {
+  const name = String(toolName || '');
+  if (name === 'Edit' || name === 'Write') {
+    const filePath = normalizePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
+    return filePath ? [filePath] : [];
+  }
+  if (name !== 'apply_patch') return [];
+
+  const paths = [];
+  for (const line of inputText(toolInput).split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
+      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (match) paths.push(normalizePath(match[1], cwd));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+function detectDependencyIntent(toolName, toolInput) {
+  const name = String(toolName || '');
+  const text = inputText(toolInput);
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    return analyzeShell(text).dependencyIntent;
+  }
+  if (name === 'apply_patch') return patchDependencyIntent(text);
+  return false;
+}
+
+function canonicalCodexToolName(toolName) {
+  const name = String(toolName || '');
+  return CODEX_TOOL_NAMES.get(name) || name;
+}
+
+function classifyCodexTool(toolName, toolInput) {
+  const name = canonicalCodexToolName(toolName);
+  if (name === 'apply_patch' || name === 'Edit' || name === 'Write') return 'write';
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    return classifyShell(toolInput && toolInput.command);
+  }
+  if (name === 'Agent' || name === 'spawn_agent') return 'delegate';
+  if (name === 'mcp__codex_app__wait_threads') return 'read';
+  if (CONTROL_TOOLS.has(name)) return 'control';
+  if (WRITE_NAME.test(name)) return 'write';
+  if (READ_NAME.test(name)) return 'read';
+  return 'unknown';
+}
+
+function analyzeCodexTool(toolName, toolInput, cwd) {
+  const name = canonicalCodexToolName(toolName);
+  let analysis;
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    analysis = analyzeShellInput(toolInput);
+  } else {
+    analysis = {
+      mutability: classifyCodexTool(name, toolInput),
+      hashIntent: detectHashIntent(name, toolInput),
+      dependencyIntent: detectDependencyIntent(name, toolInput)
+    };
+  }
+  return { ...analysis, affectedPaths: extractAffectedPaths(name, toolInput, cwd) };
+}
+
+module.exports = { analyzeCodexTool, analyzeShell, canonicalCodexToolName, classifyCodexTool, classifyShell, detectDependencyIntent, detectHashIntent, extractAffectedPaths };
+
+},
 "src/adapters/hermes-hooks.cjs": function(module, exports, __require) {
 'use strict';
 
@@ -146,6 +247,821 @@ module.exports = {
   handleHermesHook,
   toControlEvent
 };
+
+},
+"src/adapters/hermes-tool-classifier.cjs": function(module, exports, __require) {
+'use strict';
+
+const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+
+const nodePath = require('node:path');
+const { analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
+const { detectDependencyIntent: detectCodexDependencyIntent } = __require("src/adapters/codex-tool-classifier.cjs");
+const { detectHashIntent: detectToolHashIntent } = __require("src/hash-intent.cjs");
+
+const READ_TOOLS = new Set([
+  'read_file',
+  'search_files',
+  'web_search',
+  'web_extract',
+  'vision_analyze'
+]);
+const WRITE_TOOLS = new Set(['write_file', 'patch']);
+const DELEGATE_TOOLS = new Set(['delegate_task']);
+const CONTROL_TOOLS = new Set(['clarify', 'todo']);
+const DELEGATE_CONTROL_ACTIONS = new Set(['list', 'steer', 'stop']);
+
+function isHermesDelegationControl(toolName, toolInput) {
+  const action = toolInput && typeof toolInput === 'object' ? toolInput.action : null;
+  return toolName === 'delegate_task'
+    && DELEGATE_CONTROL_ACTIONS.has(String(action || '').toLowerCase());
+}
+
+function countHermesDelegation(toolName, toolInput) {
+  if (toolName !== 'delegate_task' || isHermesDelegationControl(toolName, toolInput)) return 0;
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  let tasks = input.tasks;
+  // Match Hermes' task-list normalization: recover only JSON arrays; an empty
+  // array falls back to goal. Invalid strings are rejected before any spawn.
+  if (typeof tasks === 'string') {
+    try { tasks = JSON.parse(tasks); } catch { return 0; }
+    if (!Array.isArray(tasks)) return 0;
+  }
+  if (Array.isArray(tasks) && tasks.length) return tasks.length;
+  if (typeof input.goal === 'string' && input.goal.trim()) return 1;
+  return 0;
+}
+
+function classifyHermesTool(toolName, toolInput) {
+  const name = String(toolName || '');
+  if (READ_TOOLS.has(name)) return 'read';
+  if (WRITE_TOOLS.has(name)) return 'write';
+  if (isHermesDelegationControl(name, toolInput)) return 'control';
+  if (DELEGATE_TOOLS.has(name)) return 'delegate';
+  if (CONTROL_TOOLS.has(name)) return 'control';
+  if (name === 'terminal') return classifyShell(toolInput && toolInput.command);
+  return 'unknown';
+}
+
+function isWindowsAbsolute(value) {
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+}
+
+function normalizePath(value, cwd) {
+  const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
+  if (!raw) return '';
+
+  const base = String(cwd || '');
+  if (isWindowsAbsolute(raw)) {
+    const relative = isWindowsAbsolute(base) ? nodePath.win32.relative(base, raw) : raw;
+    return relative.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+
+  let normalized = raw.replace(/\\/g, '/');
+  if (base && nodePath.posix.isAbsolute(normalized)) {
+    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
+  }
+  return normalized.replace(/^\.\//, '');
+}
+
+function extractAffectedPaths(toolName, toolInput, cwd) {
+  const name = String(toolName || '');
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+
+  if (name === 'write_file') {
+    const target = normalizePath(input.path, cwd);
+    return target ? [target] : [];
+  }
+  if (name !== 'patch') return [];
+
+  const mode = input.mode || 'replace';
+  if (mode === 'replace') {
+    const target = normalizePath(input.path, cwd);
+    return target ? [target] : [];
+  }
+  if (mode !== 'patch') return [];
+
+  const paths = [];
+  for (const line of String(input.patch || '').split(/\r?\n/)) {
+    const file = /^\*\*\*\s*(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
+    if (file) {
+      paths.push(normalizePath(file[1], cwd));
+      continue;
+    }
+    const move = /^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$/.exec(line);
+    if (move) paths.push(normalizePath(move[1], cwd), normalizePath(move[2], cwd));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+function codexIntentInput(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
+  return { path: input.path, content: input.new_string };
+}
+
+function codexToolName(toolName, toolInput) {
+  if (toolName === 'terminal') return 'exec_command';
+  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
+  if (toolName === 'write_file') return 'Write';
+  return String(toolName || '');
+}
+
+function detectDependencyIntent(toolName, toolInput) {
+  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
+  const name = codexToolName(toolName, toolInput);
+  const input = codexIntentInput(toolName, toolInput);
+  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
+  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
+  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
+  return detectCodexDependencyIntent(name, input);
+}
+
+function detectHashIntent(toolName, toolInput) {
+  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
+  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
+}
+
+function analyzeHermesTool(toolName, toolInput, cwd) {
+  const analysis = toolName === 'terminal'
+    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
+    : {
+      mutability: classifyHermesTool(toolName, toolInput),
+      hashIntent: detectHashIntent(toolName, toolInput),
+      dependencyIntent: detectDependencyIntent(toolName, toolInput)
+    };
+  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
+}
+
+module.exports = {
+  analyzeHermesTool,
+  classifyHermesTool,
+  countHermesDelegation,
+  extractAffectedPaths,
+  detectDependencyIntent,
+  detectHashIntent,
+  isHermesDelegationControl
+};
+
+},
+"src/adapters/lifecycle-fields.cjs": function(module, exports, __require) {
+'use strict';
+
+const ASYNC_FIELDS = [
+  'async_launched',
+  'asyncLaunched',
+  'run_in_background',
+  'runInBackground',
+  'background'
+];
+
+function readAsyncLaunched(...sources) {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    for (const field of ASYNC_FIELDS) {
+      if (typeof source[field] === 'boolean') return source[field];
+    }
+  }
+  return null;
+}
+
+function optionalIdentifier(...values) {
+  return values.find((value) => typeof value === 'string' && value.trim()) || null;
+}
+
+module.exports = { optionalIdentifier, readAsyncLaunched };
+
+},
+"src/approval-record.cjs": function(module, exports, __require) {
+'use strict';
+
+const path = require('node:path');
+
+function canonicalPath(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function validHandoffMetadata(handoff, tempRoot) {
+  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)
+      || handoff.version !== 1 || typeof handoff.path !== 'string' || !path.isAbsolute(handoff.path)
+      || typeof handoff.tempRoot !== 'string' || !path.isAbsolute(handoff.tempRoot)
+      || !/^[a-f0-9]{64}$/.test(handoff.sha256 || '')
+      || !handoff.identity || typeof handoff.identity !== 'object' || Array.isArray(handoff.identity)
+      || !['dev', 'ino', 'birthtimeNs'].every(key => typeof handoff.identity[key] === 'string' && /^\d+$/.test(handoff.identity[key]))) return false;
+  const root = path.resolve(handoff.tempRoot);
+  const file = path.resolve(handoff.path);
+  if (!tempRoot) return false;
+  const expectedRoot = path.join(tempRoot, 'stop-that-shit-handoffs');
+  return canonicalPath(root) === canonicalPath(expectedRoot)
+    && canonicalPath(path.dirname(file)) === canonicalPath(root)
+    && /^\.sts-dependency-[a-f0-9]{64}\.handoff$/.test(path.basename(file));
+}
+
+function isLiveApproval(record, { now, tempRoot }) {
+  return record && typeof record === 'object'
+    && /^[a-f0-9]{64}$/.test(record.digest || '')
+    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
+    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
+    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
+    && record.manager && ['node', 'native'].includes(record.manager.kind)
+    && record.manager.entry && typeof record.manager.entry.path === 'string'
+    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
+    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
+    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
+      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
+    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
+    && (record.status === 'pending' || typeof record.questionId === 'string'
+      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
+    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
+    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
+      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
+      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
+      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
+    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
+    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
+      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
+      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
+    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
+    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
+    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot));
+}
+
+function validDecisionAction(action) {
+  return action && typeof action === 'object' && !Array.isArray(action)
+    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
+    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
+    && typeof action.hashIntent === 'boolean'
+    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
+    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
+    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
+    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
+    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
+    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
+    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
+}
+
+module.exports = { canonicalPath, isLiveApproval, validDecisionAction, validHandoffMetadata };
+
+},
+"src/approval-reply.cjs": function(module, exports, __require) {
+'use strict';
+
+// Hosts without interactive approval still acknowledge a recognizable reply
+// as unavailable. Recognition by itself can never authorize an operation.
+const PROPOSAL_PREFIX = 'Allow this controlled child operation once';
+
+function hasReplyMarker(text) {
+  return text.includes('<send_user_message_question_reply>');
+}
+
+function isNativeReply(action) {
+  return action.name === 'request_user_input';
+}
+
+function approvalReply(record, text) {
+  if (record?.questionToolName === 'request_user_input') return null;
+  const match = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(text);
+  if (!match) return null;
+  let data;
+  try { data = JSON.parse(match[1]); } catch { return null; }
+  if (!Array.isArray(data)) return null;
+  const related = data.some(item => item && typeof item === 'object' && !Array.isArray(item)
+    && (typeof item.question === 'string' && item.question.startsWith(PROPOSAL_PREFIX)
+      || typeof record?.questionId === 'string' && item.questionItemId === record.questionId));
+  return related ? data : null;
+}
+
+function applyPromptReply(state, text, gate) {
+  const items = approvalReply(state.actionApproval, text);
+  const { mode, level, dependencyPolicy } = state.contract;
+  if (mode !== 'change' || level !== 'guard' || dependencyPolicy !== 'ask') state.actionApproval = null;
+  if (!items) return null;
+  const reply = gate?.reply(state, items);
+  if (reply?.status === 'approved') {
+    return `One-time approval is available for ${reply.eventId} in ${reply.targetCwd}. Retry the same operation; session deps=ask remains unchanged.`;
+  }
+  if (reply?.status === 'denied') {
+    return `One-time approval for ${reply.eventId} was denied. No operation was authorized; session deps=ask remains unchanged.`;
+  }
+  return 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
+}
+
+module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
+
+},
+"src/contracts.cjs": function(module, exports, __require) {
+'use strict';
+
+const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
+const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
+const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
+const SCOPE_POLICIES = new Set(['deny', 'ask', 'allow']);
+const DEFAULT_AGENT_LIMIT = Number.MAX_SAFE_INTEGER;
+
+function defaultContract() {
+  return {
+    mode: 'unconfirmed',
+    level: 'watch',
+    agentBudget: DEFAULT_AGENT_LIMIT,
+    hashPolicy: 'deny',
+    allowedPaths: null,
+    dependencyPolicy: 'ask',
+    source: 'default'
+  };
+}
+
+function controlState(contract) {
+  if (contract.level === 'off') return 'off';
+  return contract.level === 'watch' ? 'observing' : 'armed';
+}
+
+function directiveHead(prompt, matchEnd) {
+  const tail = prompt.slice(matchEnd).replace(/^[ \t]+/, '');
+  const boundaries = [tail.indexOf('--'), tail.search(/:(?=\s|$)/), tail.indexOf('\n')]
+    .filter((index) => index >= 0);
+  const end = boundaries.length ? Math.min(...boundaries) : tail.length;
+  return tail.slice(0, end).trim();
+}
+
+function parseDirective(prompt) {
+  // A directive starts the first non-empty line, outside quoted/code content.
+  // Four spaces or a tab denote an indented code example, not an invocation.
+  const mention = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit(?=$|[\s,:])/i.exec(prompt);
+  if (!mention) return null;
+
+  const head = directiveHead(prompt, mention.index + mention[0].length);
+  const tokens = head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
+  const parsed = { mentioned: true, error: null, warning: null };
+
+  function setField(field, value, token) {
+    if (Object.hasOwn(parsed, field) && JSON.stringify(parsed[field]) !== JSON.stringify(value)) {
+      parsed.error = {
+        code: 'CONFLICTING_DIRECTIVE', token,
+        message: `Conflicting values for ${field}. Submit one value per directive field.`
+      };
+    } else {
+      parsed[field] = value;
+    }
+  }
+
+  for (const rawToken of tokens) {
+    if (parsed.error) break;
+    const token = rawToken.toLowerCase();
+    if (MODES.has(token)) {
+      setField('mode', token, rawToken);
+      continue;
+    }
+    if (LEVELS.has(token)) {
+      setField('level', token, rawToken);
+      continue;
+    }
+    const agents = /^agents=(.*)$/i.exec(rawToken);
+    if (agents) {
+      const value = parseAgentLimit(agents[1]);
+      if (value === null) {
+        parsed.error = invalidAgentLimit(rawToken);
+        break;
+      }
+      setField('agentBudget', value, rawToken);
+      continue;
+    }
+    if (/^agents$/i.test(rawToken)) {
+      parsed.error = {
+        code: 'INVALID_AGENT_LIMIT',
+        token: rawToken,
+        message: `${rawToken} must be a non-negative safe integer.`
+      };
+      break;
+    }
+    if (/^(?:total-agents|concurrent-agents)(?:=|$)/i.test(rawToken)) {
+      parsed.error = {
+        code: 'UNSUPPORTED_AGENT_DIRECTIVE',
+        token: rawToken,
+        message: 'Use agents=N to set the maximum number of concurrently active subagents.'
+      };
+      break;
+    }
+    const hash = /^hash=(deny|ask|allow)$/.exec(token);
+    if (hash && HASH_POLICIES.has(hash[1])) {
+      setField('hashPolicy', hash[1], rawToken);
+      continue;
+    }
+    const files = /^files=(.*)$/i.exec(rawToken);
+    if (files) {
+      setField('allowedPaths', files[1].split('|').map((value) => value.replace(/\\/g, '/')).filter(Boolean), rawToken);
+      continue;
+    }
+    const dependencies = /^deps=(deny|ask|allow)$/.exec(token);
+    if (dependencies && SCOPE_POLICIES.has(dependencies[1])) {
+      setField('dependencyPolicy', dependencies[1], rawToken);
+      continue;
+    }
+    parsed.error = {
+      code: 'INVALID_DIRECTIVE_TOKEN', token: rawToken,
+      message: 'Unknown directive field. Put task text after -- or on the next line.'
+    };
+  }
+
+  return parsed;
+}
+
+function parseAgentLimit(value) {
+  if (!/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function invalidAgentLimit(token) {
+  return {
+    code: 'INVALID_AGENT_LIMIT',
+    token,
+    message: `${token} must be a non-negative safe integer.`
+  };
+}
+
+function correctionProse(prompt) {
+  let fence = null;
+  // Keep a separator: removing an example must not join words into a new
+  // instruction, or expose a quoted "fix" as the start of the user's prompt.
+  const omitted = '\uFFFC';
+  return prompt.split(/\r?\n/).map((line) => {
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      return omitted;
+    }
+    if (/^(?: {0,3}>| {4}|\t)/.test(line)) return omitted;
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (open && (open[1][0] !== '`' || !line.slice(open[0].length).includes('`'))) {
+      fence = open[1];
+      return omitted;
+    }
+    return line;
+  }).join('\n')
+    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, omitted)
+    .replace(/"(?:\\.|[^"\\])*"|(?<![\p{L}\p{N}\\])'[\s\S]*?(?<!\\)'(?![\p{L}\p{N}])|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』/gu, omitted)
+    .trim();
+}
+
+function naturalCorrection(prompt, previous) {
+  const text = correctionProse(prompt);
+
+  if (/^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i.test(text)) {
+    return { mode: 'answer', source: 'explicit-stop' };
+  }
+  if (/\breview only\b|\b(?:do not|don't) (?:edit|change|fix) (?:anything|the (?:repo|repository|files?|code))\b/i.test(text)
+      || /(?:^|[\n，,。.!！；;])[ \t]*(?:(?:请你|你|请|注意[：:]?|这次|本次|现在|接下来|先)[ \t]*)*(?:只审查|只看不改|不要修改(?:任何|代码|文件))/u.test(text)) {
+    return { mode: 'review', source: 'natural-explicit' };
+  }
+  if (/\banswer only\b|只回答/i.test(text)) {
+    return { mode: 'answer', source: 'natural-explicit' };
+  }
+  // A standalone observation instruction changes authority. An object such as
+  // "只观察实际定时轮次" limits what to inspect, not what the task may change.
+  if (/\bmonitor only\b/i.test(text)
+      || /(?:^|[\n，,。.!！；;：:])[ \t]*(?:(?:请|继续|这次|本次|现在|接下来|先)[ \t]*)*只(?:监控|观察)(?:[ \t]*(?:即可|就好|就行|一下))?[ \t]*(?=$|[\n，,。.!！；;])/u.test(text)) {
+    return { mode: 'monitor', source: 'natural-explicit' };
+  }
+
+  const wasNonMutating = ['answer', 'review', 'monitor'].includes(previous.mode);
+  const explicitChange = /^(?:please\s+)?(?:fix|implement|change|apply|patch)\b|^(?:请)?(?:修复|修改|实现|应用补丁)|^把.+(?:修复|修改|改掉)/i.test(text);
+  if (wasNonMutating && explicitChange) {
+    return { mode: 'change', source: 'natural-explicit' };
+  }
+
+  return null;
+}
+
+function unarmedDirectiveWarning(prompt) {
+  // Report an unquoted standalone directive without treating it as authority.
+  // Host-generated prefixes and user introductions cannot be distinguished
+  // from this text alone, so neither is removed to make a directive eligible.
+  const prose = correctionProse(prompt);
+  if (!/^ {0,3}\$stop-that-shit(?=$|[\s,:])/im.test(prose) && !/\$stop-that-shit(?:\s|:)[^\r\n]*\bdeps=(?:allow|ask|deny)\b/i.test(prompt)) return null;
+  return {
+    code: 'DIRECTIVE_NOT_ARMED',
+    message: 'DIRECTIVE_NOT_ARMED: a Stop That Shit directive was not applied because it does not start the first non-empty line of the received prompt. Send the directive first in a separate message and check $stop-that-shit status before continuing.'
+  };
+}
+
+function validAgentBudget(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function normalizeContract(previousContract) {
+  const supplied = previousContract && typeof previousContract === 'object' ? previousContract : {};
+  const previous = { ...defaultContract(), ...supplied };
+  const suppliedAgentBudget = validAgentBudget(supplied.agentBudget);
+  const concurrentAgentBudget = validAgentBudget(supplied.concurrentAgentBudget);
+  const totalAgentBudget = validAgentBudget(supplied.totalAgentBudget);
+  previous.agentBudget = suppliedAgentBudget
+    ?? (concurrentAgentBudget !== null && concurrentAgentBudget !== DEFAULT_AGENT_LIMIT
+      ? concurrentAgentBudget
+      : totalAgentBudget !== null && totalAgentBudget !== DEFAULT_AGENT_LIMIT
+        ? totalAgentBudget
+        : DEFAULT_AGENT_LIMIT);
+  delete previous.totalAgentBudget;
+  delete previous.concurrentAgentBudget;
+  delete previous.agentsUsed;
+  return previous;
+}
+
+const MODE_AUTHORITY = new Map([
+  ['answer', 0], ['review', 0], ['monitor', 0],
+  // Unconfirmed is absence of a child mode restriction, never a Guard bypass.
+  ['change', 2], ['open', 2], ['unconfirmed', 3]
+]);
+const LEVEL_AUTHORITY = new Map([
+  ['lock', 0], ['guard', 1], ['watch', 2], ['off', 3]
+]);
+const POLICY_AUTHORITY = new Map([
+  ['deny', 0], ['ask', 1], ['allow', 2]
+]);
+
+function narrowerScalar(parent, child, authority) {
+  const parentRank = authority.get(parent);
+  const childRank = authority.get(child);
+  if (parentRank === undefined) return child;
+  if (childRank === undefined) return parent;
+  if (childRank === parentRank) return parent;
+  return childRank <= parentRank ? child : parent;
+}
+
+function narrowerPaths(parent, child) {
+  if (parent === null) return child;
+  if (child === null) return parent;
+  return [...new Set([...child.filter(candidate => parent.some(container => boundaryContains(container, candidate))),
+    ...parent.filter(candidate => child.some(container => boundaryContains(container, candidate)))])];
+}
+
+function normalizeBoundaryPattern(value) {
+  return require('node:path').posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function boundaryContains(container, candidate) {
+  container = normalizeBoundaryPattern(container);
+  candidate = normalizeBoundaryPattern(candidate);
+  if (container === '**') return true;
+  if (!container || !candidate || candidate === '**') return false;
+  const containerPrefix = container.endsWith('/**') ? container.slice(0, -3) : null;
+  const candidatePrefix = candidate.endsWith('/**') ? candidate.slice(0, -3) : null;
+  if (containerPrefix === null) return candidatePrefix === null && container === candidate;
+  if (!candidatePrefix) return candidate === containerPrefix || candidate.startsWith(`${containerPrefix}/`);
+  return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
+}
+
+function widensFileBoundary(previous, next) {
+  if (previous === null) return false;
+  if (!Array.isArray(next)) return true;
+  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+}
+
+function narrowContract(parentContract, childContract) {
+  const parent = normalizeContract(parentContract);
+  const child = normalizeContract(childContract);
+  if (parent.level === 'off') return { ...parent };
+  // A pristine child has not added policy. Default root protections are not
+  // implicit child restrictions on explicitly authorized parent work.
+  const defaults = defaultContract();
+  if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
+    return { ...parent };
+  }
+  return {
+    ...child,
+    mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
+    level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
+    agentBudget: Math.min(parent.agentBudget, child.agentBudget),
+    hashPolicy: narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
+    allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
+    dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
+  };
+}
+
+function parseContractPrompt(prompt, previousContract = defaultContract()) {
+  const previous = normalizeContract(previousContract);
+  const text = String(prompt || '');
+  const directive = parseDirective(text);
+  const correction = naturalCorrection(text, previous);
+  const next = { ...previous };
+  let changed = false;
+
+  if (directive) {
+    if (directive.error) {
+      return {
+        contract: previous,
+        changed: false,
+        directive: true,
+        correction: Boolean(correction),
+        warning: null,
+        error: directive.error
+      };
+    }
+    if (directive.mode && directive.mode !== next.mode) {
+      next.mode = directive.mode;
+      changed = true;
+    }
+    if (directive.level && directive.level !== next.level) {
+      next.level = directive.level;
+      changed = true;
+    }
+    if (Number.isInteger(directive.agentBudget) && directive.agentBudget !== next.agentBudget) {
+      next.agentBudget = directive.agentBudget;
+      changed = true;
+    }
+    if (directive.hashPolicy && directive.hashPolicy !== next.hashPolicy) {
+      next.hashPolicy = directive.hashPolicy;
+      changed = true;
+    }
+    if (Array.isArray(directive.allowedPaths)) {
+      next.allowedPaths = directive.allowedPaths;
+      changed = true;
+    }
+    if (directive.dependencyPolicy && directive.dependencyPolicy !== next.dependencyPolicy) {
+      next.dependencyPolicy = directive.dependencyPolicy;
+      changed = true;
+    }
+    if (directive.mode && !directive.level && next.level === 'watch') {
+      next.level = 'guard';
+      changed = true;
+    }
+    if (directive.level === 'off') {
+      next.level = 'off';
+    }
+    next.source = 'directive';
+  } else if (correction) {
+    if (correction.mode !== next.mode) {
+      next.mode = correction.mode;
+      changed = true;
+    }
+    if (next.level === 'watch') {
+      next.level = 'guard';
+      changed = true;
+    }
+    next.source = correction.source;
+  }
+
+  if (next.mode === 'unconfirmed' && next.level !== 'off') {
+    next.level = 'watch';
+  }
+
+  return {
+    contract: next,
+    changed,
+    directive: Boolean(directive),
+    correction: Boolean(correction),
+    warning: directive ? directive.warning : unarmedDirectiveWarning(text),
+    error: null
+  };
+}
+
+module.exports = {
+  HASH_POLICIES,
+  SCOPE_POLICIES,
+  LEVELS,
+  MODES,
+  DEFAULT_AGENT_LIMIT,
+  defaultContract,
+  controlState,
+  boundaryContains,
+  widensFileBoundary,
+  narrowContract,
+  normalizeContract,
+  parseContractPrompt
+};
+
+},
+"src/control-format.cjs": function(module, exports, __require) {
+'use strict';
+
+const { controlState, defaultContract } = __require("src/contracts.cjs");
+const { isShellAnalysisReason, SHELL_ANALYSIS_REASONS } = __require("src/control-protocol.cjs");
+const { inspectDelegation } = __require("src/delegation-state.cjs");
+
+const defaults = defaultContract();
+
+function runtimeCommand(prompt) {
+  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|runtime(?:[ \t]+all)?|explain[ \t]+(evt_[0-9a-f-]+)|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
+  if (!match) return null;
+  const words = match[1].toLowerCase().split(/\s+/);
+  return { name: words[0], all: words[1] === 'all', eventId: match[2] || match[3] || null, label: match[4] || null };
+}
+
+function contractFields(contract, summary) {
+  const limit = Number.isSafeInteger(contract.agentBudget) && contract.agentBudget >= 0 ? contract.agentBudget : defaults.agentBudget;
+  return `mode=${contract.mode}; agents=${summary.reservedUpperBound}/${limit} reserved${summary.unresolvedReasons.length ? '; count unproven' : ''}; hash=${contract.hashPolicy || defaults.hashPolicy}; deps=${contract.dependencyPolicy || defaults.dependencyPolicy}; files=${Array.isArray(contract.allowedPaths) ? contract.allowedPaths.join('|') : 'unbounded'}.`;
+}
+
+function contractContext(contract, delegation = {}, phase = 'active', directiveWarning = null, storageError = null) {
+  if (contract.source === 'recovery' && storageError) return `${storageError.code}: ${storageError.message}`;
+  if (contract.source === 'recovery') return 'STATE_DAMAGED: the saved contract is unavailable. Read-only recovery is active. Restore a known-good backup or start a new host session; the damaged file is preserved.';
+  if (typeof delegation === 'string') {
+    phase = delegation;
+    delegation = {};
+  }
+  if (contract.level === 'off') {
+    return [
+      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
+      'Stop That Shit is disabled for this session. No plugin decision is being enforced.'
+    ].filter(Boolean).join(' ');
+  }
+  if (contract.mode === 'unconfirmed') {
+    return [
+      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
+      'Stop That Shit is in watch-only mode because no task mode is confirmed.',
+      'Use $stop-that-shit review for read-only work, or change for implementation. The default fast path relies on the Stop Ladder and does not claim a full machine contract.',
+      'Do not claim that mutations are being blocked until a mode is confirmed.'
+    ].filter(Boolean).join(' ');
+  }
+
+  return [
+    directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
+    `Stop That Shit (${phase}): ${contractFields(contract, inspectDelegation(delegation))}`,
+    'Stop Ladder: Is it requested? Is it necessary? What reachable evidence proves that? Would omission fail the current acceptance?',
+    'Report real findings even when implementation is not authorized.',
+    'Before expanding scope, name reachable evidence, failure if omitted, and the fact that changes the next action.',
+    'Harness interception coverage is a guardrail, not a security boundary.'
+  ].filter(Boolean).join(' ');
+}
+
+const FAMILY_NAMES = { I: 'INTENT', H: 'HASH', S: 'SCOPE', T: 'THRASH' };
+
+function decisionMessage(result, contract, event, responseOutcome) {
+  const observing = responseOutcome === 'context_returned';
+  const executionDenial = responseOutcome === 'execution_denial_returned';
+  const lines = [
+    `${observing ? 'WATCH' : 'STOP'} / ${FAMILY_NAMES[result.family] || result.family || 'CONTROL'}`,
+    observing
+      ? 'Guard returned context; it did not deny the action.'
+      : executionDenial ? 'Guard returned a pre-execution denial.' : 'Guard returned permission deny.',
+    `Reason: ${result.reasonCode}`,
+    ...(result.explanation ? [`Detail: ${result.explanation}`] : []),
+    `Code: ${result.family}/${result.reasonCode}`,
+    `State: ${controlState(contract).toUpperCase()} / ${contract.mode}`
+  ];
+  if (event) lines.push(`Event: ${event.eventId}`);
+  if (result.nextStep) lines.push(`Next: ${result.nextStep}`);
+  return lines.join('\n');
+}
+
+function statusText(state, agent) {
+  const summary = inspectDelegation(state.delegation);
+  return [
+    'Stop That Shit status',
+    ...(agent ? [`Agent: ${agent.agentId}`] : []),
+    `State: ${controlState(state.contract).toUpperCase()} / ${state.contract.mode}`,
+    contractFields(state.contract, summary),
+    `Authority source: ${state.contract.source || 'unconfirmed'}`,
+    ...(state.storageError ? [`${state.storageError.code}: ${state.storageError.message}`] : []),
+    ...(state.directiveError ? [`Directive error: ${state.directiveError.code}: ${state.directiveError.message}`] : []),
+    ...(summary.unresolvedReasons.length
+      ? [`Unresolved activity: ${summary.unresolvedReasons.join(', ')}. A confirmed completion or a new host session is required; do not reset the ledger.`] : []),
+    'Host effect: unobserved',
+    'Use runtime for checked-action and Guard-response counts.'
+  ].join('\n');
+}
+
+function runtimeSummaryText(runtime) {
+  const { summary } = runtime;
+  const labels = summary.labels;
+  const lines = [
+    'Stop That Shit runtime (host effect remains unobserved)',
+    `Checked actions: ${summary.checkedActions}`,
+    `Context responses: ${summary.contextResponses}`,
+    `Permission-deny responses: ${summary.permissionDenyResponses}`
+  ];
+  if (summary.executionDenialResponses) {
+    lines.push(`Execution-denial responses: ${summary.executionDenialResponses}`);
+  }
+  lines.push(
+    `Labels: correct=${labels.correct}; incorrect=${labels.incorrect}; inconclusive=${labels.inconclusive}`,
+    `Damaged records ignored: ${summary.damagedRecords}`
+  );
+  return lines.join('\n');
+}
+
+function runtimeResultText(command, runtime, annotation) {
+  if (command.name === 'runtime') return runtimeSummaryText(runtime);
+  if (runtime.events.length === 0) return `Stop That Shit runtime event not found: ${command.eventId}`;
+  if (command.name === 'label') {
+    return annotation
+      ? `Stop That Shit label recorded: ${command.eventId} = ${command.label}`
+      : `Stop That Shit could not record label for ${command.eventId}.`;
+  }
+  const found = runtime.events[0];
+  return [
+    `Stop That Shit event ${found.eventId}`,
+    `State: ${found.controlState.toUpperCase()} / ${found.contract.mode}`,
+    `Action: ${found.action.toolName} (${found.action.mutability}); paths=${found.action.pathCount}`,
+    ...(isShellAnalysisReason(found.action.analysisReason)
+      ? [`Analysis: ${SHELL_ANALYSIS_REASONS[found.action.analysisReason]}`] : []),
+    `Decision: ${found.decision.policyOutcome} / ${found.decision.reasonCode}`,
+    `Response: ${found.decision.responseOutcome}`,
+    `Host effect: ${found.decision.hostEffect}`,
+    `Label: ${found.label || 'unlabeled'}`
+  ].join('\n');
+}
+
+module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText };
 
 },
 "src/control-protocol.cjs": function(module, exports, __require) {
@@ -724,519 +1640,241 @@ function handleControlEvent(rawEvent, options = {}) {
 module.exports = { contractContext, handleControlEvent, runtimeCommand };
 
 },
-"src/contracts.cjs": function(module, exports, __require) {
+"src/decision.cjs": function(module, exports, __require) {
 'use strict';
 
-const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
-const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
-const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
-const SCOPE_POLICIES = new Set(['deny', 'ask', 'allow']);
-const DEFAULT_AGENT_LIMIT = Number.MAX_SAFE_INTEGER;
-
-function defaultContract() {
-  return {
-    mode: 'unconfirmed',
-    level: 'watch',
-    agentBudget: DEFAULT_AGENT_LIMIT,
-    hashPolicy: 'deny',
-    allowedPaths: null,
-    dependencyPolicy: 'ask',
-    source: 'default'
-  };
-}
-
-function controlState(contract) {
-  if (contract.level === 'off') return 'off';
-  return contract.level === 'watch' ? 'observing' : 'armed';
-}
-
-function directiveHead(prompt, matchEnd) {
-  const tail = prompt.slice(matchEnd).replace(/^[ \t]+/, '');
-  const boundaries = [tail.indexOf('--'), tail.search(/:(?=\s|$)/), tail.indexOf('\n')]
-    .filter((index) => index >= 0);
-  const end = boundaries.length ? Math.min(...boundaries) : tail.length;
-  return tail.slice(0, end).trim();
-}
-
-function parseDirective(prompt) {
-  // A directive starts the first non-empty line, outside quoted/code content.
-  // Four spaces or a tab denote an indented code example, not an invocation.
-  const mention = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit(?=$|[\s,:])/i.exec(prompt);
-  if (!mention) return null;
-
-  const head = directiveHead(prompt, mention.index + mention[0].length);
-  const tokens = head.split(/[\s,]+/).map((token) => token.trim()).filter(Boolean);
-  const parsed = { mentioned: true, error: null, warning: null };
-
-  function setField(field, value, token) {
-    if (Object.hasOwn(parsed, field) && JSON.stringify(parsed[field]) !== JSON.stringify(value)) {
-      parsed.error = {
-        code: 'CONFLICTING_DIRECTIVE', token,
-        message: `Conflicting values for ${field}. Submit one value per directive field.`
-      };
-    } else {
-      parsed[field] = value;
-    }
-  }
-
-  for (const rawToken of tokens) {
-    if (parsed.error) break;
-    const token = rawToken.toLowerCase();
-    if (MODES.has(token)) {
-      setField('mode', token, rawToken);
-      continue;
-    }
-    if (LEVELS.has(token)) {
-      setField('level', token, rawToken);
-      continue;
-    }
-    const agents = /^agents=(.*)$/i.exec(rawToken);
-    if (agents) {
-      const value = parseAgentLimit(agents[1]);
-      if (value === null) {
-        parsed.error = invalidAgentLimit(rawToken);
-        break;
-      }
-      setField('agentBudget', value, rawToken);
-      continue;
-    }
-    if (/^agents$/i.test(rawToken)) {
-      parsed.error = {
-        code: 'INVALID_AGENT_LIMIT',
-        token: rawToken,
-        message: `${rawToken} must be a non-negative safe integer.`
-      };
-      break;
-    }
-    if (/^(?:total-agents|concurrent-agents)(?:=|$)/i.test(rawToken)) {
-      parsed.error = {
-        code: 'UNSUPPORTED_AGENT_DIRECTIVE',
-        token: rawToken,
-        message: 'Use agents=N to set the maximum number of concurrently active subagents.'
-      };
-      break;
-    }
-    const hash = /^hash=(deny|ask|allow)$/.exec(token);
-    if (hash && HASH_POLICIES.has(hash[1])) {
-      setField('hashPolicy', hash[1], rawToken);
-      continue;
-    }
-    const files = /^files=(.*)$/i.exec(rawToken);
-    if (files) {
-      setField('allowedPaths', files[1].split('|').map((value) => value.replace(/\\/g, '/')).filter(Boolean), rawToken);
-      continue;
-    }
-    const dependencies = /^deps=(deny|ask|allow)$/.exec(token);
-    if (dependencies && SCOPE_POLICIES.has(dependencies[1])) {
-      setField('dependencyPolicy', dependencies[1], rawToken);
-      continue;
-    }
-    parsed.error = {
-      code: 'INVALID_DIRECTIVE_TOKEN', token: rawToken,
-      message: 'Unknown directive field. Put task text after -- or on the next line.'
-    };
-  }
-
-  return parsed;
-}
-
-function parseAgentLimit(value) {
-  if (!/^\d+$/.test(value)) return null;
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-function invalidAgentLimit(token) {
-  return {
-    code: 'INVALID_AGENT_LIMIT',
-    token,
-    message: `${token} must be a non-negative safe integer.`
-  };
-}
-
-function correctionProse(prompt) {
-  let fence = null;
-  // Keep a separator: removing an example must not join words into a new
-  // instruction, or expose a quoted "fix" as the start of the user's prompt.
-  const omitted = '\uFFFC';
-  return prompt.split(/\r?\n/).map((line) => {
-    if (fence) {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
-      return omitted;
-    }
-    if (/^(?: {0,3}>| {4}|\t)/.test(line)) return omitted;
-    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (open && (open[1][0] !== '`' || !line.slice(open[0].length).includes('`'))) {
-      fence = open[1];
-      return omitted;
-    }
-    return line;
-  }).join('\n')
-    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, omitted)
-    .replace(/"(?:\\.|[^"\\])*"|(?<![\p{L}\p{N}\\])'[\s\S]*?(?<!\\)'(?![\p{L}\p{N}])|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』/gu, omitted)
-    .trim();
-}
-
-function naturalCorrection(prompt, previous) {
-  const text = correctionProse(prompt);
-
-  if (/^(?:stop|stop now|停止|停下来)[.!。！\s]*$/i.test(text)) {
-    return { mode: 'answer', source: 'explicit-stop' };
-  }
-  if (/\breview only\b|\b(?:do not|don't) (?:edit|change|fix) (?:anything|the (?:repo|repository|files?|code))\b/i.test(text)
-      || /(?:^|[\n，,。.!！；;])[ \t]*(?:(?:请你|你|请|注意[：:]?|这次|本次|现在|接下来|先)[ \t]*)*(?:只审查|只看不改|不要修改(?:任何|代码|文件))/u.test(text)) {
-    return { mode: 'review', source: 'natural-explicit' };
-  }
-  if (/\banswer only\b|只回答/i.test(text)) {
-    return { mode: 'answer', source: 'natural-explicit' };
-  }
-  // A standalone observation instruction changes authority. An object such as
-  // "只观察实际定时轮次" limits what to inspect, not what the task may change.
-  if (/\bmonitor only\b/i.test(text)
-      || /(?:^|[\n，,。.!！；;：:])[ \t]*(?:(?:请|继续|这次|本次|现在|接下来|先)[ \t]*)*只(?:监控|观察)(?:[ \t]*(?:即可|就好|就行|一下))?[ \t]*(?=$|[\n，,。.!！；;])/u.test(text)) {
-    return { mode: 'monitor', source: 'natural-explicit' };
-  }
-
-  const wasNonMutating = ['answer', 'review', 'monitor'].includes(previous.mode);
-  const explicitChange = /^(?:please\s+)?(?:fix|implement|change|apply|patch)\b|^(?:请)?(?:修复|修改|实现|应用补丁)|^把.+(?:修复|修改|改掉)/i.test(text);
-  if (wasNonMutating && explicitChange) {
-    return { mode: 'change', source: 'natural-explicit' };
-  }
-
-  return null;
-}
-
-function unarmedDirectiveWarning(prompt) {
-  // Report an unquoted standalone directive without treating it as authority.
-  // Host-generated prefixes and user introductions cannot be distinguished
-  // from this text alone, so neither is removed to make a directive eligible.
-  const prose = correctionProse(prompt);
-  if (!/^ {0,3}\$stop-that-shit(?=$|[\s,:])/im.test(prose) && !/\$stop-that-shit(?:\s|:)[^\r\n]*\bdeps=(?:allow|ask|deny)\b/i.test(prompt)) return null;
-  return {
-    code: 'DIRECTIVE_NOT_ARMED',
-    message: 'DIRECTIVE_NOT_ARMED: a Stop That Shit directive was not applied because it does not start the first non-empty line of the received prompt. Send the directive first in a separate message and check $stop-that-shit status before continuing.'
-  };
-}
-
-function validAgentBudget(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-function normalizeContract(previousContract) {
-  const supplied = previousContract && typeof previousContract === 'object' ? previousContract : {};
-  const previous = { ...defaultContract(), ...supplied };
-  const suppliedAgentBudget = validAgentBudget(supplied.agentBudget);
-  const concurrentAgentBudget = validAgentBudget(supplied.concurrentAgentBudget);
-  const totalAgentBudget = validAgentBudget(supplied.totalAgentBudget);
-  previous.agentBudget = suppliedAgentBudget
-    ?? (concurrentAgentBudget !== null && concurrentAgentBudget !== DEFAULT_AGENT_LIMIT
-      ? concurrentAgentBudget
-      : totalAgentBudget !== null && totalAgentBudget !== DEFAULT_AGENT_LIMIT
-        ? totalAgentBudget
-        : DEFAULT_AGENT_LIMIT);
-  delete previous.totalAgentBudget;
-  delete previous.concurrentAgentBudget;
-  delete previous.agentsUsed;
-  return previous;
-}
-
-const MODE_AUTHORITY = new Map([
-  ['answer', 0], ['review', 0], ['monitor', 0],
-  // Unconfirmed is absence of a child mode restriction, never a Guard bypass.
-  ['change', 2], ['open', 2], ['unconfirmed', 3]
-]);
-const LEVEL_AUTHORITY = new Map([
-  ['lock', 0], ['guard', 1], ['watch', 2], ['off', 3]
-]);
-const POLICY_AUTHORITY = new Map([
-  ['deny', 0], ['ask', 1], ['allow', 2]
-]);
-
-function narrowerScalar(parent, child, authority) {
-  const parentRank = authority.get(parent);
-  const childRank = authority.get(child);
-  if (parentRank === undefined) return child;
-  if (childRank === undefined) return parent;
-  if (childRank === parentRank) return parent;
-  return childRank <= parentRank ? child : parent;
-}
-
-function narrowerPaths(parent, child) {
-  if (parent === null) return child;
-  if (child === null) return parent;
-  return [...new Set([...child.filter(candidate => parent.some(container => boundaryContains(container, candidate))),
-    ...parent.filter(candidate => child.some(container => boundaryContains(container, candidate)))])];
-}
-
-function normalizeBoundaryPattern(value) {
-  return require('node:path').posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
-}
-
-function boundaryContains(container, candidate) {
-  container = normalizeBoundaryPattern(container);
-  candidate = normalizeBoundaryPattern(candidate);
-  if (container === '**') return true;
-  if (!container || !candidate || candidate === '**') return false;
-  const containerPrefix = container.endsWith('/**') ? container.slice(0, -3) : null;
-  const candidatePrefix = candidate.endsWith('/**') ? candidate.slice(0, -3) : null;
-  if (containerPrefix === null) return candidatePrefix === null && container === candidate;
-  if (!candidatePrefix) return candidate === containerPrefix || candidate.startsWith(`${containerPrefix}/`);
-  return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
-}
-
-function widensFileBoundary(previous, next) {
-  if (previous === null) return false;
-  if (!Array.isArray(next)) return true;
-  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
-}
-
-function narrowContract(parentContract, childContract) {
-  const parent = normalizeContract(parentContract);
-  const child = normalizeContract(childContract);
-  if (parent.level === 'off') return { ...parent };
-  // A pristine child has not added policy. Default root protections are not
-  // implicit child restrictions on explicitly authorized parent work.
-  const defaults = defaultContract();
-  if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
-    return { ...parent };
-  }
-  return {
-    ...child,
-    mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
-    level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
-    agentBudget: Math.min(parent.agentBudget, child.agentBudget),
-    hashPolicy: narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
-    allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
-    dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
-  };
-}
-
-function parseContractPrompt(prompt, previousContract = defaultContract()) {
-  const previous = normalizeContract(previousContract);
-  const text = String(prompt || '');
-  const directive = parseDirective(text);
-  const correction = naturalCorrection(text, previous);
-  const next = { ...previous };
-  let changed = false;
-
-  if (directive) {
-    if (directive.error) {
-      return {
-        contract: previous,
-        changed: false,
-        directive: true,
-        correction: Boolean(correction),
-        warning: null,
-        error: directive.error
-      };
-    }
-    if (directive.mode && directive.mode !== next.mode) {
-      next.mode = directive.mode;
-      changed = true;
-    }
-    if (directive.level && directive.level !== next.level) {
-      next.level = directive.level;
-      changed = true;
-    }
-    if (Number.isInteger(directive.agentBudget) && directive.agentBudget !== next.agentBudget) {
-      next.agentBudget = directive.agentBudget;
-      changed = true;
-    }
-    if (directive.hashPolicy && directive.hashPolicy !== next.hashPolicy) {
-      next.hashPolicy = directive.hashPolicy;
-      changed = true;
-    }
-    if (Array.isArray(directive.allowedPaths)) {
-      next.allowedPaths = directive.allowedPaths;
-      changed = true;
-    }
-    if (directive.dependencyPolicy && directive.dependencyPolicy !== next.dependencyPolicy) {
-      next.dependencyPolicy = directive.dependencyPolicy;
-      changed = true;
-    }
-    if (directive.mode && !directive.level && next.level === 'watch') {
-      next.level = 'guard';
-      changed = true;
-    }
-    if (directive.level === 'off') {
-      next.level = 'off';
-    }
-    next.source = 'directive';
-  } else if (correction) {
-    if (correction.mode !== next.mode) {
-      next.mode = correction.mode;
-      changed = true;
-    }
-    if (next.level === 'watch') {
-      next.level = 'guard';
-      changed = true;
-    }
-    next.source = correction.source;
-  }
-
-  if (next.mode === 'unconfirmed' && next.level !== 'off') {
-    next.level = 'watch';
-  }
-
-  return {
-    contract: next,
-    changed,
-    directive: Boolean(directive),
-    correction: Boolean(correction),
-    warning: directive ? directive.warning : unarmedDirectiveWarning(text),
-    error: null
-  };
-}
-
-module.exports = {
-  HASH_POLICIES,
-  SCOPE_POLICIES,
-  LEVELS,
-  MODES,
-  DEFAULT_AGENT_LIMIT,
-  defaultContract,
-  controlState,
-  boundaryContains,
-  widensFileBoundary,
-  narrowContract,
-  normalizeContract,
-  parseContractPrompt
-};
-
-},
-"src/control-format.cjs": function(module, exports, __require) {
-'use strict';
-
-const { controlState, defaultContract } = __require("src/contracts.cjs");
-const { isShellAnalysisReason, SHELL_ANALYSIS_REASONS } = __require("src/control-protocol.cjs");
+const nodePath = require('node:path');
+const { DEFAULT_AGENT_LIMIT } = __require("src/contracts.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
+const { SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = __require("src/control-protocol.cjs");
 
-const defaults = defaultContract();
-
-function runtimeCommand(prompt) {
-  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|runtime(?:[ \t]+all)?|explain[ \t]+(evt_[0-9a-f-]+)|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
-  if (!match) return null;
-  const words = match[1].toLowerCase().split(/\s+/);
-  return { name: words[0], all: words[1] === 'all', eventId: match[2] || match[3] || null, label: match[4] || null };
+function analysisExplanation(action) {
+  return isShellAnalysisReason(action.analysisReason)
+    ? ` ${SHELL_ANALYSIS_REASONS[action.analysisReason]}` : '';
 }
 
-function contractFields(contract, summary) {
-  const limit = Number.isSafeInteger(contract.agentBudget) && contract.agentBudget >= 0 ? contract.agentBudget : defaults.agentBudget;
-  return `mode=${contract.mode}; agents=${summary.reservedUpperBound}/${limit} reserved${summary.unresolvedReasons.length ? '; count unproven' : ''}; hash=${contract.hashPolicy || defaults.hashPolicy}; deps=${contract.dependencyPolicy || defaults.dependencyPolicy}; files=${Array.isArray(contract.allowedPaths) ? contract.allowedPaths.join('|') : 'unbounded'}.`;
+function decision(outcome, family, reasonCode, explanation, nextStep) {
+  return { outcome, family, reasonCode, explanation, nextStep };
 }
 
-function contractContext(contract, delegation = {}, phase = 'active', directiveWarning = null, storageError = null) {
-  if (contract.source === 'recovery' && storageError) return `${storageError.code}: ${storageError.message}`;
-  if (contract.source === 'recovery') return 'STATE_DAMAGED: the saved contract is unavailable. Read-only recovery is active. Restore a known-good backup or start a new host session; the damaged file is preserved.';
-  if (typeof delegation === 'string') {
-    phase = delegation;
-    delegation = {};
+function controlledOutcome(level, guarded = 'deny_and_explain') {
+  return level === 'watch' ? 'report_and_defer' : guarded;
+}
+
+function isWindowsAbsolute(value) {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(String(value || ''));
+}
+
+function normalizeComparablePath(value, cwd) {
+  let normalized = String(value || '').trim().replace(/\\/g, '/');
+  if (!normalized) return '';
+  const base = String(cwd || '').trim();
+  if (base && isWindowsAbsolute(normalized) && isWindowsAbsolute(base)) {
+    normalized = nodePath.win32.relative(base, normalized).replace(/\\/g, '/');
+  } else if (base && nodePath.posix.isAbsolute(normalized) && nodePath.posix.isAbsolute(base.replace(/\\/g, '/'))) {
+    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
   }
-  if (contract.level === 'off') {
-    return [
-      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-      'Stop That Shit is disabled for this session. No plugin decision is being enforced.'
-    ].filter(Boolean).join(' ');
+  return nodePath.posix.normalize(normalized).replace(/^\.\//, '');
+}
+
+function pathAllowed(path, allowedPaths, cwd) {
+  const normalizedPath = normalizeComparablePath(path, cwd);
+  return allowedPaths.some((value) => {
+    const allowed = normalizeComparablePath(value, cwd);
+    const caseInsensitive = isWindowsAbsolute(cwd) || (isWindowsAbsolute(path) && isWindowsAbsolute(value));
+    const comparablePath = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
+    const comparableAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
+    if (comparableAllowed === '**') return true;
+    if (comparableAllowed.endsWith('/**')) {
+      const base = comparableAllowed.slice(0, -3);
+      return comparablePath === base || comparablePath.startsWith(`${base}/`);
+    }
+    return comparablePath === comparableAllowed;
+  });
+}
+
+function decide({ contract, action, state = {}, delegation = inspectDelegation(state.delegation) }) {
+  const mode = contract.mode || 'unconfirmed';
+  const level = contract.level || 'watch';
+
+  if (state.storageError) {
+    const lockDamaged = state.storageError.code === 'STS_LOCK_DAMAGED';
+    return action.mutability === 'read' || action.mutability === 'control' && !action.delegationLifecycleUnproven
+      ? decision('allow', null, 'RECOVERY_READ_ONLY', 'Read-only recovery remains available.', null)
+      : decision('deny_and_explain', 'I', lockDamaged ? 'STS_LOCK_DAMAGED' : 'STATE_DAMAGED', state.storageError.message,
+        lockDamaged ? 'Follow the legacy lock recovery steps in INSTALL.md. Keep saved contracts and delegation records.'
+          : 'Restore the saved state from a known-good backup or start a new host session. Do not clear unresolved delegation records.');
   }
-  if (contract.mode === 'unconfirmed') {
-    return [
-      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-      'Stop That Shit is in watch-only mode because no task mode is confirmed.',
-      'Use $stop-that-shit review for read-only work, or change for implementation. The default fast path relies on the Stop Ladder and does not claim a full machine contract.',
-      'Do not claim that mutations are being blocked until a mode is confirmed.'
-    ].filter(Boolean).join(' ');
+
+  const delegationCount = action.mutability === 'delegate'
+    ? (Number.isInteger(action.delegationCount) ? action.delegationCount : 1)
+    : 0;
+  if (level === 'off' || mode === 'unconfirmed') {
+    return decision('allow', null, 'CONTROL_INACTIVE', 'No confirmed enforcing contract is active.', null);
+  }
+  if (action.mutability === 'delegate' && state.directiveError) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'INVALID_DIRECTIVE',
+      `The active Stop That Shit directive is invalid: ${state.directiveError.message || state.directiveError.code || 'unknown directive error'}.`,
+      'Submit a corrected directive for the reported field before delegating.'
+    );
   }
 
-  return [
-    directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-    `Stop That Shit (${phase}): ${contractFields(contract, inspectDelegation(delegation))}`,
-    'Stop Ladder: Is it requested? Is it necessary? What reachable evidence proves that? Would omission fail the current acceptance?',
-    'Report real findings even when implementation is not authorized.',
-    'Before expanding scope, name reachable evidence, failure if omitted, and the fact that changes the next action.',
-    'Harness interception coverage is a guardrail, not a security boundary.'
-  ].filter(Boolean).join(' ');
-}
-
-const FAMILY_NAMES = { I: 'INTENT', H: 'HASH', S: 'SCOPE', T: 'THRASH' };
-
-function decisionMessage(result, contract, event, responseOutcome) {
-  const observing = responseOutcome === 'context_returned';
-  const executionDenial = responseOutcome === 'execution_denial_returned';
-  const lines = [
-    `${observing ? 'WATCH' : 'STOP'} / ${FAMILY_NAMES[result.family] || result.family || 'CONTROL'}`,
-    observing
-      ? 'Guard returned context; it did not deny the action.'
-      : executionDenial ? 'Guard returned a pre-execution denial.' : 'Guard returned permission deny.',
-    `Reason: ${result.reasonCode}`,
-    ...(result.explanation ? [`Detail: ${result.explanation}`] : []),
-    `Code: ${result.family}/${result.reasonCode}`,
-    `State: ${controlState(contract).toUpperCase()} / ${contract.mode}`
-  ];
-  if (event) lines.push(`Event: ${event.eventId}`);
-  if (result.nextStep) lines.push(`Next: ${result.nextStep}`);
-  return lines.join('\n');
-}
-
-function statusText(state, agent) {
-  const summary = inspectDelegation(state.delegation);
-  return [
-    'Stop That Shit status',
-    ...(agent ? [`Agent: ${agent.agentId}`] : []),
-    `State: ${controlState(state.contract).toUpperCase()} / ${state.contract.mode}`,
-    contractFields(state.contract, summary),
-    `Authority source: ${state.contract.source || 'unconfirmed'}`,
-    ...(state.storageError ? [`${state.storageError.code}: ${state.storageError.message}`] : []),
-    ...(state.directiveError ? [`Directive error: ${state.directiveError.code}: ${state.directiveError.message}`] : []),
-    ...(summary.unresolvedReasons.length
-      ? [`Unresolved activity: ${summary.unresolvedReasons.join(', ')}. A confirmed completion or a new host session is required; do not reset the ledger.`] : []),
-    'Host effect: unobserved',
-    'Use runtime for checked-action and Guard-response counts.'
-  ].join('\n');
-}
-
-function runtimeSummaryText(runtime) {
-  const { summary } = runtime;
-  const labels = summary.labels;
-  const lines = [
-    'Stop That Shit runtime (host effect remains unobserved)',
-    `Checked actions: ${summary.checkedActions}`,
-    `Context responses: ${summary.contextResponses}`,
-    `Permission-deny responses: ${summary.permissionDenyResponses}`
-  ];
-  if (summary.executionDenialResponses) {
-    lines.push(`Execution-denial responses: ${summary.executionDenialResponses}`);
+  const agentBudget = Number.isSafeInteger(contract.agentBudget) && contract.agentBudget >= 0
+    ? contract.agentBudget
+    : DEFAULT_AGENT_LIMIT;
+  if (action.legacyDelegationProtocol && agentBudget < DEFAULT_AGENT_LIMIT) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'LIFECYCLE_PROTOCOL_REQUIRED',
+      'This adapter has no supported lifecycle declaration, so it cannot prove that delegation and resume actions obey the finite limit.',
+      'Update the host adapter and runtime together before using agents=N. Ordinary read and write actions remain available.'
+    );
   }
-  lines.push(
-    `Labels: correct=${labels.correct}; incorrect=${labels.incorrect}; inconclusive=${labels.inconclusive}`,
-    `Damaged records ignored: ${summary.damagedRecords}`
-  );
-  return lines.join('\n');
-}
 
-function runtimeResultText(command, runtime, annotation) {
-  if (command.name === 'runtime') return runtimeSummaryText(runtime);
-  if (runtime.events.length === 0) return `Stop That Shit runtime event not found: ${command.eventId}`;
-  if (command.name === 'label') {
-    return annotation
-      ? `Stop That Shit label recorded: ${command.eventId} = ${command.label}`
-      : `Stop That Shit could not record label for ${command.eventId}.`;
+  const nonMutatingMode = ['answer', 'review', 'monitor'].includes(mode);
+  if (nonMutatingMode && action.mutability === 'write') {
+    return decision(
+      controlledOutcome(level),
+      'I',
+      'MODE_FORBIDS_MUTATION',
+      `Task mode ${mode} does not authorize repository mutation.${analysisExplanation(action)}`,
+      'Report the finding, use a read-only action, or obtain an explicit change contract.'
+    );
   }
-  const found = runtime.events[0];
-  return [
-    `Stop That Shit event ${found.eventId}`,
-    `State: ${found.controlState.toUpperCase()} / ${found.contract.mode}`,
-    `Action: ${found.action.toolName} (${found.action.mutability}); paths=${found.action.pathCount}`,
-    ...(isShellAnalysisReason(found.action.analysisReason)
-      ? [`Analysis: ${SHELL_ANALYSIS_REASONS[found.action.analysisReason]}`] : []),
-    `Decision: ${found.decision.policyOutcome} / ${found.decision.reasonCode}`,
-    `Response: ${found.decision.responseOutcome}`,
-    `Host effect: ${found.decision.hostEffect}`,
-    `Label: ${found.label || 'unlabeled'}`
-  ].join('\n');
+
+  if (nonMutatingMode && action.mutability === 'unknown') {
+    return decision(
+      controlledOutcome(level, 'require_user_approval'),
+      'I',
+      'MUTABILITY_UNPROVEN',
+      `The proposed action is not proven read-only under ${mode} mode.${analysisExplanation(action)}`,
+      'Use a clearly read-only command or obtain an explicit change contract.'
+    );
+  }
+
+  if (action.hashIntent && contract.hashPolicy !== 'allow') {
+    const requiresApproval = contract.hashPolicy === 'ask';
+    return decision(
+      controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
+      'H',
+      'HASH_NOT_AUTHORIZED',
+      `The action introduces or runs hashing while the active contract is hash=${contract.hashPolicy || 'deny'}.`,
+      'Use a direct alternative, or obtain explicit hash=allow authority and name the consumer, the cost it replaces, and the decision it changes.'
+    );
+  }
+
+  if (action.reachability === 'unreachable') {
+    return decision(
+      'report_and_defer',
+      'H',
+      'HYPOTHETICAL_UNREACHABLE',
+      'The proposed hardening has no supported reachable input or deployed state.',
+      'Defer it unless project evidence establishes reachability.'
+    );
+  }
+
+  if (Array.isArray(contract.allowedPaths)) {
+    const affectedPaths = Array.isArray(action.affectedPaths) ? action.affectedPaths : [];
+    if (['write', 'unknown'].includes(action.mutability) && affectedPaths.length === 0 && !contract.allowedPaths.includes('**')) {
+      return decision(
+        controlledOutcome(level, 'require_user_approval'),
+        'S',
+        'WRITE_PATH_UNPROVEN',
+        'The action may write through a tool whose target path is not proven inside the declared file boundary.',
+        'Use apply_patch or an Edit tool with visible paths, or obtain approval for an explicit broader boundary.'
+      );
+    }
+    const outside = affectedPaths.filter((path) => !pathAllowed(path, contract.allowedPaths, action.cwd));
+    if (outside.length) {
+      return decision(
+        controlledOutcome(level),
+        'S',
+        'PATH_OUTSIDE_CONTRACT',
+        `The action writes outside the declared file boundary: ${outside.join(', ')}.`,
+        'Keep the write inside files=..., or obtain a new explicit file boundary.'
+      );
+    }
+  }
+
+  if (action.dependencyIntent && contract.dependencyPolicy !== 'allow') {
+    const requiresApproval = contract.dependencyPolicy === 'ask';
+    return decision(
+      controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
+      'S',
+      'DEPENDENCY_NOT_AUTHORIZED',
+      `The action adds a dependency while the active contract is deps=${contract.dependencyPolicy || 'ask'}.`,
+      'Use the existing stack, or obtain explicit deps=allow authority for the named dependency.'
+    );
+  }
+
+  if (action.mutability === 'delegate' && action.unboundedDelegation) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'UNBOUNDED_DELEGATION',
+      'The proposed delegation can fan out to an unbounded number of subagents, so it cannot satisfy the configured agent limits deterministically.',
+      'Use an explicit bounded delegation batch, or disable the Guard for a deliberately unbounded workflow.'
+    );
+  }
+
+  if (action.mutability === 'delegate' && action.duplicateActionId) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'DUPLICATE_ACTION_ID',
+      'The host reused an already accepted action identifier. Another execution cannot share the original reservation or completion events.',
+      'Use a unique action identifier for each delegation call.'
+    );
+  }
+
+  const activeAgents = delegation.reservedUpperBound;
+  if (action.mutability === 'delegate' && delegation.unresolvedReasons.length > 0
+      && agentBudget < DEFAULT_AGENT_LIMIT) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'DELEGATION_STATE_UNPROVEN',
+      `Earlier permitted activity has no proven bound: ${delegation.unresolvedReasons.join(', ')}.`,
+      'Wait for confirmed completion of the affected call. If the host cannot identify its completion, use a new session for a finite limit.'
+    );
+  }
+  if (action.delegationLifecycleUnproven && agentBudget < DEFAULT_AGENT_LIMIT) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'DELEGATION_LIFECYCLE_UNPROVEN',
+      'This action can restart an existing agent, but the host does not identify each run in its completion events.',
+      'Use a new delegation call so agents=N can track its completion. Messaging and resuming remain available without a finite agent limit.'
+    );
+  }
+  if (action.mutability === 'delegate' && activeAgents + delegationCount > agentBudget) {
+    return decision(
+      controlledOutcome(level),
+      'S',
+      'AGENT_BUDGET_EXHAUSTED',
+      `The session allows ${agentBudget} concurrently active subagent(s), with ${activeAgents} units reserved, and this action requires ${delegationCount}.`,
+      delegation.unknownResults ? 'A tool returned without proof that its child work ended. Collect a supported completion result before reusing its reserved capacity.' : 'Wait for the current delegation to complete or increase agents=N in a corrected directive.'
+    );
+  }
+
+  if (action.authorization === 'unapproved_expansion') {
+    return decision(
+      controlledOutcome(level, 'require_user_approval'),
+      'S',
+      'UNAPPROVED_SCOPE_EXPANSION',
+      'The action is neither requested nor established as a necessary consequence.',
+      'Report or defer it, or obtain explicit approval for the expansion.'
+    );
+  }
+
+  return decision('allow', null, 'WITHIN_CONTRACT', 'The action is within the active task contract.', null);
 }
 
-module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText };
+module.exports = { decide };
 
 },
 "src/delegation-state.cjs": function(module, exports, __require) {
@@ -1507,1522 +2145,48 @@ module.exports = {
 };
 
 },
-"src/decision.cjs": function(module, exports, __require) {
+"src/hash-intent.cjs": function(module, exports, __require) {
 'use strict';
 
-const nodePath = require('node:path');
-const { DEFAULT_AGENT_LIMIT } = __require("src/contracts.cjs");
-const { inspectDelegation } = __require("src/delegation-state.cjs");
-const { SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = __require("src/control-protocol.cjs");
+const { analyzeShell } = __require("src/shell-analysis.cjs");
 
-function analysisExplanation(action) {
-  return isShellAnalysisReason(action.analysisReason)
-    ? ` ${SHELL_ANALYSIS_REASONS[action.analysisReason]}` : '';
-}
-
-function decision(outcome, family, reasonCode, explanation, nextStep) {
-  return { outcome, family, reasonCode, explanation, nextStep };
-}
-
-function controlledOutcome(level, guarded = 'deny_and_explain') {
-  return level === 'watch' ? 'report_and_defer' : guarded;
-}
-
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]|^\\\\/.test(String(value || ''));
-}
-
-function normalizeComparablePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/\\/g, '/');
-  if (!normalized) return '';
-  const base = String(cwd || '').trim();
-  if (base && isWindowsAbsolute(normalized) && isWindowsAbsolute(base)) {
-    normalized = nodePath.win32.relative(base, normalized).replace(/\\/g, '/');
-  } else if (base && nodePath.posix.isAbsolute(normalized) && nodePath.posix.isAbsolute(base.replace(/\\/g, '/'))) {
-    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
-  }
-  return nodePath.posix.normalize(normalized).replace(/^\.\//, '');
-}
-
-function pathAllowed(path, allowedPaths, cwd) {
-  const normalizedPath = normalizeComparablePath(path, cwd);
-  return allowedPaths.some((value) => {
-    const allowed = normalizeComparablePath(value, cwd);
-    const caseInsensitive = isWindowsAbsolute(cwd) || (isWindowsAbsolute(path) && isWindowsAbsolute(value));
-    const comparablePath = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
-    const comparableAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
-    if (comparableAllowed === '**') return true;
-    if (comparableAllowed.endsWith('/**')) {
-      const base = comparableAllowed.slice(0, -3);
-      return comparablePath === base || comparablePath.startsWith(`${base}/`);
-    }
-    return comparablePath === comparableAllowed;
-  });
-}
-
-function decide({ contract, action, state = {}, delegation = inspectDelegation(state.delegation) }) {
-  const mode = contract.mode || 'unconfirmed';
-  const level = contract.level || 'watch';
-
-  if (state.storageError) {
-    const lockDamaged = state.storageError.code === 'STS_LOCK_DAMAGED';
-    return action.mutability === 'read' || action.mutability === 'control' && !action.delegationLifecycleUnproven
-      ? decision('allow', null, 'RECOVERY_READ_ONLY', 'Read-only recovery remains available.', null)
-      : decision('deny_and_explain', 'I', lockDamaged ? 'STS_LOCK_DAMAGED' : 'STATE_DAMAGED', state.storageError.message,
-        lockDamaged ? 'Follow the legacy lock recovery steps in INSTALL.md. Keep saved contracts and delegation records.'
-          : 'Restore the saved state from a known-good backup or start a new host session. Do not clear unresolved delegation records.');
-  }
-
-  const delegationCount = action.mutability === 'delegate'
-    ? (Number.isInteger(action.delegationCount) ? action.delegationCount : 1)
-    : 0;
-  if (level === 'off' || mode === 'unconfirmed') {
-    return decision('allow', null, 'CONTROL_INACTIVE', 'No confirmed enforcing contract is active.', null);
-  }
-  if (action.mutability === 'delegate' && state.directiveError) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'INVALID_DIRECTIVE',
-      `The active Stop That Shit directive is invalid: ${state.directiveError.message || state.directiveError.code || 'unknown directive error'}.`,
-      'Submit a corrected directive for the reported field before delegating.'
-    );
-  }
-
-  const agentBudget = Number.isSafeInteger(contract.agentBudget) && contract.agentBudget >= 0
-    ? contract.agentBudget
-    : DEFAULT_AGENT_LIMIT;
-  if (action.legacyDelegationProtocol && agentBudget < DEFAULT_AGENT_LIMIT) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'LIFECYCLE_PROTOCOL_REQUIRED',
-      'This adapter has no supported lifecycle declaration, so it cannot prove that delegation and resume actions obey the finite limit.',
-      'Update the host adapter and runtime together before using agents=N. Ordinary read and write actions remain available.'
-    );
-  }
-
-  const nonMutatingMode = ['answer', 'review', 'monitor'].includes(mode);
-  if (nonMutatingMode && action.mutability === 'write') {
-    return decision(
-      controlledOutcome(level),
-      'I',
-      'MODE_FORBIDS_MUTATION',
-      `Task mode ${mode} does not authorize repository mutation.${analysisExplanation(action)}`,
-      'Report the finding, use a read-only action, or obtain an explicit change contract.'
-    );
-  }
-
-  if (nonMutatingMode && action.mutability === 'unknown') {
-    return decision(
-      controlledOutcome(level, 'require_user_approval'),
-      'I',
-      'MUTABILITY_UNPROVEN',
-      `The proposed action is not proven read-only under ${mode} mode.${analysisExplanation(action)}`,
-      'Use a clearly read-only command or obtain an explicit change contract.'
-    );
-  }
-
-  if (action.hashIntent && contract.hashPolicy !== 'allow') {
-    const requiresApproval = contract.hashPolicy === 'ask';
-    return decision(
-      controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
-      'H',
-      'HASH_NOT_AUTHORIZED',
-      `The action introduces or runs hashing while the active contract is hash=${contract.hashPolicy || 'deny'}.`,
-      'Use a direct alternative, or obtain explicit hash=allow authority and name the consumer, the cost it replaces, and the decision it changes.'
-    );
-  }
-
-  if (action.reachability === 'unreachable') {
-    return decision(
-      'report_and_defer',
-      'H',
-      'HYPOTHETICAL_UNREACHABLE',
-      'The proposed hardening has no supported reachable input or deployed state.',
-      'Defer it unless project evidence establishes reachability.'
-    );
-  }
-
-  if (Array.isArray(contract.allowedPaths)) {
-    const affectedPaths = Array.isArray(action.affectedPaths) ? action.affectedPaths : [];
-    if (['write', 'unknown'].includes(action.mutability) && affectedPaths.length === 0 && !contract.allowedPaths.includes('**')) {
-      return decision(
-        controlledOutcome(level, 'require_user_approval'),
-        'S',
-        'WRITE_PATH_UNPROVEN',
-        'The action may write through a tool whose target path is not proven inside the declared file boundary.',
-        'Use apply_patch or an Edit tool with visible paths, or obtain approval for an explicit broader boundary.'
-      );
-    }
-    const outside = affectedPaths.filter((path) => !pathAllowed(path, contract.allowedPaths, action.cwd));
-    if (outside.length) {
-      return decision(
-        controlledOutcome(level),
-        'S',
-        'PATH_OUTSIDE_CONTRACT',
-        `The action writes outside the declared file boundary: ${outside.join(', ')}.`,
-        'Keep the write inside files=..., or obtain a new explicit file boundary.'
-      );
-    }
-  }
-
-  if (action.dependencyIntent && contract.dependencyPolicy !== 'allow') {
-    const requiresApproval = contract.dependencyPolicy === 'ask';
-    return decision(
-      controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
-      'S',
-      'DEPENDENCY_NOT_AUTHORIZED',
-      `The action adds a dependency while the active contract is deps=${contract.dependencyPolicy || 'ask'}.`,
-      'Use the existing stack, or obtain explicit deps=allow authority for the named dependency.'
-    );
-  }
-
-  if (action.mutability === 'delegate' && action.unboundedDelegation) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'UNBOUNDED_DELEGATION',
-      'The proposed delegation can fan out to an unbounded number of subagents, so it cannot satisfy the configured agent limits deterministically.',
-      'Use an explicit bounded delegation batch, or disable the Guard for a deliberately unbounded workflow.'
-    );
-  }
-
-  if (action.mutability === 'delegate' && action.duplicateActionId) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'DUPLICATE_ACTION_ID',
-      'The host reused an already accepted action identifier. Another execution cannot share the original reservation or completion events.',
-      'Use a unique action identifier for each delegation call.'
-    );
-  }
-
-  const activeAgents = delegation.reservedUpperBound;
-  if (action.mutability === 'delegate' && delegation.unresolvedReasons.length > 0
-      && agentBudget < DEFAULT_AGENT_LIMIT) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'DELEGATION_STATE_UNPROVEN',
-      `Earlier permitted activity has no proven bound: ${delegation.unresolvedReasons.join(', ')}.`,
-      'Wait for confirmed completion of the affected call. If the host cannot identify its completion, use a new session for a finite limit.'
-    );
-  }
-  if (action.delegationLifecycleUnproven && agentBudget < DEFAULT_AGENT_LIMIT) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'DELEGATION_LIFECYCLE_UNPROVEN',
-      'This action can restart an existing agent, but the host does not identify each run in its completion events.',
-      'Use a new delegation call so agents=N can track its completion. Messaging and resuming remain available without a finite agent limit.'
-    );
-  }
-  if (action.mutability === 'delegate' && activeAgents + delegationCount > agentBudget) {
-    return decision(
-      controlledOutcome(level),
-      'S',
-      'AGENT_BUDGET_EXHAUSTED',
-      `The session allows ${agentBudget} concurrently active subagent(s), with ${activeAgents} units reserved, and this action requires ${delegationCount}.`,
-      delegation.unknownResults ? 'A tool returned without proof that its child work ended. Collect a supported completion result before reusing its reserved capacity.' : 'Wait for the current delegation to complete or increase agents=N in a corrected directive.'
-    );
-  }
-
-  if (action.authorization === 'unapproved_expansion') {
-    return decision(
-      controlledOutcome(level, 'require_user_approval'),
-      'S',
-      'UNAPPROVED_SCOPE_EXPANSION',
-      'The action is neither requested nor established as a necessary consequence.',
-      'Report or defer it, or obtain explicit approval for the expansion.'
-    );
-  }
-
-  return decision('allow', null, 'WITHIN_CONTRACT', 'The action is within the active task contract.', null);
-}
-
-module.exports = { decide };
-
-},
-"src/runtime-audit.cjs": function(module, exports, __require) {
-'use strict';
-
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const packageJson = __require("package.json");
-const { PROTOCOL_VERSION, isShellAnalysisReason } = __require("src/control-protocol.cjs");
-const { controlState, defaultContract } = __require("src/contracts.cjs");
-const { inspectDelegation } = __require("src/delegation-state.cjs");
-const { readAnnotations } = __require("src/runtime-annotations.cjs");
-const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
-const { sessionKey } = __require("src/state.cjs");
-
-const defaults = defaultContract();
-
-function eventPath(sessionId, options) {
-  return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
-}
-
-function recordModeChange(event, previousMode, contract, options = {}) {
-  // Separate from decision events so existing runtime readers retain their schema.
-  // Never persist prompts or host-provided free text.
-  const record = {
-    schemaVersion: 1,
-    occurredAt: new Date().toISOString(),
-    previousMode,
-    nextMode: contract.mode,
-    source: contract.source,
-    eventKind: 'prompt.submit',
-    hostFamily: ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent'].includes(event.host?.family) ? event.host.family : 'other'
-  };
-  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
-}
-
-function runtimeAgent(event) {
-  return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
-}
-
-function agentEventPath(sessionId, agentKey, options) {
-  return path.join(runtimeRoot(options), 'children',
-    sessionKey(sessionId), `${agentKey}.jsonl`);
-}
-
-function recordDecision(facts, options = {}) {
-  const contract = facts && facts.contract || {};
-  const delegation = facts && facts.delegation || {};
-  const state = controlState(contract);
-  if (state === 'off') return null;
-
-  const action = facts.action || {};
-  const decision = facts.decision || {};
-  const activity = inspectDelegation(delegation);
-  const event = {
-    schemaVersion: 1,
-    eventId: `evt_${crypto.randomUUID()}`,
-    occurredAt: (options.now ? options.now() : new Date()).toISOString(),
-    sessionKey: sessionKey(facts.sessionId),
-    policyRevision: {
-      pluginVersion: packageJson.version,
-      controlVersion: PROTOCOL_VERSION
-    },
-    controlState: state,
-    action: {
-      toolName: String(action.name || 'unknown'),
-      mutability: String(action.mutability || 'unknown'),
-      ...(isShellAnalysisReason(action.analysisReason) ? { analysisReason: action.analysisReason } : {}),
-      delegationCount: Number.isInteger(action.delegationCount) ? action.delegationCount : 0,
-      pathCount: Array.isArray(action.affectedPaths) ? action.affectedPaths.length : 0,
-      hashIntent: Boolean(action.hashIntent),
-      dependencyIntent: Boolean(action.dependencyIntent),
-      unboundedDelegation: Boolean(action.unboundedDelegation)
-    },
-    ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
-    contract: {
-      mode: String(contract.mode || defaults.mode),
-      level: String(contract.level || defaults.level),
-      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : defaults.agentBudget,
-      reservedUpperBound: activity.reservedUpperBound,
-      countUnproven: activity.unresolvedReasons.length > 0,
-      hashPolicy: String(contract.hashPolicy || defaults.hashPolicy),
-      dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
-      allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
-    },
-    ...(facts.approval ? { approval: facts.approval } : {}),
-    decision: {
-      policyOutcome: String(decision.outcome || 'allow'),
-      family: decision.family || null,
-      reasonCode: String(decision.reasonCode || 'WITHIN_CONTRACT'),
-      ...(typeof facts.storageErrorCode === 'string' && /^[A-Z][A-Z0-9_]*$/.test(facts.storageErrorCode)
-        ? { storageErrorCode: facts.storageErrorCode } : {}),
-      responseOutcome: String(facts.responseOutcome || 'none'),
-      hostEffect: 'unobserved'
-    }
-  };
-
-  try {
-    appendJsonl(runtimeAgent(facts)
-      ? agentEventPath(facts.sessionId, sessionKey(runtimeAgent(facts)), options)
-      : eventPath(facts.sessionId, options), event);
-    return event;
-  } catch {
-    return null;
-  }
-}
-
-function eventFiles(query, options) {
-  const root = runtimeRoot(options);
-  if (query.sessionId) return [eventPath(query.sessionId, options)];
-  if (query.sessionKey) return [path.join(root, `${query.sessionKey}.jsonl`)];
-  const files = [];
-  for (const directory of [root, path.join(root, 'children')]) {
-    if (!fs.existsSync(directory)) continue;
-    for (const name of fs.readdirSync(directory)) {
-      const entry = path.join(directory, name);
-      if (directory === root && name.endsWith('.jsonl') && name !== 'annotations.jsonl') {
-        files.push(entry);
-      } else if (directory !== root && fs.statSync(entry).isDirectory()) {
-        for (const child of fs.readdirSync(entry)) {
-          if (child.endsWith('.jsonl')) files.push(path.join(entry, child));
-        }
-      }
-    }
-  }
-  return files.sort();
-}
-
-function childEventFiles(query, options) {
-  const agentId = query.agentId;
-  if (agentId) return [agentEventPath(query.sessionId, sessionKey(agentId), options)];
-  if (query.agentKey) return [agentEventPath(query.sessionId, query.agentKey, options)];
-  if (!query.sessionId) return [];
-  const directory = path.join(runtimeRoot(options), 'children', sessionKey(query.sessionId));
-  try {
-    return fs.readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-      .sort().map(name => path.join(directory, name));
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return [];
-    throw error;
-  }
-}
-
-function summarize(events, annotations, damagedRecords) {
-  const latestLabels = new Map();
-  for (const annotation of annotations) latestLabels.set(annotation.eventId, annotation.label);
-  const labeledEvents = events.map((event) => ({ ...event, label: latestLabels.get(event.eventId) || null }));
-  const summary = {
-    checkedActions: labeledEvents.length,
-    contextResponses: 0,
-    permissionDenyResponses: 0,
-    reasons: {},
-    labels: { correct: 0, incorrect: 0, inconclusive: 0 },
-    damagedRecords
-  };
-  for (const event of labeledEvents) {
-    if (event.decision.responseOutcome === 'context_returned') summary.contextResponses += 1;
-    if (event.decision.responseOutcome === 'permission_deny_returned') summary.permissionDenyResponses += 1;
-    if (event.decision.responseOutcome === 'execution_denial_returned') {
-      summary.executionDenialResponses = (summary.executionDenialResponses || 0) + 1;
-    }
-    summary.reasons[event.decision.reasonCode] = (summary.reasons[event.decision.reasonCode] || 0) + 1;
-    if (event.label) summary.labels[event.label] += 1;
-  }
-  return { events: labeledEvents, summary };
-}
-
-function isRuntimeEvent(event) {
-  return event && event.schemaVersion === 1
-    && typeof event.eventId === 'string' && /^evt_[0-9a-f-]+$/i.test(event.eventId)
-    && typeof event.occurredAt === 'string' && Number.isFinite(Date.parse(event.occurredAt))
-    && ['off', 'observing', 'armed'].includes(event.controlState)
-    && event.action && typeof event.action.toolName === 'string' && typeof event.action.mutability === 'string'
-    && event.contract && typeof event.contract.mode === 'string'
-    && event.decision && typeof event.decision.policyOutcome === 'string'
-    && typeof event.decision.reasonCode === 'string' && /^[A-Z][A-Z_0-9]*$/.test(event.decision.reasonCode)
-    && typeof event.decision.responseOutcome === 'string';
-}
-
-function readRuntime(query = {}, options = {}) {
-  let events = [];
-  let damagedRecords = 0;
-  const files = query.agentId || query.agentKey
-    ? childEventFiles(query, options)
-    : [...eventFiles(query, options), ...childEventFiles(query, options)];
-  for (const file of files) {
-    const parsed = scanJsonl(file, event => {
-      if (!isRuntimeEvent(event)) {
-        damagedRecords += 1;
-        return;
-      }
-      // Retain only selected events, while still counting damage in the whole log.
-      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)) events.push(event);
-    });
-    damagedRecords += parsed.damaged;
-  }
-  // V8's stable sort preserves append order for equal timestamps within a log.
-  events.sort((left, right) => left.occurredAt.localeCompare(right.occurredAt));
-  if (Number.isInteger(query.limit) && query.limit >= 0) events = events.slice(-query.limit);
-
-  const eventIds = new Set(events.map((event) => event.eventId));
-  const annotationResult = readAnnotations(options, eventIds);
-  damagedRecords += annotationResult.damaged;
-  const annotations = annotationResult.records;
-  const result = summarize(events, annotations, damagedRecords);
-  return { schemaVersion: 1, ...result, annotations };
-}
-
-module.exports = { readRuntime, recordDecision, recordModeChange };
-
-},
-"package.json": function(module, exports, __require) {
-module.exports = {
-  "name": "stop-that-shit",
-  "version": "0.2.6",
-  "private": true,
-  "description": "Keep agent work bounded and reduce defensive wording in Codex, Claude Code, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi",
-  "keywords": [
-    "pi-package"
-  ],
-  "license": "MIT",
-  "main": "./opencode/stop-that-shit.mjs",
-  "bin": {
-    "sts": "./scripts/sts.cjs"
-  },
-  "exports": {
-    ".": "./opencode/stop-that-shit.mjs",
-    "./server": "./opencode/stop-that-shit.mjs"
-  },
-  "files": [
-    "server.mjs",
-    "opencode/",
-    "pi/",
-    "omp/",
-    "src/",
-    "hooks/",
-    ".hermes-plugin/",
-    "skills/",
-    "scripts/sts.cjs",
-    "scripts/case-bundle-lib.cjs",
-    "scripts/generated/case-bundle-v1-validator.cjs",
-    "INSTALL.md",
-    "LICENSE",
-    "PRIVACY.md",
-    "README.md",
-    "README_CN.md",
-    "README_EN.md",
-    "README_KO.md"
-  ],
-  "pi": {
-    "extensions": [
-      "./pi/stop-that-shit.ts"
-    ],
-    "skills": [
-      "./skills/stop-that-shit",
-      "./skills/stss"
-    ]
-  },
-  "scripts": {
-    "schema:build": "node scripts/build-case-bundle-validator.cjs",
-    "schema:check": "node scripts/build-case-bundle-validator.cjs --check",
-    "pretest": "npm run schema:check",
-    "hermes:build": "node scripts/build-hermes-plugin.cjs",
-    "hermes:check": "node scripts/build-hermes-plugin.cjs --check",
-    "test": "node scripts/test.cjs",
-    "check": "npm run content:check && npm test && npm run eval && npm run release:check",
-    "sts": "node scripts/sts.cjs",
-    "eval": "node scripts/evaluate-cases.cjs",
-    "eval:selftest": "node --test test/case-bundle.test.cjs test/paired-eval.test.cjs",
-    "eval:paired": "node scripts/run-paired-eval.cjs",
-    "eval:routing": "node scripts/run-paired-eval.cjs --routing --runs 1",
-    "eval:host-smoke": "node scripts/run-paired-eval.cjs --host-smoke --runs 1",
-    "release:check": "npm run schema:check && npm run codex:check && node scripts/release-check.cjs",
-    "release:build": "node scripts/build-release.cjs",
-    "dsh:build": "node scripts/build-dsh-bundle.cjs",
-    "test:omp": "node --test test/omp-adapter.test.cjs test/omp-extension.test.cjs test/omp-package.test.cjs",
-    "test:hosts": "node scripts/test-hosts.cjs",
-    "codex:build": "node scripts/build-codex-plugin.cjs",
-    "codex:check": "node scripts/build-codex-plugin.cjs --check",
-    "content:check": "node scripts/project-content.cjs",
-    "content:build": "node scripts/project-content.cjs --write"
-  },
-  "engines": {
-    "node": ">=18",
-    "opencode": ">=1.18.18 <2 || >=2.0.18 <3"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
-  },
-  "peerDependenciesMeta": {
-    "@earendil-works/pi-coding-agent": {
-      "optional": true
-    }
-  },
-  "devDependencies": {
-    "acorn": "8.19.0",
-    "ajv": "^8.20.0"
-  },
-  "dependencies": {
-    "@opencode/schema": "2.4.4",
-    "effect": "4.0.0-rc.112"
-  }
-};
-},
-"src/runtime-annotations.cjs": function(module, exports, __require) {
-'use strict';
-
-const crypto = require('node:crypto');
-const path = require('node:path');
-const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
-
-const LABELS = new Set(['correct', 'incorrect', 'inconclusive']);
-
-function annotationsPath(options = {}) {
-  return path.join(runtimeRoot(options), 'annotations.jsonl');
-}
-
-function recordAnnotation(eventId, label, options = {}) {
-  if (typeof eventId !== 'string' || !/^evt_[0-9a-f-]+$/i.test(eventId)) {
-    throw new TypeError('annotation requires a valid event ID');
-  }
-  if (!LABELS.has(label)) {
-    throw new TypeError(`unsupported annotation label: ${label}`);
-  }
-  const annotation = {
-    schemaVersion: 1,
-    annotationId: `ann_${crypto.randomUUID()}`,
-    occurredAt: (options.now ? options.now() : new Date()).toISOString(),
-    eventId,
-    label
-  };
-  try {
-    appendJsonl(annotationsPath(options), annotation);
-    return annotation;
-  } catch {
-    return null;
-  }
-}
-
-function isAnnotation(record) {
-  return record && record.schemaVersion === 1
-    && typeof record.eventId === 'string' && /^evt_[0-9a-f-]+$/i.test(record.eventId)
-    && typeof record.occurredAt === 'string' && Number.isFinite(Date.parse(record.occurredAt))
-    && LABELS.has(record.label);
-}
-
-function readAnnotations(options = {}, eventIds) {
-  const records = [];
-  let damaged = 0;
-  const parsed = scanJsonl(annotationsPath(options), record => {
-    if (!isAnnotation(record)) damaged += 1;
-    else if (!eventIds || eventIds.has(record.eventId)) records.push(record);
-  });
-  return { records, damaged: damaged + parsed.damaged };
-}
-
-module.exports = { LABELS, readAnnotations, recordAnnotation };
-
-},
-"src/runtime-storage.cjs": function(module, exports, __require) {
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const { StringDecoder } = require('node:string_decoder');
-const { dataRoot } = __require("src/state.cjs");
-
-function runtimeRoot(options = {}) {
-  const root = options.dataDir || process.env.STS_RUNTIME_DATA || dataRoot();
-  return path.join(root, 'runtime');
-}
-
-function appendJsonl(file, record) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  // Isolate this record from an interrupted prior append without rewriting the
-  // damaged evidence or racing another writer's tail check. Readers skip blanks.
-  fs.appendFileSync(file, `\n${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
-}
-
-function scanJsonl(file, onRecord) {
-  let descriptor;
-  try {
-    descriptor = fs.openSync(file, 'r');
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return { damaged: 0 };
-    throw error;
-  }
-
-  let damaged = 0;
-  function visitLine(line) {
-    if (!line.trim()) return;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      damaged += 1;
-      return;
-    }
-    // Consumer failures are not malformed JSON and must reach the caller.
-    onRecord(record);
-  }
-
-  try {
-    const buffer = Buffer.alloc(64 * 1024);
-    const decoder = new StringDecoder('utf8');
-    let pending = '';
-    let bytesRead;
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-      pending += bytesRead ? decoder.write(buffer.subarray(0, bytesRead)) : decoder.end();
-      let start = 0;
-      let end;
-      while ((end = pending.indexOf('\n', start)) !== -1) {
-        visitLine(pending.slice(start, end));
-        start = end + 1;
-      }
-      pending = pending.slice(start);
-    } while (bytesRead);
-    visitLine(pending);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  return { damaged };
-}
-
-function readJsonl(file) {
-  const records = [];
-  const { damaged } = scanJsonl(file, record => records.push(record));
-  return { records, damaged };
-}
-
-module.exports = { appendJsonl, readJsonl, scanJsonl, runtimeRoot };
-
-},
-"src/state.cjs": function(module, exports, __require) {
-'use strict';
-
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { decodeState, freshState, recoveryState } = __require("src/state-schema.cjs");
-
-const LOCK_STALE_MS = 10000;
-
-function dataRoot(override) {
-  return override || process.env.PLUGIN_DATA || process.env.CLAUDE_PLUGIN_DATA || path.join(os.tmpdir(), 'stop-that-shit-dev');
-}
-
-function sessionKey(sessionId) {
-  return crypto.createHash('sha256').update(String(sessionId || 'unknown')).digest('hex').slice(0, 24);
-}
-
-function statePath(sessionId, override, scope = {}) {
-  const agentKey = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
-  if (agentKey) {
-    return path.join(dataRoot(override), 'sessions', 'children',
-      sessionKey(sessionId), `${agentKey}.json`);
-  }
-  return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
-}
-
-function approvalTempRoot() {
-  // A record from an unverified temporary root is no longer a live permit.
-  // The runner separately verifies file identity and contents at claim time.
-  try { return fs.realpathSync(os.tmpdir()); }
-  catch { return null; }
-}
-
-function readApprovalFacts(record, now = Date.now()) {
-  return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
-}
-
-function readState(sessionId, override, scope = {}) {
-  const file = statePath(sessionId, override, scope);
-  // Ordinary tool checks do not acquire the session lock. They must still
-  // see a failed legacy lock migration instead of trusting stale authority.
-  try {
-    const lock = `${file}.lock`;
-    const stat = fs.statSync(lock, { throwIfNoEntry: false });
-    if (stat?.isFile() && Date.now() - stat.mtimeMs > LOCK_STALE_MS) legacyLockOwner(lock);
-  } catch (error) {
-    if (error.code === 'STS_LOCK_DAMAGED') return recoveryState({ code: error.code, message: error.message });
-    // A completed migration may remove the old file or replace it with a directory.
-    if (!['ENOENT', 'EISDIR'].includes(error.code)) throw error;
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    // Reads may run without the session lock. Normalize in memory only;
-    // the next locked mutation persists the current schema and latest ledger.
-    return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return freshState();
-    if (error && error.name === 'SyntaxError') {
-      return recoveryState();
-    }
-    throw error;
-  }
-}
-
-function writeState(sessionId, state, override, scope = {}) {
-  const file = statePath(sessionId, override, scope);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
-  // Do not replace an atomic rename with a partial overwrite on Windows.
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    // Concurrent readers can briefly prevent replacement on Windows. Keep the
-    // same atomic rename and session lock; never fall back to partial overwrite.
-    const started = Date.now();
-    while (true) {
-      try { fs.renameSync(temporary, file); break; }
-      catch (error) {
-        if (process.platform !== 'win32' || error.code !== 'EPERM' || Date.now() - started >= 100) throw error;
-        sleepSync(10);
-      }
-    }
-  } catch (error) {
-    // A busy temporary file must not hide the actual write or rename failure.
-    try { fs.unlinkSync(temporary); } catch {}
-    throw error;
-  }
-}
-
-function lockPath(sessionId, override, scope = {}) {
-  return `${statePath(sessionId, override, scope)}.lock`;
-}
-
-function sleepSync(milliseconds) {
-  const shared = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(shared, 0, 0, milliseconds);
-}
-
-function ownerHasExited(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return false; }
-  catch (error) { return error.code === 'ESRCH'; }
-}
-
-function legacyLockOwner(file) {
-  const match = /^(\d+):/.exec(fs.readFileSync(file, 'utf8'));
-  const pid = match && Number(match[1]);
-  if (Number.isSafeInteger(pid) && pid > 0) return pid;
-  const error = new Error(`The legacy session lock "${path.basename(file)}" has no valid owner. `
-    + 'Read-only recovery is active; the lock and saved state are preserved. '
-    + 'Start a new host session and submit a new contract, or stop every host process using this data directory '
-    + 'before moving only this lock file aside. Keep the saved state and delegation records. '
-    + 'See INSTALL.md#recover-a-damaged-legacy-session-lock.');
-  error.name = 'STS_LOCK_DAMAGED';
-  error.code = 'STS_LOCK_DAMAGED';
-  throw error;
-}
-
-function removeEmptyLock(directory) {
-  // Remove only an empty container. A contender may already have published
-  // its own nonempty lock directory at this path.
-  try { fs.rmdirSync(directory); }
-  catch (error) {
-    if (!['ENOENT', 'ENOTDIR', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
-  }
-}
-
-function removeLockOwner(directory, owner) {
-  try { fs.unlinkSync(path.join(directory, owner)); }
-  catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return;
-    throw error;
-  }
-  removeEmptyLock(directory);
-}
-
-function reclaimSessionLock(file, staleMs) {
-  try {
-    const stat = fs.statSync(file);
-    if (Date.now() - stat.mtimeMs <= staleMs) return;
-    if (stat.isDirectory()) {
-      const owners = fs.readdirSync(file);
-      if (owners.length === 0) {
-        removeEmptyLock(file);
-      } else {
-        // Interrupted contenders can leave more than one marker. Reclaim each
-        // confirmed exited owner by its unique name, retaining live owners.
-        for (const owner of owners) {
-          const match = /^(\d+)-[a-f0-9-]{36}$/.exec(owner);
-          if (match && ownerHasExited(Number(match[1]))) removeLockOwner(file, owner);
-        }
-      }
-    } else {
-      // Previous releases used a file containing "pid:uuid timestamp".
-      // A replacement directory cannot be removed by unlinkSync.
-      if (ownerHasExited(legacyLockOwner(file))) fs.unlinkSync(file);
-    }
-  } catch (error) {
-    if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return;
-    if (error.code === 'EPERM' && fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) return;
-    throw error;
-  }
-}
-
-function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
-  const file = lockPath(sessionId, override, scope);
-  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 1500;
-  const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : LOCK_STALE_MS;
-  const started = Date.now();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const owner = `${process.pid}-${crypto.randomUUID()}`;
-  while (true) {
-    let created = false;
-    try { fs.mkdirSync(file, { mode: 0o700 }); created = true; }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
-    if (created) {
-      let markerError;
-      try {
-        fs.writeFileSync(path.join(file, owner), '', { flag: 'wx', mode: 0o600 });
-        // If this process paused after mkdir, recovery may have replaced the
-        // empty directory. Only the sole marker owner may enter. Winners keep
-        // their marker until release, so a delayed initializer cannot also win.
-        const owners = fs.readdirSync(file);
-        if (owners.length === 1 && owners[0] === owner) return () => removeLockOwner(file, owner);
-      } catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) markerError = error;
-      }
-      try {
-        removeLockOwner(file, owner);
-        removeEmptyLock(file);
-      } catch (error) {
-        if (!markerError) throw error;
-      }
-      if (markerError) throw markerError;
-    }
-    reclaimSessionLock(file, staleMs);
-    if (Date.now() - started >= timeoutMs) {
-      const timeout = new Error(`Timed out waiting for Stop That Shit session lock: ${sessionKey(sessionId)}`);
-      timeout.code = 'STS_LOCK_TIMEOUT';
-      throw timeout;
-    }
-    sleepSync(10);
-  }
-}
-
-function withSessionLock(sessionId, override, fn, options, scope = {}) {
-  return whileLocked(acquireSessionLock(sessionId, override, options, scope), fn);
-}
-
-function whileLocked(release, fn) {
-  try {
-    return fn();
-  } finally {
-    // Cleanup cannot undo a completed critical section. Preserve its result
-    // (or its original error); a leftover owner still blocks future writers.
-    try { release(); } catch {}
-  }
-}
-
-function systemTempRoot() {
-  const root = fs.realpathSync(os.tmpdir());
-  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
-  return root;
-}
-
-// All hook writes and runner claims share this lock. Its identity must match
-// older runners, even when parts of the private data path do not exist yet.
-function withCoordinationLock(sessionId, dataDir, callback) {
-  const root = systemTempRoot();
-  const requestedRoot = path.resolve(dataRoot(dataDir));
-  let existing = requestedRoot;
-  const missing = [];
-  let realRoot;
-  while (!realRoot) {
-    try { realRoot = fs.realpathSync(existing); }
-    catch (error) {
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      const parent = path.dirname(existing);
-      if (parent === existing) throw error;
-      missing.unshift(path.basename(existing));
-      existing = parent;
-    }
-  }
-  const canonicalDataRoot = path.resolve(realRoot, ...missing);
-  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
-  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
-}
-
-function updateSession(sessionId, override, update, scope = {}) {
-  let release;
-  try {
-    release = acquireSessionLock(sessionId, override, {}, scope);
-  } catch (error) {
-    if (error.code !== 'STS_LOCK_DAMAGED') throw error;
-    return update(recoveryState({ code: error.code, message: error.message }));
-  }
-  return whileLocked(release, () => {
-    const state = readState(sessionId, override, scope);
-    const damaged = Boolean(state.storageError);
-    const result = update(state);
-    if (!damaged) writeState(sessionId, state, override, scope);
-    return result;
-  });
-}
-
-function childStatePath(sessionId, agentId, override) {
-  return statePath(sessionId, override, { agentId });
-}
-
-function removeChildState(sessionId, agentId, override) {
-  for (const file of [childStatePath(sessionId, agentId, override), `${childStatePath(sessionId, agentId, override)}.lock`]) {
-    try { fs.rmSync(file, { recursive: true, force: true }); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }
-}
-
-module.exports = {
-  updateSession,
-  acquireSessionLock,
-  approvalTempRoot,
-  childStatePath,
-  dataRoot,
-  freshState,
-  recoveryState,
-  readApprovalFacts,
-  readState,
-  removeChildState,
-  sessionKey,
-  statePath,
-  systemTempRoot,
-  withCoordinationLock,
-  withSessionLock,
-  writeState
-};
-
-},
-"src/state-schema.cjs": function(module, exports, __require) {
-'use strict';
-
-const {
-  defaultContract, normalizeContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES
-} = __require("src/contracts.cjs");
-const { isLiveApproval } = __require("src/approval-record.cjs");
-
-const CURRENT_SCHEMA_VERSION = 4;
-
-function freshState() {
-  return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
-    contract: defaultContract(),
-    delegation: {
-      reservations: {},
-      agentIdsSeen: [],
-      stoppedAgentIds: [],
-      unresolved: {},
-      acceptedActions: {}
-    },
-    actionApproval: null,
-    expiredApprovalEventId: null,
-    directiveWarning: null,
-    directiveError: null,
-    lastPromptContext: null
-  };
-}
-
-function recoveryState(error = { code: 'STATE_DAMAGED', message: 'The saved control state cannot be read. Read-only recovery is active; restore the state from a known-good backup or start a new host session. The damaged file has been preserved.' }) {
-  const state = freshState();
-  state.contract = { ...state.contract, mode: 'review', level: 'guard', source: 'recovery' };
-  state.storageError = error;
-  state.delegation.unresolved['state:damaged'] = 'state_unavailable';
-  return state;
-}
-
-function safeCount(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-}
-
-function normalizeDelegation(value) {
-  const source = value && typeof value === 'object' ? value : {};
-  const reservations = {};
-  if (source.reservations && typeof source.reservations === 'object') {
-    for (const [reservationId, reservation] of Object.entries(source.reservations)) {
-      if (!reservation || typeof reservation !== 'object') continue;
-      reservations[reservationId] = {
-        reportedAliases: Array.isArray(reservation.reportedAliases) ? reservation.reportedAliases.filter(value => typeof value === 'string' && value) : [],
-        completionScope: reservation.completionScope === 'call' ? 'call' : 'children',
-        observedRunning: reservation.observedRunning === true || reservation.asyncLaunched === true,
-        notStartedAmbiguous: reservation.notStartedAmbiguous === true,
-        resultUnknown: reservation.resultUnknown === true,
-        actionId: typeof reservation.actionId === 'string' ? reservation.actionId : '',
-        asyncLaunched: typeof reservation.asyncLaunched === 'boolean' ? reservation.asyncLaunched : null,
-        pendingCount: safeCount(reservation.pendingCount),
-        agentIds: Array.isArray(reservation.agentIds)
-          ? [...new Set(reservation.agentIds.filter((agentId) => typeof agentId === 'string' && agentId))]
-          : []
-      };
-    }
-  }
-  let acceptedActions = source.acceptedActions && typeof source.acceptedActions === 'object'
-    ? Object.fromEntries(Object.entries(source.acceptedActions)
-      .filter(([actionId, count]) => typeof actionId === 'string' && actionId
-        && Number.isSafeInteger(count) && count >= 0))
-    : {};
-  for (const reservation of Object.values(reservations)) {
-    if (!reservation.actionId || Object.prototype.hasOwnProperty.call(acceptedActions, reservation.actionId)) continue;
-    acceptedActions = { ...acceptedActions,
-      [reservation.actionId]: reservation.pendingCount + reservation.agentIds.length };
-  }
-  return {
-    reservations,
-    agentIdsSeen: Array.isArray(source.agentIdsSeen)
-      ? [...new Set(source.agentIdsSeen.filter((agentId) => typeof agentId === 'string' && agentId))]
-      : [],
-    stoppedAgentIds: Array.isArray(source.stoppedAgentIds)
-      ? [...new Set(source.stoppedAgentIds.filter((agentId) => typeof agentId === 'string' && agentId))]
-      : [],
-    acceptedActions,
-    agentAliases: Object.fromEntries(Object.entries(source.agentAliases || {}).filter(([alias, id]) => alias && typeof id === 'string' && id)),
-    unresolved: Object.fromEntries(Object.entries(source.unresolved || {}).filter(([key, reason]) => key && typeof reason === 'string' && reason))
-  };
-}
-
-function normalizeState(parsed, facts) {
-  const source = parsed && typeof parsed === 'object' ? parsed : {};
-  const legacyContract = source.contract && typeof source.contract === 'object' ? source.contract : {};
-  const contract = normalizeContract(legacyContract);
-  delete contract.directiveWarning;
-  delete contract.directiveError;
-  const delegation = normalizeDelegation(source.delegation);
-  if (source.delegationLifecycleUnproven === true) delegation.unresolved['legacy:unproven'] = 'legacy_history_unverified';
-  // Older versions could erase running work or omit it from the ledger. Even
-  // an empty persisted ledger cannot establish a clean execution history.
-  if (source.schemaVersion === undefined || source.schemaVersion < CURRENT_SCHEMA_VERSION) {
-    delegation.unresolved['legacy:history'] = 'legacy_history_unverified';
-  }
-  const directiveWarning = source.directiveWarning && typeof source.directiveWarning === 'object'
-    && source.directiveWarning.code !== 'DEPRECATED_AGENT_DIRECTIVE'
-    ? source.directiveWarning
-    : null;
-  const directiveError = source.directiveError && typeof source.directiveError === 'object'
-    && source.directiveError.code !== 'LEGACY_AGENT_DIRECTIVE'
-    ? source.directiveError
-    : null;
-  const hasCurrentContract = Object.prototype.hasOwnProperty.call(legacyContract, 'agentBudget')
-    && !Object.prototype.hasOwnProperty.call(legacyContract, 'totalAgentBudget')
-    && !Object.prototype.hasOwnProperty.call(legacyContract, 'concurrentAgentBudget')
-    && !Object.prototype.hasOwnProperty.call(legacyContract, 'agentsUsed');
-  const hasCurrentDelegation = source.delegation
-    && typeof source.delegation === 'object'
-    && Object.prototype.hasOwnProperty.call(source.delegation, 'reservations')
-    && Object.prototype.hasOwnProperty.call(source.delegation, 'agentIdsSeen')
-    && Object.prototype.hasOwnProperty.call(source.delegation, 'stoppedAgentIds')
-    && Object.prototype.hasOwnProperty.call(source.delegation, 'acceptedActions')
-    && !Object.prototype.hasOwnProperty.call(source.delegation, 'totalAgentsUsed');
-  const migrated = source.schemaVersion !== CURRENT_SCHEMA_VERSION
-    || !hasCurrentContract
-    || !hasCurrentDelegation
-    || directiveWarning === null && source.directiveWarning !== null
-    || directiveError === null && source.directiveError !== null;
-  const live = isLiveApproval(source.actionApproval, facts);
-  return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
-    contract,
-    delegation,
-    actionApproval: live ? source.actionApproval : null,
-    expiredApprovalEventId: !live
-      && /^evt_[0-9a-f-]{36}$/.test(source.actionApproval?.eventId || '') ? source.actionApproval.eventId
-      : /^evt_[0-9a-f-]{36}$/.test(source.expiredApprovalEventId || '') ? source.expiredApprovalEventId : null,
-    directiveWarning,
-    directiveError,
-    lastPromptContext: migrated ? null : source.lastPromptContext ?? null
-  };
-}
-
-function validStoredContract(contract, schemaVersion) {
-  const checks = {
-    mode: value => value === 'unconfirmed' || MODES.has(value),
-    level: value => LEVELS.has(value),
-    agentBudget: value => Number.isSafeInteger(value) && value >= 0,
-    hashPolicy: value => HASH_POLICIES.has(value),
-    dependencyPolicy: value => SCOPE_POLICIES.has(value),
-    allowedPaths: value => value === null || Array.isArray(value) && value.every(item => typeof item === 'string')
-  };
-  return Object.entries(checks).every(([key, check]) =>
-    !Object.hasOwn(contract, key) && schemaVersion !== CURRENT_SCHEMA_VERSION || check(contract[key]));
-}
-
-function validStoredDelegation(value) {
-  const record = item => item !== null && typeof item === 'object' && !Array.isArray(item);
-  const string = item => typeof item === 'string' && item.length > 0;
-  const count = item => Number.isSafeInteger(item) && item >= 0;
-  const strings = items => Array.isArray(items) && items.every(string) && new Set(items).size === items.length;
-  const entries = (item, check) => record(item) && Object.entries(item).every(([key, entry]) => string(key) && check(entry));
-  if (!record(value) || !record(value.reservations) || !strings(value.agentIdsSeen)
-      || !strings(value.stoppedAgentIds) || !entries(value.acceptedActions, count)
-      || !entries(value.unresolved, string)
-      || value.agentAliases !== undefined && !entries(value.agentAliases, string)) return false;
-  return Object.entries(value.reservations).every(([id, reservation]) => string(id) && record(reservation)
-    && string(reservation.actionId) && count(reservation.pendingCount) && strings(reservation.agentIds)
-    && Object.hasOwn(value.acceptedActions, reservation.actionId)
-    && reservation.pendingCount + reservation.agentIds.length <= value.acceptedActions[reservation.actionId]
-    && (reservation.reportedAliases === undefined || strings(reservation.reportedAliases))
-    && (reservation.completionScope === undefined || ['call', 'children'].includes(reservation.completionScope))
-    && (reservation.asyncLaunched == null || typeof reservation.asyncLaunched === 'boolean')
-    && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
-}
-
-function decodeState(parsed, facts = {}) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-      || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
-        || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
-      || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
-      || !validStoredContract(parsed.contract, parsed.schemaVersion)
-      || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
-    throw new SyntaxError('Invalid control state structure');
-  }
-  return normalizeState(parsed, facts);
-}
-
-module.exports = { decodeState, freshState, recoveryState };
-
-},
-"src/approval-record.cjs": function(module, exports, __require) {
-'use strict';
-
-const path = require('node:path');
-
-function canonicalPath(value) {
-  return process.platform === 'win32' ? value.toLowerCase() : value;
-}
-
-function validHandoffMetadata(handoff, tempRoot) {
-  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)
-      || handoff.version !== 1 || typeof handoff.path !== 'string' || !path.isAbsolute(handoff.path)
-      || typeof handoff.tempRoot !== 'string' || !path.isAbsolute(handoff.tempRoot)
-      || !/^[a-f0-9]{64}$/.test(handoff.sha256 || '')
-      || !handoff.identity || typeof handoff.identity !== 'object' || Array.isArray(handoff.identity)
-      || !['dev', 'ino', 'birthtimeNs'].every(key => typeof handoff.identity[key] === 'string' && /^\d+$/.test(handoff.identity[key]))) return false;
-  const root = path.resolve(handoff.tempRoot);
-  const file = path.resolve(handoff.path);
-  if (!tempRoot) return false;
-  const expectedRoot = path.join(tempRoot, 'stop-that-shit-handoffs');
-  return canonicalPath(root) === canonicalPath(expectedRoot)
-    && canonicalPath(path.dirname(file)) === canonicalPath(root)
-    && /^\.sts-dependency-[a-f0-9]{64}\.handoff$/.test(path.basename(file));
-}
-
-function isLiveApproval(record, { now, tempRoot }) {
-  return record && typeof record === 'object'
-    && /^[a-f0-9]{64}$/.test(record.digest || '')
-    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
-    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
-    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
-    && record.manager && ['node', 'native'].includes(record.manager.kind)
-    && record.manager.entry && typeof record.manager.entry.path === 'string'
-    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
-    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
-    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
-      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
-    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
-    && (record.status === 'pending' || typeof record.questionId === 'string'
-      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
-    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
-    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
-      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
-      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
-      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
-    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
-    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
-      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
-      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
-    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
-    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validHandoffMetadata(record.handoff, tempRoot));
-}
-
-function validDecisionAction(action) {
-  return action && typeof action === 'object' && !Array.isArray(action)
-    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
-    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
-    && typeof action.hashIntent === 'boolean'
-    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
-    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
-    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
-    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
-    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
-    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
-    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
-}
-
-module.exports = { canonicalPath, isLiveApproval, validDecisionAction, validHandoffMetadata };
-
-},
-"src/approval-reply.cjs": function(module, exports, __require) {
-'use strict';
-
-// Hosts without interactive approval still acknowledge a recognizable reply
-// as unavailable. Recognition by itself can never authorize an operation.
-const PROPOSAL_PREFIX = 'Allow this controlled child operation once';
-
-function hasReplyMarker(text) {
-  return text.includes('<send_user_message_question_reply>');
-}
-
-function isNativeReply(action) {
-  return action.name === 'request_user_input';
-}
-
-function approvalReply(record, text) {
-  if (record?.questionToolName === 'request_user_input') return null;
-  const match = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(text);
-  if (!match) return null;
-  let data;
-  try { data = JSON.parse(match[1]); } catch { return null; }
-  if (!Array.isArray(data)) return null;
-  const related = data.some(item => item && typeof item === 'object' && !Array.isArray(item)
-    && (typeof item.question === 'string' && item.question.startsWith(PROPOSAL_PREFIX)
-      || typeof record?.questionId === 'string' && item.questionItemId === record.questionId));
-  return related ? data : null;
-}
-
-function applyPromptReply(state, text, gate) {
-  const items = approvalReply(state.actionApproval, text);
-  const { mode, level, dependencyPolicy } = state.contract;
-  if (mode !== 'change' || level !== 'guard' || dependencyPolicy !== 'ask') state.actionApproval = null;
-  if (!items) return null;
-  const reply = gate?.reply(state, items);
-  if (reply?.status === 'approved') {
-    return `One-time approval is available for ${reply.eventId} in ${reply.targetCwd}. Retry the same operation; session deps=ask remains unchanged.`;
-  }
-  if (reply?.status === 'denied') {
-    return `One-time approval for ${reply.eventId} was denied. No operation was authorized; session deps=ask remains unchanged.`;
-  }
-  return 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
-}
-
-module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
-
-},
-"src/scoped-state.cjs": function(module, exports, __require) {
-'use strict';
-
-const path = require('node:path');
-const stateStore = __require("src/state.cjs");
-const contracts = __require("src/contracts.cjs");
-
-const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
-
-class ScopedStateUnavailableError extends Error {
-  constructor(storageError = unavailable) {
-    super(storageError.message);
-    this.name = 'ScopedStateUnavailableError';
-    this.code = storageError.code;
-  }
-}
-
-function agentIdFor(event) {
-  const value = event && event.agent && event.agent.agentId;
-  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
-}
-
-function scopedCapability(sessionId, agentId, dataDir) {
-  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
-  try {
-    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
-    const parentPath = stateStore.statePath(sessionId, dataDir);
-    return typeof childPath === 'string' && typeof parentPath === 'string'
-      && path.relative(childPath, parentPath) !== '' ? childPath : null;
-  } catch { return null; }
-}
-
-function resolve(event, options = {}) {
-  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
-  const agentId = agentIdFor(event);
-  if (!agentId) return { child: true, available: false, agentId: null };
-  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
-  return { child: true, available: Boolean(childPath), agentId, childPath };
-}
-
-function effectiveChildContract(parentContract, childContract) {
-  const effective = contracts.narrowContract(parentContract, childContract);
-  // An unbounded parent can leave the child's own array in the intersection.
-  // Changes to the effective view must never edit the stored file boundary.
-  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
-  return effective;
-}
-
-function view(scope, state, parent) {
-  if (!scope.child) return { ...state, scope };
-  const storageError = parent.storageError || state.storageError;
-  if (storageError) return { ...state, scope, storageError };
-  try {
-    return {
-      ...state, scope, parentContract: parent.contract, childContract: state.contract,
-      contract: effectiveChildContract(parent.contract, state.contract)
-    };
-  } catch {
-    return { ...state, scope, storageError: unavailable };
-  }
-}
-
-function read(event, options = {}) {
-  const scope = resolve(event, options);
-  if (!scope.available) return { scope, storageError: unavailable };
-  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
-  return view(scope, state, parent);
-}
-
-function update(event, options, callback) {
-  const scope = resolve(event, options);
-  if (!scope.available) throw new ScopedStateUnavailableError();
-  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
-    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
-    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
-    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
-      const current = view(scope, state, parent);
-      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
-      const result = callback(current);
-      // The returned view keeps the effective contract. Only the raw target
-      // state is serialized, never the parent's policy or scope metadata.
-      for (const key of Object.keys(state)) {
-        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
-      }
-      return result;
-    }, { agentId: scope.agentId });
-  });
-}
-
-module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
-
-},
-"src/adapters/hermes-tool-classifier.cjs": function(module, exports, __require) {
-'use strict';
-
-const { manifestEditDependencyIntent, manifestDependencyIntent, patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-
-const nodePath = require('node:path');
-const { analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
-const { detectDependencyIntent: detectCodexDependencyIntent } = __require("src/adapters/codex-tool-classifier.cjs");
-const { detectHashIntent: detectToolHashIntent } = __require("src/hash-intent.cjs");
-
-const READ_TOOLS = new Set([
-  'read_file',
-  'search_files',
-  'web_search',
-  'web_extract',
-  'vision_analyze'
-]);
-const WRITE_TOOLS = new Set(['write_file', 'patch']);
-const DELEGATE_TOOLS = new Set(['delegate_task']);
-const CONTROL_TOOLS = new Set(['clarify', 'todo']);
-const DELEGATE_CONTROL_ACTIONS = new Set(['list', 'steer', 'stop']);
-
-function isHermesDelegationControl(toolName, toolInput) {
-  const action = toolInput && typeof toolInput === 'object' ? toolInput.action : null;
-  return toolName === 'delegate_task'
-    && DELEGATE_CONTROL_ACTIONS.has(String(action || '').toLowerCase());
-}
-
-function countHermesDelegation(toolName, toolInput) {
-  if (toolName !== 'delegate_task' || isHermesDelegationControl(toolName, toolInput)) return 0;
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  let tasks = input.tasks;
-  // Match Hermes' task-list normalization: recover only JSON arrays; an empty
-  // array falls back to goal. Invalid strings are rejected before any spawn.
-  if (typeof tasks === 'string') {
-    try { tasks = JSON.parse(tasks); } catch { return 0; }
-    if (!Array.isArray(tasks)) return 0;
-  }
-  if (Array.isArray(tasks) && tasks.length) return tasks.length;
-  if (typeof input.goal === 'string' && input.goal.trim()) return 1;
-  return 0;
-}
-
-function classifyHermesTool(toolName, toolInput) {
-  const name = String(toolName || '');
-  if (READ_TOOLS.has(name)) return 'read';
-  if (WRITE_TOOLS.has(name)) return 'write';
-  if (isHermesDelegationControl(name, toolInput)) return 'control';
-  if (DELEGATE_TOOLS.has(name)) return 'delegate';
-  if (CONTROL_TOOLS.has(name)) return 'control';
-  if (name === 'terminal') return classifyShell(toolInput && toolInput.command);
-  return 'unknown';
-}
-
-function isWindowsAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
-}
-
-function normalizePath(value, cwd) {
-  const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
-  if (!raw) return '';
-
-  const base = String(cwd || '');
-  if (isWindowsAbsolute(raw)) {
-    const relative = isWindowsAbsolute(base) ? nodePath.win32.relative(base, raw) : raw;
-    return relative.replace(/\\/g, '/').replace(/^\.\//, '');
-  }
-
-  let normalized = raw.replace(/\\/g, '/');
-  if (base && nodePath.posix.isAbsolute(normalized)) {
-    normalized = nodePath.posix.relative(base.replace(/\\/g, '/'), normalized);
-  }
-  return normalized.replace(/^\.\//, '');
-}
-
-function extractAffectedPaths(toolName, toolInput, cwd) {
-  const name = String(toolName || '');
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-
-  if (name === 'write_file') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (name !== 'patch') return [];
-
-  const mode = input.mode || 'replace';
-  if (mode === 'replace') {
-    const target = normalizePath(input.path, cwd);
-    return target ? [target] : [];
-  }
-  if (mode !== 'patch') return [];
-
-  const paths = [];
-  for (const line of String(input.patch || '').split(/\r?\n/)) {
-    const file = /^\*\*\*\s*(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
-    if (file) {
-      paths.push(normalizePath(file[1], cwd));
-      continue;
-    }
-    const move = /^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$/.exec(line);
-    if (move) paths.push(normalizePath(move[1], cwd), normalizePath(move[2], cwd));
-  }
-  return [...new Set(paths.filter(Boolean))];
-}
+const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
+const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
 
-function codexIntentInput(toolName, toolInput) {
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName !== 'patch' || (input.mode || 'replace') === 'patch') return input;
-  return { path: input.path, content: input.new_string };
+function containsHashApi(text) {
+  return HASH_API.test(String(text || ''));
 }
 
-function codexToolName(toolName, toolInput) {
-  if (toolName === 'terminal') return 'exec_command';
-  if (toolName === 'patch') return (toolInput && toolInput.mode || 'replace') === 'patch' ? 'apply_patch' : 'Write';
-  if (toolName === 'write_file') return 'Write';
-  return String(toolName || '');
+function fileHashIntent(filePath, content) {
+  return CODE_PATH.test(String(filePath || '')) && containsHashApi(content);
 }
 
-function detectDependencyIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).dependencyIntent;
-  const name = codexToolName(toolName, toolInput);
-  const input = codexIntentInput(toolName, toolInput);
-  if (toolName === 'patch' && name === 'Write') return manifestEditDependencyIntent(input.path, toolInput.old_string, input.content);
-  if (name === 'Write') return manifestDependencyIntent(input.path, input.content);
-  if (name === 'apply_patch') return patchDependencyIntent(input.patch);
-  return detectCodexDependencyIntent(name, input);
+function patchHashIntent(patch) {
+  const added = String(patch || '').split(/\r?\n/)
+    .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
+  return containsHashApi(added);
 }
 
+// Preserve the original tool-input API for callers using these common shapes.
+// Native adapters can pass file content or patches directly to the helpers.
 function detectHashIntent(toolName, toolInput) {
-  if (toolName === 'terminal') return analyzeShellInput(codexIntentInput(toolName, toolInput)).hashIntent;
-  return detectToolHashIntent(codexToolName(toolName, toolInput), codexIntentInput(toolName, toolInput));
+  const name = String(toolName || '');
+  const text = typeof toolInput === 'string' ? toolInput
+    : toolInput && typeof toolInput === 'object'
+      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '')
+      : '';
+  if (!text) return false;
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    return analyzeShell(text).hashIntent;
+  }
+  if (name === 'apply_patch') return patchHashIntent(text);
+  if (name === 'Edit' || name === 'Write') {
+    return fileHashIntent(toolInput && (toolInput.file_path || toolInput.path), text);
+  }
+  return false;
 }
 
-function analyzeHermesTool(toolName, toolInput, cwd) {
-  const analysis = toolName === 'terminal'
-    ? analyzeShellInput(codexIntentInput(toolName, toolInput))
-    : {
-      mutability: classifyHermesTool(toolName, toolInput),
-      hashIntent: detectHashIntent(toolName, toolInput),
-      dependencyIntent: detectDependencyIntent(toolName, toolInput)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
-}
-
-module.exports = {
-  analyzeHermesTool,
-  classifyHermesTool,
-  countHermesDelegation,
-  extractAffectedPaths,
-  detectDependencyIntent,
-  detectHashIntent,
-  isHermesDelegationControl
-};
+module.exports = { containsHashApi, fileHashIntent, patchHashIntent, detectHashIntent };
 
 },
 "src/manifest-dependencies.cjs": function(module, exports, __require) {
@@ -3174,6 +2338,439 @@ function patchDependencyIntent(patch) {
 }
 
 module.exports = { manifestDependencyIntent, manifestEditDependencyIntent, patchDependencyIntent };
+
+},
+"src/runtime-annotations.cjs": function(module, exports, __require) {
+'use strict';
+
+const crypto = require('node:crypto');
+const path = require('node:path');
+const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
+
+const LABELS = new Set(['correct', 'incorrect', 'inconclusive']);
+
+function annotationsPath(options = {}) {
+  return path.join(runtimeRoot(options), 'annotations.jsonl');
+}
+
+function recordAnnotation(eventId, label, options = {}) {
+  if (typeof eventId !== 'string' || !/^evt_[0-9a-f-]+$/i.test(eventId)) {
+    throw new TypeError('annotation requires a valid event ID');
+  }
+  if (!LABELS.has(label)) {
+    throw new TypeError(`unsupported annotation label: ${label}`);
+  }
+  const annotation = {
+    schemaVersion: 1,
+    annotationId: `ann_${crypto.randomUUID()}`,
+    occurredAt: (options.now ? options.now() : new Date()).toISOString(),
+    eventId,
+    label
+  };
+  try {
+    appendJsonl(annotationsPath(options), annotation);
+    return annotation;
+  } catch {
+    return null;
+  }
+}
+
+function isAnnotation(record) {
+  return record && record.schemaVersion === 1
+    && typeof record.eventId === 'string' && /^evt_[0-9a-f-]+$/i.test(record.eventId)
+    && typeof record.occurredAt === 'string' && Number.isFinite(Date.parse(record.occurredAt))
+    && LABELS.has(record.label);
+}
+
+function readAnnotations(options = {}, eventIds) {
+  const records = [];
+  let damaged = 0;
+  const parsed = scanJsonl(annotationsPath(options), record => {
+    if (!isAnnotation(record)) damaged += 1;
+    else if (!eventIds || eventIds.has(record.eventId)) records.push(record);
+  });
+  return { records, damaged: damaged + parsed.damaged };
+}
+
+module.exports = { LABELS, readAnnotations, recordAnnotation };
+
+},
+"src/runtime-audit.cjs": function(module, exports, __require) {
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const pluginVersion = __require("package.json").version;
+const { PROTOCOL_VERSION, isShellAnalysisReason } = __require("src/control-protocol.cjs");
+const { controlState, defaultContract } = __require("src/contracts.cjs");
+const { inspectDelegation } = __require("src/delegation-state.cjs");
+const { readAnnotations } = __require("src/runtime-annotations.cjs");
+const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
+const { sessionKey } = __require("src/state.cjs");
+
+const defaults = defaultContract();
+
+function eventPath(sessionId, options) {
+  return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
+}
+
+function recordModeChange(event, previousMode, contract, options = {}) {
+  // Separate from decision events so existing runtime readers retain their schema.
+  // Never persist prompts or host-provided free text.
+  const record = {
+    schemaVersion: 1,
+    occurredAt: new Date().toISOString(),
+    previousMode,
+    nextMode: contract.mode,
+    source: contract.source,
+    eventKind: 'prompt.submit',
+    hostFamily: ['codex', 'claude-code', 'deepseek-harness', 'opencode', 'pi', 'omp', 'hermes-agent'].includes(event.host?.family) ? event.host.family : 'other'
+  };
+  appendJsonl(path.join(runtimeRoot(options), 'mode-changes', `${sessionKey(event.sessionId)}.jsonl`), record);
+}
+
+function runtimeAgent(event) {
+  return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
+}
+
+function agentEventPath(sessionId, agentKey, options) {
+  return path.join(runtimeRoot(options), 'children',
+    sessionKey(sessionId), `${agentKey}.jsonl`);
+}
+
+function recordDecision(facts, options = {}) {
+  const contract = facts && facts.contract || {};
+  const delegation = facts && facts.delegation || {};
+  const state = controlState(contract);
+  if (state === 'off') return null;
+
+  const action = facts.action || {};
+  const decision = facts.decision || {};
+  const activity = inspectDelegation(delegation);
+  const event = {
+    schemaVersion: 1,
+    eventId: `evt_${crypto.randomUUID()}`,
+    occurredAt: (options.now ? options.now() : new Date()).toISOString(),
+    sessionKey: sessionKey(facts.sessionId),
+    policyRevision: {
+      pluginVersion,
+      controlVersion: PROTOCOL_VERSION
+    },
+    controlState: state,
+    action: {
+      toolName: String(action.name || 'unknown'),
+      mutability: String(action.mutability || 'unknown'),
+      ...(isShellAnalysisReason(action.analysisReason) ? { analysisReason: action.analysisReason } : {}),
+      delegationCount: Number.isInteger(action.delegationCount) ? action.delegationCount : 0,
+      pathCount: Array.isArray(action.affectedPaths) ? action.affectedPaths.length : 0,
+      hashIntent: Boolean(action.hashIntent),
+      dependencyIntent: Boolean(action.dependencyIntent),
+      unboundedDelegation: Boolean(action.unboundedDelegation)
+    },
+    ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
+    contract: {
+      mode: String(contract.mode || defaults.mode),
+      level: String(contract.level || defaults.level),
+      agentBudget: Number.isSafeInteger(contract.agentBudget) ? contract.agentBudget : defaults.agentBudget,
+      reservedUpperBound: activity.reservedUpperBound,
+      countUnproven: activity.unresolvedReasons.length > 0,
+      hashPolicy: String(contract.hashPolicy || defaults.hashPolicy),
+      dependencyPolicy: String(contract.dependencyPolicy || defaults.dependencyPolicy),
+      allowedPathCount: Array.isArray(contract.allowedPaths) ? contract.allowedPaths.length : 0
+    },
+    ...(facts.approval ? { approval: facts.approval } : {}),
+    decision: {
+      policyOutcome: String(decision.outcome || 'allow'),
+      family: decision.family || null,
+      reasonCode: String(decision.reasonCode || 'WITHIN_CONTRACT'),
+      ...(typeof facts.storageErrorCode === 'string' && /^[A-Z][A-Z0-9_]*$/.test(facts.storageErrorCode)
+        ? { storageErrorCode: facts.storageErrorCode } : {}),
+      responseOutcome: String(facts.responseOutcome || 'none'),
+      hostEffect: 'unobserved'
+    }
+  };
+
+  try {
+    appendJsonl(runtimeAgent(facts)
+      ? agentEventPath(facts.sessionId, sessionKey(runtimeAgent(facts)), options)
+      : eventPath(facts.sessionId, options), event);
+    return event;
+  } catch {
+    return null;
+  }
+}
+
+function eventFiles(query, options) {
+  const root = runtimeRoot(options);
+  if (query.sessionId) return [eventPath(query.sessionId, options)];
+  if (query.sessionKey) return [path.join(root, `${query.sessionKey}.jsonl`)];
+  const files = [];
+  for (const directory of [root, path.join(root, 'children')]) {
+    if (!fs.existsSync(directory)) continue;
+    for (const name of fs.readdirSync(directory)) {
+      const entry = path.join(directory, name);
+      if (directory === root && name.endsWith('.jsonl') && name !== 'annotations.jsonl') {
+        files.push(entry);
+      } else if (directory !== root && fs.statSync(entry).isDirectory()) {
+        for (const child of fs.readdirSync(entry)) {
+          if (child.endsWith('.jsonl')) files.push(path.join(entry, child));
+        }
+      }
+    }
+  }
+  return files.sort();
+}
+
+function childEventFiles(query, options) {
+  const agentId = query.agentId;
+  if (agentId) return [agentEventPath(query.sessionId, sessionKey(agentId), options)];
+  if (query.agentKey) return [agentEventPath(query.sessionId, query.agentKey, options)];
+  if (!query.sessionId) return [];
+  const directory = path.join(runtimeRoot(options), 'children', sessionKey(query.sessionId));
+  try {
+    return fs.readdirSync(directory).filter(name => name.endsWith('.jsonl'))
+      .sort().map(name => path.join(directory, name));
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function summarize(events, annotations, damagedRecords) {
+  const latestLabels = new Map();
+  for (const annotation of annotations) latestLabels.set(annotation.eventId, annotation.label);
+  const labeledEvents = events.map((event) => ({ ...event, label: latestLabels.get(event.eventId) || null }));
+  const summary = {
+    checkedActions: labeledEvents.length,
+    contextResponses: 0,
+    permissionDenyResponses: 0,
+    reasons: {},
+    labels: { correct: 0, incorrect: 0, inconclusive: 0 },
+    damagedRecords
+  };
+  for (const event of labeledEvents) {
+    if (event.decision.responseOutcome === 'context_returned') summary.contextResponses += 1;
+    if (event.decision.responseOutcome === 'permission_deny_returned') summary.permissionDenyResponses += 1;
+    if (event.decision.responseOutcome === 'execution_denial_returned') {
+      summary.executionDenialResponses = (summary.executionDenialResponses || 0) + 1;
+    }
+    summary.reasons[event.decision.reasonCode] = (summary.reasons[event.decision.reasonCode] || 0) + 1;
+    if (event.label) summary.labels[event.label] += 1;
+  }
+  return { events: labeledEvents, summary };
+}
+
+function isRuntimeEvent(event) {
+  return event && event.schemaVersion === 1
+    && typeof event.eventId === 'string' && /^evt_[0-9a-f-]+$/i.test(event.eventId)
+    && typeof event.occurredAt === 'string' && Number.isFinite(Date.parse(event.occurredAt))
+    && ['off', 'observing', 'armed'].includes(event.controlState)
+    && event.action && typeof event.action.toolName === 'string' && typeof event.action.mutability === 'string'
+    && event.contract && typeof event.contract.mode === 'string'
+    && event.decision && typeof event.decision.policyOutcome === 'string'
+    && typeof event.decision.reasonCode === 'string' && /^[A-Z][A-Z_0-9]*$/.test(event.decision.reasonCode)
+    && typeof event.decision.responseOutcome === 'string';
+}
+
+function readRuntime(query = {}, options = {}) {
+  let events = [];
+  let damagedRecords = 0;
+  const files = query.agentId || query.agentKey
+    ? childEventFiles(query, options)
+    : [...eventFiles(query, options), ...childEventFiles(query, options)];
+  for (const file of files) {
+    const parsed = scanJsonl(file, event => {
+      if (!isRuntimeEvent(event)) {
+        damagedRecords += 1;
+        return;
+      }
+      // Retain only selected events, while still counting damage in the whole log.
+      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)) events.push(event);
+    });
+    damagedRecords += parsed.damaged;
+  }
+  // V8's stable sort preserves append order for equal timestamps within a log.
+  events.sort((left, right) => left.occurredAt.localeCompare(right.occurredAt));
+  if (Number.isInteger(query.limit) && query.limit >= 0) events = events.slice(-query.limit);
+
+  const eventIds = new Set(events.map((event) => event.eventId));
+  const annotationResult = readAnnotations(options, eventIds);
+  damagedRecords += annotationResult.damaged;
+  const annotations = annotationResult.records;
+  const result = summarize(events, annotations, damagedRecords);
+  return { schemaVersion: 1, ...result, annotations };
+}
+
+module.exports = { readRuntime, recordDecision, recordModeChange };
+
+},
+"src/runtime-storage.cjs": function(module, exports, __require) {
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
+const { dataRoot } = __require("src/state.cjs");
+
+function runtimeRoot(options = {}) {
+  const root = options.dataDir || process.env.STS_RUNTIME_DATA || dataRoot();
+  return path.join(root, 'runtime');
+}
+
+function appendJsonl(file, record) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // Isolate this record from an interrupted prior append without rewriting the
+  // damaged evidence or racing another writer's tail check. Readers skip blanks.
+  fs.appendFileSync(file, `\n${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+function scanJsonl(file, onRecord) {
+  let descriptor;
+  try {
+    descriptor = fs.openSync(file, 'r');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { damaged: 0 };
+    throw error;
+  }
+
+  let damaged = 0;
+  function visitLine(line) {
+    if (!line.trim()) return;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      damaged += 1;
+      return;
+    }
+    // Consumer failures are not malformed JSON and must reach the caller.
+    onRecord(record);
+  }
+
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
+    let bytesRead;
+    do {
+      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+      pending += bytesRead ? decoder.write(buffer.subarray(0, bytesRead)) : decoder.end();
+      let start = 0;
+      let end;
+      while ((end = pending.indexOf('\n', start)) !== -1) {
+        visitLine(pending.slice(start, end));
+        start = end + 1;
+      }
+      pending = pending.slice(start);
+    } while (bytesRead);
+    visitLine(pending);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return { damaged };
+}
+
+function readJsonl(file) {
+  const records = [];
+  const { damaged } = scanJsonl(file, record => records.push(record));
+  return { records, damaged };
+}
+
+module.exports = { appendJsonl, readJsonl, scanJsonl, runtimeRoot };
+
+},
+"src/scoped-state.cjs": function(module, exports, __require) {
+'use strict';
+
+const path = require('node:path');
+const stateStore = __require("src/state.cjs");
+const contracts = __require("src/contracts.cjs");
+
+const unavailable = Object.freeze({ code: 'CHILD_SCOPE_UNAVAILABLE', message: 'Child-scoped policy state is unavailable.' });
+
+class ScopedStateUnavailableError extends Error {
+  constructor(storageError = unavailable) {
+    super(storageError.message);
+    this.name = 'ScopedStateUnavailableError';
+    this.code = storageError.code;
+  }
+}
+
+function agentIdFor(event) {
+  const value = event && event.agent && event.agent.agentId;
+  return typeof value === 'string' && value.trim() && Buffer.byteLength(value, 'utf8') <= 4096 ? value : null;
+}
+
+function scopedCapability(sessionId, agentId, dataDir) {
+  if (typeof stateStore.childStatePath !== 'function' || typeof contracts.narrowContract !== 'function') return null;
+  try {
+    const childPath = stateStore.childStatePath(sessionId, agentId, dataDir);
+    const parentPath = stateStore.statePath(sessionId, dataDir);
+    return typeof childPath === 'string' && typeof parentPath === 'string'
+      && path.relative(childPath, parentPath) !== '' ? childPath : null;
+  } catch { return null; }
+}
+
+function resolve(event, options = {}) {
+  if (!event || event.agent === undefined || event.agent === null) return { child: false, available: true, agentId: null };
+  const agentId = agentIdFor(event);
+  if (!agentId) return { child: true, available: false, agentId: null };
+  const childPath = scopedCapability(event.sessionId, agentId, options.dataDir);
+  return { child: true, available: Boolean(childPath), agentId, childPath };
+}
+
+function effectiveChildContract(parentContract, childContract) {
+  const effective = contracts.narrowContract(parentContract, childContract);
+  // An unbounded parent can leave the child's own array in the intersection.
+  // Changes to the effective view must never edit the stored file boundary.
+  if (Array.isArray(effective.allowedPaths)) effective.allowedPaths = [...effective.allowedPaths];
+  return effective;
+}
+
+function view(scope, state, parent) {
+  if (!scope.child) return { ...state, scope };
+  const storageError = parent.storageError || state.storageError;
+  if (storageError) return { ...state, scope, storageError };
+  try {
+    return {
+      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      contract: effectiveChildContract(parent.contract, state.contract)
+    };
+  } catch {
+    return { ...state, scope, storageError: unavailable };
+  }
+}
+
+function read(event, options = {}) {
+  const scope = resolve(event, options);
+  if (!scope.available) return { scope, storageError: unavailable };
+  const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+  const state = stateStore.readState(event.sessionId, options.dataDir, scope);
+  return view(scope, state, parent);
+}
+
+function update(event, options, callback) {
+  const scope = resolve(event, options);
+  if (!scope.available) throw new ScopedStateUnavailableError();
+  return stateStore.withCoordinationLock(event.sessionId, options.dataDir, () => {
+    const parent = scope.child ? stateStore.readState(event.sessionId, options.dataDir) : null;
+    if (parent?.storageError) throw new ScopedStateUnavailableError(parent.storageError);
+    return stateStore.updateSession(event.sessionId, options.dataDir, state => {
+      const current = view(scope, state, parent);
+      if (scope.child && current.storageError) throw new ScopedStateUnavailableError(current.storageError);
+      const result = callback(current);
+      // The returned view keeps the effective contract. Only the raw target
+      // state is serialized, never the parent's policy or scope metadata.
+      for (const key of Object.keys(state)) {
+        state[key] = key === 'contract' && scope.child ? current.childContract : current[key];
+      }
+      return result;
+    }, { agentId: scope.agentId });
+  });
+}
+
+module.exports = { ScopedStateUnavailableError, resolve, read, update, effectiveChildContract };
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -3530,268 +3127,490 @@ function analyzeShellInput(toolInput) {
 module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
 
 },
-"src/adapters/codex-tool-classifier.cjs": function(module, exports, __require) {
+"src/state-schema.cjs": function(module, exports, __require) {
 'use strict';
 
-const nodePath = require('node:path');
-const { analyzeShell, analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
-const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
-const { detectHashIntent } = __require("src/hash-intent.cjs");
+const {
+  defaultContract, normalizeContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES
+} = __require("src/contracts.cjs");
+const { isLiveApproval } = __require("src/approval-record.cjs");
 
-const WRITE_NAME = /(?:^|__|_)(?:add|append|apply|archive|close|commit|copy|create|delete|deploy|edit|install|merge|move|patch|post|publish|push|remove|rename|send|set|submit|update|upload|write)(?:$|__|_)/i;
-const READ_NAME = /(?:^|__|_)(?:cat|check|diff|fetch|find|get|inspect|list|load|open|read|review|search|show|status|view)(?:$|__|_)/i;
-const CONTROL_TOOLS = new Set(['send_input', 'update_plan', 'request_user_input', 'request_user_input_async', 'wait', 'wait_agent', 'interrupt_agent', 'close_agent']);
-// Match the host's known flattened namespaces exactly; do not strip arbitrary
-// prefixes from MCP or third-party tool names.
-const CODEX_TOOL_NAMES = new Map([
-  ...['send_input', 'resume_agent', 'wait_agent', 'close_agent']
-    .map(name => [`multi_agent_v1${name}`, name]),
-  ...['spawn_agent', 'followup_task', 'send_message', 'list_agents', 'wait_agent', 'interrupt_agent']
-    .map(name => [`collaboration${name}`, name])
-]);
+const CURRENT_SCHEMA_VERSION = 4;
 
-function inputText(toolInput) {
-  if (typeof toolInput === 'string') return toolInput;
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  return String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '');
+function freshState() {
+  return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    contract: defaultContract(),
+    delegation: {
+      reservations: {},
+      agentIdsSeen: [],
+      stoppedAgentIds: [],
+      unresolved: {},
+      acceptedActions: {}
+    },
+    actionApproval: null,
+    expiredApprovalEventId: null,
+    directiveWarning: null,
+    directiveError: null,
+    lastPromptContext: null
+  };
 }
 
-function normalizePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
-  if (cwd && nodePath.isAbsolute(normalized)) {
-    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
-  }
-  return normalized.replace(/^\.\//, '');
+function recoveryState(error = { code: 'STATE_DAMAGED', message: 'The saved control state cannot be read. Read-only recovery is active; restore the state from a known-good backup or start a new host session. The damaged file has been preserved.' }) {
+  const state = freshState();
+  state.contract = { ...state.contract, mode: 'review', level: 'guard', source: 'recovery' };
+  state.storageError = error;
+  state.delegation.unresolved['state:damaged'] = 'state_unavailable';
+  return state;
 }
 
-function extractAffectedPaths(toolName, toolInput, cwd) {
-  const name = String(toolName || '');
-  if (name === 'Edit' || name === 'Write') {
-    const filePath = normalizePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
-    return filePath ? [filePath] : [];
-  }
-  if (name !== 'apply_patch') return [];
-
-  const paths = [];
-  for (const line of inputText(toolInput).split(/\r?\n/)) {
-    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
-      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
-    if (match) paths.push(normalizePath(match[1], cwd));
-  }
-  return [...new Set(paths.filter(Boolean))];
+function safeCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-function detectDependencyIntent(toolName, toolInput) {
-  const name = String(toolName || '');
-  const text = inputText(toolInput);
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return analyzeShell(text).dependencyIntent;
-  }
-  if (name === 'apply_patch') return patchDependencyIntent(text);
-  return false;
-}
-
-function canonicalCodexToolName(toolName) {
-  const name = String(toolName || '');
-  return CODEX_TOOL_NAMES.get(name) || name;
-}
-
-function classifyCodexTool(toolName, toolInput) {
-  const name = canonicalCodexToolName(toolName);
-  if (name === 'apply_patch' || name === 'Edit' || name === 'Write') return 'write';
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return classifyShell(toolInput && toolInput.command);
-  }
-  if (name === 'Agent' || name === 'spawn_agent') return 'delegate';
-  if (name === 'mcp__codex_app__wait_threads') return 'read';
-  if (CONTROL_TOOLS.has(name)) return 'control';
-  if (WRITE_NAME.test(name)) return 'write';
-  if (READ_NAME.test(name)) return 'read';
-  return 'unknown';
-}
-
-function analyzeCodexTool(toolName, toolInput, cwd) {
-  const name = canonicalCodexToolName(toolName);
-  let analysis;
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    analysis = analyzeShellInput(toolInput);
-  } else {
-    analysis = {
-      mutability: classifyCodexTool(name, toolInput),
-      hashIntent: detectHashIntent(name, toolInput),
-      dependencyIntent: detectDependencyIntent(name, toolInput)
-    };
-  }
-  return { ...analysis, affectedPaths: extractAffectedPaths(name, toolInput, cwd) };
-}
-
-module.exports = { analyzeCodexTool, analyzeShell, canonicalCodexToolName, classifyCodexTool, classifyShell, detectDependencyIntent, detectHashIntent, extractAffectedPaths };
-
-},
-"src/hash-intent.cjs": function(module, exports, __require) {
-'use strict';
-
-const { analyzeShell } = __require("src/shell-analysis.cjs");
-
-const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
-const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
-
-function containsHashApi(text) {
-  return HASH_API.test(String(text || ''));
-}
-
-function fileHashIntent(filePath, content) {
-  return CODE_PATH.test(String(filePath || '')) && containsHashApi(content);
-}
-
-function patchHashIntent(patch) {
-  const added = String(patch || '').split(/\r?\n/)
-    .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
-  return containsHashApi(added);
-}
-
-// Preserve the original tool-input API for callers using these common shapes.
-// Native adapters can pass file content or patches directly to the helpers.
-function detectHashIntent(toolName, toolInput) {
-  const name = String(toolName || '');
-  const text = typeof toolInput === 'string' ? toolInput
-    : toolInput && typeof toolInput === 'object'
-      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '')
-      : '';
-  if (!text) return false;
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return analyzeShell(text).hashIntent;
-  }
-  if (name === 'apply_patch') return patchHashIntent(text);
-  if (name === 'Edit' || name === 'Write') {
-    return fileHashIntent(toolInput && (toolInput.file_path || toolInput.path), text);
-  }
-  return false;
-}
-
-module.exports = { containsHashApi, fileHashIntent, patchHashIntent, detectHashIntent };
-
-},
-"src/adapters/lifecycle-fields.cjs": function(module, exports, __require) {
-'use strict';
-
-const ASYNC_FIELDS = [
-  'async_launched',
-  'asyncLaunched',
-  'run_in_background',
-  'runInBackground',
-  'background'
-];
-
-function readAsyncLaunched(...sources) {
-  for (const source of sources) {
-    if (!source || typeof source !== 'object') continue;
-    for (const field of ASYNC_FIELDS) {
-      if (typeof source[field] === 'boolean') return source[field];
+function normalizeDelegation(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const reservations = {};
+  if (source.reservations && typeof source.reservations === 'object') {
+    for (const [reservationId, reservation] of Object.entries(source.reservations)) {
+      if (!reservation || typeof reservation !== 'object') continue;
+      reservations[reservationId] = {
+        reportedAliases: Array.isArray(reservation.reportedAliases) ? reservation.reportedAliases.filter(value => typeof value === 'string' && value) : [],
+        completionScope: reservation.completionScope === 'call' ? 'call' : 'children',
+        observedRunning: reservation.observedRunning === true || reservation.asyncLaunched === true,
+        notStartedAmbiguous: reservation.notStartedAmbiguous === true,
+        resultUnknown: reservation.resultUnknown === true,
+        actionId: typeof reservation.actionId === 'string' ? reservation.actionId : '',
+        asyncLaunched: typeof reservation.asyncLaunched === 'boolean' ? reservation.asyncLaunched : null,
+        pendingCount: safeCount(reservation.pendingCount),
+        agentIds: Array.isArray(reservation.agentIds)
+          ? [...new Set(reservation.agentIds.filter((agentId) => typeof agentId === 'string' && agentId))]
+          : []
+      };
     }
   }
-  return null;
+  let acceptedActions = source.acceptedActions && typeof source.acceptedActions === 'object'
+    ? Object.fromEntries(Object.entries(source.acceptedActions)
+      .filter(([actionId, count]) => typeof actionId === 'string' && actionId
+        && Number.isSafeInteger(count) && count >= 0))
+    : {};
+  for (const reservation of Object.values(reservations)) {
+    if (!reservation.actionId || Object.prototype.hasOwnProperty.call(acceptedActions, reservation.actionId)) continue;
+    acceptedActions = { ...acceptedActions,
+      [reservation.actionId]: reservation.pendingCount + reservation.agentIds.length };
+  }
+  return {
+    reservations,
+    agentIdsSeen: Array.isArray(source.agentIdsSeen)
+      ? [...new Set(source.agentIdsSeen.filter((agentId) => typeof agentId === 'string' && agentId))]
+      : [],
+    stoppedAgentIds: Array.isArray(source.stoppedAgentIds)
+      ? [...new Set(source.stoppedAgentIds.filter((agentId) => typeof agentId === 'string' && agentId))]
+      : [],
+    acceptedActions,
+    agentAliases: Object.fromEntries(Object.entries(source.agentAliases || {}).filter(([alias, id]) => alias && typeof id === 'string' && id)),
+    unresolved: Object.fromEntries(Object.entries(source.unresolved || {}).filter(([key, reason]) => key && typeof reason === 'string' && reason))
+  };
 }
 
-function optionalIdentifier(...values) {
-  return values.find((value) => typeof value === 'string' && value.trim()) || null;
+function normalizeState(parsed, facts) {
+  const source = parsed && typeof parsed === 'object' ? parsed : {};
+  const legacyContract = source.contract && typeof source.contract === 'object' ? source.contract : {};
+  const contract = normalizeContract(legacyContract);
+  delete contract.directiveWarning;
+  delete contract.directiveError;
+  const delegation = normalizeDelegation(source.delegation);
+  if (source.delegationLifecycleUnproven === true) delegation.unresolved['legacy:unproven'] = 'legacy_history_unverified';
+  // Older versions could erase running work or omit it from the ledger. Even
+  // an empty persisted ledger cannot establish a clean execution history.
+  if (source.schemaVersion === undefined || source.schemaVersion < CURRENT_SCHEMA_VERSION) {
+    delegation.unresolved['legacy:history'] = 'legacy_history_unverified';
+  }
+  const directiveWarning = source.directiveWarning && typeof source.directiveWarning === 'object'
+    && source.directiveWarning.code !== 'DEPRECATED_AGENT_DIRECTIVE'
+    ? source.directiveWarning
+    : null;
+  const directiveError = source.directiveError && typeof source.directiveError === 'object'
+    && source.directiveError.code !== 'LEGACY_AGENT_DIRECTIVE'
+    ? source.directiveError
+    : null;
+  const hasCurrentContract = Object.prototype.hasOwnProperty.call(legacyContract, 'agentBudget')
+    && !Object.prototype.hasOwnProperty.call(legacyContract, 'totalAgentBudget')
+    && !Object.prototype.hasOwnProperty.call(legacyContract, 'concurrentAgentBudget')
+    && !Object.prototype.hasOwnProperty.call(legacyContract, 'agentsUsed');
+  const hasCurrentDelegation = source.delegation
+    && typeof source.delegation === 'object'
+    && Object.prototype.hasOwnProperty.call(source.delegation, 'reservations')
+    && Object.prototype.hasOwnProperty.call(source.delegation, 'agentIdsSeen')
+    && Object.prototype.hasOwnProperty.call(source.delegation, 'stoppedAgentIds')
+    && Object.prototype.hasOwnProperty.call(source.delegation, 'acceptedActions')
+    && !Object.prototype.hasOwnProperty.call(source.delegation, 'totalAgentsUsed');
+  const migrated = source.schemaVersion !== CURRENT_SCHEMA_VERSION
+    || !hasCurrentContract
+    || !hasCurrentDelegation
+    || directiveWarning === null && source.directiveWarning !== null
+    || directiveError === null && source.directiveError !== null;
+  const live = isLiveApproval(source.actionApproval, facts);
+  return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    contract,
+    delegation,
+    actionApproval: live ? source.actionApproval : null,
+    expiredApprovalEventId: !live
+      && /^evt_[0-9a-f-]{36}$/.test(source.actionApproval?.eventId || '') ? source.actionApproval.eventId
+      : /^evt_[0-9a-f-]{36}$/.test(source.expiredApprovalEventId || '') ? source.expiredApprovalEventId : null,
+    directiveWarning,
+    directiveError,
+    lastPromptContext: migrated ? null : source.lastPromptContext ?? null
+  };
 }
 
-module.exports = { optionalIdentifier, readAsyncLaunched };
+function validStoredContract(contract, schemaVersion) {
+  const checks = {
+    mode: value => value === 'unconfirmed' || MODES.has(value),
+    level: value => LEVELS.has(value),
+    agentBudget: value => Number.isSafeInteger(value) && value >= 0,
+    hashPolicy: value => HASH_POLICIES.has(value),
+    dependencyPolicy: value => SCOPE_POLICIES.has(value),
+    allowedPaths: value => value === null || Array.isArray(value) && value.every(item => typeof item === 'string')
+  };
+  return Object.entries(checks).every(([key, check]) =>
+    !Object.hasOwn(contract, key) && schemaVersion !== CURRENT_SCHEMA_VERSION || check(contract[key]));
+}
+
+function validStoredDelegation(value) {
+  const record = item => item !== null && typeof item === 'object' && !Array.isArray(item);
+  const string = item => typeof item === 'string' && item.length > 0;
+  const count = item => Number.isSafeInteger(item) && item >= 0;
+  const strings = items => Array.isArray(items) && items.every(string) && new Set(items).size === items.length;
+  const entries = (item, check) => record(item) && Object.entries(item).every(([key, entry]) => string(key) && check(entry));
+  if (!record(value) || !record(value.reservations) || !strings(value.agentIdsSeen)
+      || !strings(value.stoppedAgentIds) || !entries(value.acceptedActions, count)
+      || !entries(value.unresolved, string)
+      || value.agentAliases !== undefined && !entries(value.agentAliases, string)) return false;
+  return Object.entries(value.reservations).every(([id, reservation]) => string(id) && record(reservation)
+    && string(reservation.actionId) && count(reservation.pendingCount) && strings(reservation.agentIds)
+    && Object.hasOwn(value.acceptedActions, reservation.actionId)
+    && reservation.pendingCount + reservation.agentIds.length <= value.acceptedActions[reservation.actionId]
+    && (reservation.reportedAliases === undefined || strings(reservation.reportedAliases))
+    && (reservation.completionScope === undefined || ['call', 'children'].includes(reservation.completionScope))
+    && (reservation.asyncLaunched == null || typeof reservation.asyncLaunched === 'boolean')
+    && ['observedRunning', 'notStartedAmbiguous', 'resultUnknown'].every(key => reservation[key] === undefined || typeof reservation[key] === 'boolean'));
+}
+
+function decodeState(parsed, facts = {}) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || parsed.schemaVersion !== undefined && (!Number.isSafeInteger(parsed.schemaVersion)
+        || parsed.schemaVersion < 1 || parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
+      || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
+      || !validStoredContract(parsed.contract, parsed.schemaVersion)
+      || parsed.schemaVersion === CURRENT_SCHEMA_VERSION && !validStoredDelegation(parsed.delegation)) {
+    throw new SyntaxError('Invalid control state structure');
+  }
+  return normalizeState(parsed, facts);
+}
+
+module.exports = { decodeState, freshState, recoveryState };
+
+},
+"src/state.cjs": function(module, exports, __require) {
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { decodeState, freshState, recoveryState } = __require("src/state-schema.cjs");
+
+const LOCK_STALE_MS = 10000;
+
+function dataRoot(override) {
+  return override || process.env.PLUGIN_DATA || process.env.CLAUDE_PLUGIN_DATA || path.join(os.tmpdir(), 'stop-that-shit-dev');
+}
+
+function sessionKey(sessionId) {
+  return crypto.createHash('sha256').update(String(sessionId || 'unknown')).digest('hex').slice(0, 24);
+}
+
+function statePath(sessionId, override, scope = {}) {
+  const agentKey = scope.agentId ? sessionKey(scope.agentId) : scope.agentKey;
+  if (agentKey) {
+    return path.join(dataRoot(override), 'sessions', 'children',
+      sessionKey(sessionId), `${agentKey}.json`);
+  }
+  return path.join(dataRoot(override), 'sessions', `${sessionKey(sessionId)}.json`);
+}
+
+function approvalTempRoot() {
+  // A record from an unverified temporary root is no longer a live permit.
+  // The runner separately verifies file identity and contents at claim time.
+  try { return fs.realpathSync(os.tmpdir()); }
+  catch { return null; }
+}
+
+function readApprovalFacts(record, now = Date.now()) {
+  return { now, tempRoot: record?.status === 'issued' ? approvalTempRoot() : null };
+}
+
+function readState(sessionId, override, scope = {}) {
+  const file = statePath(sessionId, override, scope);
+  // Ordinary tool checks do not acquire the session lock. They must still
+  // see a failed legacy lock migration instead of trusting stale authority.
+  try {
+    const lock = `${file}.lock`;
+    const stat = fs.statSync(lock, { throwIfNoEntry: false });
+    if (stat?.isFile() && Date.now() - stat.mtimeMs > LOCK_STALE_MS) legacyLockOwner(lock);
+  } catch (error) {
+    if (error.code === 'STS_LOCK_DAMAGED') return recoveryState({ code: error.code, message: error.message });
+    // A completed migration may remove the old file or replace it with a directory.
+    if (!['ENOENT', 'EISDIR'].includes(error.code)) throw error;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // Reads may run without the session lock. Normalize in memory only;
+    // the next locked mutation persists the current schema and latest ledger.
+    return decodeState(parsed, readApprovalFacts(parsed?.actionApproval));
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return freshState();
+    if (error && error.name === 'SyntaxError') {
+      return recoveryState();
+    }
+    throw error;
+  }
+}
+
+function writeState(sessionId, state, override, scope = {}) {
+  const file = statePath(sessionId, override, scope);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+  // Do not replace an atomic rename with a partial overwrite on Windows.
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    // Concurrent readers can briefly prevent replacement on Windows. Keep the
+    // same atomic rename and session lock; never fall back to partial overwrite.
+    const started = Date.now();
+    while (true) {
+      try { fs.renameSync(temporary, file); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || error.code !== 'EPERM' || Date.now() - started >= 100) throw error;
+        sleepSync(10);
+      }
+    }
+  } catch (error) {
+    // A busy temporary file must not hide the actual write or rename failure.
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
+  }
+}
+
+function lockPath(sessionId, override, scope = {}) {
+  return `${statePath(sessionId, override, scope)}.lock`;
+}
+
+function sleepSync(milliseconds) {
+  const shared = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(shared, 0, 0, milliseconds);
+}
+
+function ownerHasExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
+}
+
+function legacyLockOwner(file) {
+  const match = /^(\d+):/.exec(fs.readFileSync(file, 'utf8'));
+  const pid = match && Number(match[1]);
+  if (Number.isSafeInteger(pid) && pid > 0) return pid;
+  const error = new Error(`The legacy session lock "${path.basename(file)}" has no valid owner. `
+    + 'Read-only recovery is active; the lock and saved state are preserved. '
+    + 'Start a new host session and submit a new contract, or stop every host process using this data directory '
+    + 'before moving only this lock file aside. Keep the saved state and delegation records. '
+    + 'See INSTALL.md#recover-a-damaged-legacy-session-lock.');
+  error.name = 'STS_LOCK_DAMAGED';
+  error.code = 'STS_LOCK_DAMAGED';
+  throw error;
+}
+
+function removeEmptyLock(directory) {
+  // Remove only an empty container. A contender may already have published
+  // its own nonempty lock directory at this path.
+  try { fs.rmdirSync(directory); }
+  catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  }
+}
+
+function removeLockOwner(directory, owner) {
+  try { fs.unlinkSync(path.join(directory, owner)); }
+  catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return;
+    throw error;
+  }
+  removeEmptyLock(directory);
+}
+
+function reclaimSessionLock(file, staleMs) {
+  try {
+    const stat = fs.statSync(file);
+    if (Date.now() - stat.mtimeMs <= staleMs) return;
+    if (stat.isDirectory()) {
+      const owners = fs.readdirSync(file);
+      if (owners.length === 0) {
+        removeEmptyLock(file);
+      } else {
+        // Interrupted contenders can leave more than one marker. Reclaim each
+        // confirmed exited owner by its unique name, retaining live owners.
+        for (const owner of owners) {
+          const match = /^(\d+)-[a-f0-9-]{36}$/.exec(owner);
+          if (match && ownerHasExited(Number(match[1]))) removeLockOwner(file, owner);
+        }
+      }
+    } else {
+      // Previous releases used a file containing "pid:uuid timestamp".
+      // A replacement directory cannot be removed by unlinkSync.
+      if (ownerHasExited(legacyLockOwner(file))) fs.unlinkSync(file);
+    }
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return;
+    if (error.code === 'EPERM' && fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) return;
+    throw error;
+  }
+}
+
+function acquireSessionLock(sessionId, override, options = {}, scope = {}) {
+  const file = lockPath(sessionId, override, scope);
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 1500;
+  const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : LOCK_STALE_MS;
+  const started = Date.now();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const owner = `${process.pid}-${crypto.randomUUID()}`;
+  while (true) {
+    let created = false;
+    try { fs.mkdirSync(file, { mode: 0o700 }); created = true; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    if (created) {
+      let markerError;
+      try {
+        fs.writeFileSync(path.join(file, owner), '', { flag: 'wx', mode: 0o600 });
+        // If this process paused after mkdir, recovery may have replaced the
+        // empty directory. Only the sole marker owner may enter. Winners keep
+        // their marker until release, so a delayed initializer cannot also win.
+        const owners = fs.readdirSync(file);
+        if (owners.length === 1 && owners[0] === owner) return () => removeLockOwner(file, owner);
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) markerError = error;
+      }
+      try {
+        removeLockOwner(file, owner);
+        removeEmptyLock(file);
+      } catch (error) {
+        if (!markerError) throw error;
+      }
+      if (markerError) throw markerError;
+    }
+    reclaimSessionLock(file, staleMs);
+    if (Date.now() - started >= timeoutMs) {
+      const timeout = new Error(`Timed out waiting for Stop That Shit session lock: ${sessionKey(sessionId)}`);
+      timeout.code = 'STS_LOCK_TIMEOUT';
+      throw timeout;
+    }
+    sleepSync(10);
+  }
+}
+
+function withSessionLock(sessionId, override, fn, options, scope = {}) {
+  return whileLocked(acquireSessionLock(sessionId, override, options, scope), fn);
+}
+
+function whileLocked(release, fn) {
+  try {
+    return fn();
+  } finally {
+    // Cleanup cannot undo a completed critical section. Preserve its result
+    // (or its original error); a leftover owner still blocks future writers.
+    try { release(); } catch {}
+  }
+}
+
+function systemTempRoot() {
+  const root = fs.realpathSync(os.tmpdir());
+  if (!fs.statSync(root).isDirectory()) throw new Error('One-time handoff temp root is unavailable');
+  return root;
+}
+
+// All hook writes and runner claims share this lock. Its identity must match
+// older runners, even when parts of the private data path do not exist yet.
+function withCoordinationLock(sessionId, dataDir, callback) {
+  const root = systemTempRoot();
+  const requestedRoot = path.resolve(dataRoot(dataDir));
+  let existing = requestedRoot;
+  const missing = [];
+  let realRoot;
+  while (!realRoot) {
+    try { realRoot = fs.realpathSync(existing); }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) throw error;
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+  const canonicalDataRoot = path.resolve(realRoot, ...missing);
+  const scope = crypto.createHash('sha256').update(`${canonicalDataRoot}\0${String(sessionId)}`).digest('hex');
+  return withSessionLock(`dependency-${scope}`, path.join(root, 'stop-that-shit-coordination'), callback);
+}
+
+function updateSession(sessionId, override, update, scope = {}) {
+  let release;
+  try {
+    release = acquireSessionLock(sessionId, override, {}, scope);
+  } catch (error) {
+    if (error.code !== 'STS_LOCK_DAMAGED') throw error;
+    return update(recoveryState({ code: error.code, message: error.message }));
+  }
+  return whileLocked(release, () => {
+    const state = readState(sessionId, override, scope);
+    const damaged = Boolean(state.storageError);
+    const result = update(state);
+    if (!damaged) writeState(sessionId, state, override, scope);
+    return result;
+  });
+}
+
+function childStatePath(sessionId, agentId, override) {
+  return statePath(sessionId, override, { agentId });
+}
+
+function removeChildState(sessionId, agentId, override) {
+  for (const file of [childStatePath(sessionId, agentId, override), `${childStatePath(sessionId, agentId, override)}.lock`]) {
+    try { fs.rmSync(file, { recursive: true, force: true }); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
+module.exports = {
+  updateSession,
+  acquireSessionLock,
+  approvalTempRoot,
+  childStatePath,
+  dataRoot,
+  freshState,
+  recoveryState,
+  readApprovalFacts,
+  readState,
+  removeChildState,
+  sessionKey,
+  statePath,
+  systemTempRoot,
+  withCoordinationLock,
+  withSessionLock,
+  writeState
+};
 
 }
 };
-__modules["package.json"] = function(module) { module.exports = {
-  "name": "stop-that-shit",
-  "version": "0.2.6",
-  "private": true,
-  "description": "Keep agent work bounded and reduce defensive wording in Codex, Claude Code, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi",
-  "keywords": [
-    "pi-package"
-  ],
-  "license": "MIT",
-  "main": "./opencode/stop-that-shit.mjs",
-  "bin": {
-    "sts": "./scripts/sts.cjs"
-  },
-  "exports": {
-    ".": "./opencode/stop-that-shit.mjs",
-    "./server": "./opencode/stop-that-shit.mjs"
-  },
-  "files": [
-    "server.mjs",
-    "opencode/",
-    "pi/",
-    "omp/",
-    "src/",
-    "hooks/",
-    ".hermes-plugin/",
-    "skills/",
-    "scripts/sts.cjs",
-    "scripts/case-bundle-lib.cjs",
-    "scripts/generated/case-bundle-v1-validator.cjs",
-    "INSTALL.md",
-    "LICENSE",
-    "PRIVACY.md",
-    "README.md",
-    "README_CN.md",
-    "README_EN.md",
-    "README_KO.md"
-  ],
-  "pi": {
-    "extensions": [
-      "./pi/stop-that-shit.ts"
-    ],
-    "skills": [
-      "./skills/stop-that-shit",
-      "./skills/stss"
-    ]
-  },
-  "scripts": {
-    "schema:build": "node scripts/build-case-bundle-validator.cjs",
-    "schema:check": "node scripts/build-case-bundle-validator.cjs --check",
-    "pretest": "npm run schema:check",
-    "hermes:build": "node scripts/build-hermes-plugin.cjs",
-    "hermes:check": "node scripts/build-hermes-plugin.cjs --check",
-    "test": "node scripts/test.cjs",
-    "check": "npm run content:check && npm test && npm run eval && npm run release:check",
-    "sts": "node scripts/sts.cjs",
-    "eval": "node scripts/evaluate-cases.cjs",
-    "eval:selftest": "node --test test/case-bundle.test.cjs test/paired-eval.test.cjs",
-    "eval:paired": "node scripts/run-paired-eval.cjs",
-    "eval:routing": "node scripts/run-paired-eval.cjs --routing --runs 1",
-    "eval:host-smoke": "node scripts/run-paired-eval.cjs --host-smoke --runs 1",
-    "release:check": "npm run schema:check && npm run codex:check && node scripts/release-check.cjs",
-    "release:build": "node scripts/build-release.cjs",
-    "dsh:build": "node scripts/build-dsh-bundle.cjs",
-    "test:omp": "node --test test/omp-adapter.test.cjs test/omp-extension.test.cjs test/omp-package.test.cjs",
-    "test:hosts": "node scripts/test-hosts.cjs",
-    "codex:build": "node scripts/build-codex-plugin.cjs",
-    "codex:check": "node scripts/build-codex-plugin.cjs --check",
-    "content:check": "node scripts/project-content.cjs",
-    "content:build": "node scripts/project-content.cjs --write"
-  },
-  "engines": {
-    "node": ">=18",
-    "opencode": ">=1.18.18 <2 || >=2.0.18 <3"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
-  },
-  "peerDependenciesMeta": {
-    "@earendil-works/pi-coding-agent": {
-      "optional": true
-    }
-  },
-  "devDependencies": {
-    "acorn": "8.19.0",
-    "ajv": "^8.20.0"
-  },
-  "dependencies": {
-    "@opencode/schema": "2.4.4",
-    "effect": "4.0.0-rc.112"
-  }
-}; };
 const __cache = new Map();
 function __require(id) {
   if (__cache.has(id)) return __cache.get(id).exports;

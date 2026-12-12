@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const packageJson = require('../package.json');
+const pluginVersion = require('../package.json').version;
 const { PROTOCOL_VERSION, isShellAnalysisReason } = require('./control-protocol.cjs');
 const { controlState, defaultContract } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
@@ -56,7 +56,7 @@ function recordDecision(facts, options = {}) {
     occurredAt: (options.now ? options.now() : new Date()).toISOString(),
     sessionKey: sessionKey(facts.sessionId),
     policyRevision: {
-      pluginVersion: packageJson.version,
+      pluginVersion,
       controlVersion: PROTOCOL_VERSION
     },
     controlState: state,

@@ -737,12 +737,10 @@ test('paired eval compares the entire installed plugin by path and byte', (t) =>
 function marketplaceCheckout(t) {
   const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-marketplace-'));
   t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
-  for (const entry of [
+  require('./fixtures/plugin-build.cjs').copyBuildInputs(checkout, 'build-codex-plugin.cjs', [
     '.agents/plugins', '.codex-plugin', 'assets', 'codex-plugin', 'hooks',
-    'LICENSE', 'package.json', 'scripts/build-codex-plugin.cjs', 'skills', 'src'
-  ]) {
-    fs.cpSync(path.join(__dirname, '..', entry), path.join(checkout, entry), { recursive: true });
-  }
+    'LICENSE', 'package.json', 'skills', 'src'
+  ]);
   return checkout;
 }
 
