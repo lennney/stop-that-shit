@@ -386,6 +386,12 @@ Hermes on_session_end -> session.end
 top-level turn id) to `turnId`. A context result is rendered as
 `{"context":"..."}`.
 
+Only a CLI user turn with its own session and native `turn_id` supplies
+`userMessageId` for task switching and history. A delegated or synthetic
+prompt cannot supply it. The Python bridge exchanges UTF-8 with Node,
+including on Windows. A refused switch returns the existing permissions as
+context and leaves the earlier tool policy in force.
+
 `pre_tool_call` maps the top-level `tool_name`, `tool_input`, `session_id`, and
 `cwd` to `action.before`. A denied action is rendered as
 `{"action":"block","message":"..."}`. Unknown events, empty payloads, and
@@ -476,6 +482,12 @@ user authority. Pi can receive queued input while an Agent turn is streaming;
 contract changes in that state are handled without changing the active
 contract and must be submitted again after Pi is idle.
 
+For task switching and history, Pi requires an idle TUI input from
+`interactive` or an idle RPC input from `rpc`. The registered handler
+recognizes the native input object before Skill expansion. The example
+subagent runs in JSON mode and cannot use this route. Pending history
+answers reach `before_agent_start` in order and are consumed on delivery.
+
 Invalid directives return `action: handled` from `input`, so that input does
 not start a model turn. A visible custom message reports the error in UI and
 headless sessions without triggering a turn. If delivery fails, the adapter
@@ -527,6 +539,18 @@ The adapter does not parse `before_agent_start.prompt` to infer authority.
 Extension input, child prompts,
 and launch flags on known children cannot grant a new root contract.
 
+Task switching and history use idle root TUI input or the native `/sts`
+command on TUI and RPC. The launch flag supplies no user message identity.
+OMP delivers a command reply as a custom message. For RPC, wait for the
+matching `prompt_result` before inspecting the messages from that command.
+
+Pi and OMP create a new input event for each submission. OMP also creates a
+fresh command context for each `/sts` dispatch. The adapters assign one
+identity per such object. Repeated callbacks with the same object reuse
+the receipt. Restoring saved messages does not dispatch those inputs.
+Submitting identical text again creates a new request. RPC request IDs
+correlate responses and do not reach these handlers as durable message IDs.
+
 The native `task` tool reserves one slot for a single task or `tasks.length`
 for a batch. A synchronous joined result or `completed`/`failed` lifecycle
 event releases confirmed capacity. Aborted or unknown work keeps its capacity.
@@ -539,7 +563,7 @@ the file; the adapter passes recovery facts through the shared controller.
 Recovery checks and returned denials retain audit events and event IDs. The
 controller does not persist a replacement contract for the damaged link.
 
-Tool classification reuses Pi and shared shell/manifest analysis. It also
+Tool classification uses shared file, shell and manifest analysis. It also
 handles OMP edit transports, rename destinations, `glob`, `web_search`,
 `ask`, `todo`, `yield`, and documented hub operations. Dependency checks use
 both source and destination manifest types for apply-patch moves, structured

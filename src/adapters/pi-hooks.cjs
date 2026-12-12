@@ -26,6 +26,7 @@ function toPromptEvent(input, context = {}) {
     kind: 'prompt.submit',
     sessionId: String(context.sessionId || ''),
     prompt: normalizeSkillPrompt(input && input.text),
+    ...(context.userMessageId ? { userMessageId: context.userMessageId } : {}),
     host: hostMetadata(context)
   };
 }

@@ -28,7 +28,7 @@ def _invoke(envelope: dict[str, Any]) -> dict[str, Any] | None:
         completed = subprocess.run(
             ["node", str(_RUNTIME)],
             input=json.dumps(envelope) + "\n",
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             timeout=_TIMEOUT_SECONDS,
             cwd=str(_PLUGIN_ROOT),
@@ -51,6 +51,11 @@ def _prompt(**kwargs: Any) -> dict[str, Any] | None:
         "extra": {
             "user_message": kwargs.get("user_message", ""),
             "turn_id": kwargs.get("turn_id"),
+            "platform": kwargs.get("platform"),
+            "is_subagent": any(kwargs.get(key) for key in (
+                "parent_session_id", "parent_turn_id", "parent_subagent_id", "subagent_id", "is_subagent"
+            )),
+            "synthetic": bool(kwargs.get("synthetic") or kwargs.get("is_synthetic")),
             "model": kwargs.get("model"),
         },
     })
