@@ -21,8 +21,9 @@
   Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)<br>
 <!-- sts:stable-summary:end -->
   <a href="#the-shit-philosophy">SHIT philosophy</a> ·
-  <a href="#before--after">See an example</a> ·
   <a href="#quick-install">Install</a> ·
+  <a href="#use-it">Use it</a> ·
+  <a href="#before--after">See an example</a> ·
   <a href="cases/README.md">Cases</a> ·
   <a href="README.md">中文</a> ·
   <a href="README_KO.md">한국어</a>
@@ -30,116 +31,127 @@
 
 ---
 
-You ask your agent to export a file. It adds a SHA-256 checksum nobody reads.
-"Just in case."
+You ask Claude Code or Codex for a small fix.
 
-You ask for a review; it finds a bug and starts editing. One fix becomes a plan
-to refactor neighboring modules. The checks have answered the question, but it
-wants another agent to "make sure one last time."
+"When I go offline, the chat history spinner never stops. Can you handle that?"
 
-Every step has a careful explanation. The result is still missing, the tokens
-keep going, and you're left keeping the agent on task.
+Your agent adds a fallback.
 
-**Still no result. Now I'm supervising the agent.**
+```js
+const chats = await loadChats().catch(() => []);
+```
 
-I tried adding rules to `AGENTS.md`: "do not edit," "do not overengineer,"
-"ask before doing extra work." Every frustration became another rule.
-Eventually, `AGENTS.md` was overengineered too.
+"Network errors handled. All tests pass."
 
-**Stop That Shit.** Finish the work the task needs. Stop piling on work it doesn't.
+You unplug the network cable. Sure enough, the spinner stops.
 
-## The SHIT philosophy
+**"You don't have any chats yet."**
 
-We call these behaviors SHIT:
+![With the same network failure, the first sidebar says there are no chats. The second reports a loading error and offers a retry.](assets/readme/history.en.svg)
 
-- **S — Scope creep.** A fix expands into an unrelated refactor. Complete the
-  callers, data migrations, and tests that the request requires. Stop additions
-  with no current purpose.
-- **H — Hashing & hypothetical hardening.** An unread checksum or a compatibility
-  layer for an imagined future. Protection must detect a problem and lead to
-  rejection, recovery, or diagnosis. Keep effective defenses, omit unused ones,
-  and repair those that swallow failures, report false success, or duplicate side effects.
-- **I — Intent violation.** You said read-only review; the files changed anyway.
-  Review means reporting findings; editing needs change authority. Respect the user's boundary.
-- **T — Task thrashing.** The reading, testing, and reviewing restart with no
-  change or new question. Reuse evidence that answers the current question.
-  Add relevant checks when code or acceptance conditions change. Finish once the work
-  is done and sufficiently verified.
+**I went offline. When did I become a new user?**
 
-**Meet the task's responsibilities in full, and let real needs drive complexity.**
-If that requires more files, a migration, or cross-component tests, complete them.
+You open the shiny new test. "Returns an empty array when the request fails."
+
+Great. The bug has its own regression test now.
+
+I tried adding rules to `AGENTS.md`. "Don't swallow errors." "Don't invent
+fallbacks." "Don't put the bug in the expected result to make the test pass."
+Every frustration became another rule. Eventually, `AGENTS.md` was
+overengineered too.
+
+**Stop That Shit.**
 
 ## Before / after
 
-The next step reads only `report.csv`. No release check or other step uses a
-digest, yet the export includes one:
+**"We checked and found nothing" and "we couldn't check" are two different answers.**
+
+Say `loadChats()` returns an array on success and throws on failure.
+That `catch` turns a network failure into `[]`. As far as the sidebar can
+tell, you've never had a conversation.
+
+Applying STS here means writing a few more lines.
+
+```js
+async function refreshHistory() {
+  let chats;
+  try {
+    chats = await loadChats();
+  } catch (error) {
+    return showLoadError(error, refreshHistory);
+  }
+  return chats.length ? showChats(chats) : showEmptyHistory();
+}
+```
+
+Here, `showLoadError` stops the spinner, shows the error and wires the retry
+button to `refreshHistory`. If your app already handles failed requests,
+use that path.
+
+Check what the user sees. A new account gets an empty history. An existing
+user who goes offline gets a load error. Reconnect, hit Retry, and the old
+conversations come back.
+
+**What is all that defensive code actually protecting?**
+
+- **The API shipped this morning. Where did all these legacy formats come from?**
+  The contract says `items`. The code says `items ?? list ?? rows ?? []`.
+  Check what older versions actually return. Support real consumers and
+  migrations. Leave out formats nobody ever shipped.
+- **Why do I need a higher balance to edit an order note?**
+  The order is paid. Changing a note moves no money. Check the balance
+  where a charge actually happens.
+- **I hit Send once. Why did the group get three copies?**
+  A timeout doesn't tell you whether the message arrived. Check delivery
+  before retrying or let the server recognize the same message.
+- **One bad AI answer, ten new regexes. Why are good answers getting rejected?**
+  A format check can catch malformed output. Before using it to judge meaning,
+  try a correct answer with similar wording.
+
+<details>
+<summary>What about that old SHA-256 checksum?</summary>
+
+![Skip an unused checksum on a CSV export. Keep it when a downloader verifies the digest and rejects mismatches.](assets/readme/checksum.webp)
 
 ```js
 await writeFile("report.csv", csv);
 await writeFile("report.csv.sha256", createHash("sha256").update(csv).digest("hex"));
 ```
 
-Applying the STS rule leaves:
+If the next step reads only `report.csv`, nobody will notice how good that
+checksum is. Does the downloader compare the file with a trusted digest and
+reject a mismatch? Keep both lines and use `hash=allow`.
 
-```js
-await writeFile("report.csv", csv);
-```
+</details>
 
-This simplified example drops the unused checksum and still delivers the file.
-More examples are in the [case catalogue](cases/README.md).
+These are simplified examples. See the [case catalogue](cases/README.md) for more pairs.
 
-If the release process reads the checksum and rejects mismatches, keep it.
-Set `hash=allow` to authorize it.
+## The SHIT philosophy
 
-**Complete the necessary work.** If a configuration migration must support
-already shipped data, finish the migration, update readers and writers, and test
-compatibility, even if the diff grows. Do not leave broken callers behind.
+- **S — Scope creep.** You asked for a loading state on a button. Somehow
+  the agent is designing a rate limiter for the backend.
+- **H — Hashing & hypothetical hardening.** Imaginary legacy formats,
+  unread checksums and that `catch` that ate the error.
+- **I — Intent violation.** You asked for a read-only review. The files
+  changed anyway. Even a good fix needs permission.
+- **T — Task thrashing.** Same code, same question, another test run,
+  another review. What did the last one miss?
 
-## What we have checked
-
-The 12 public Bad/Good pairs (24 cases) check whether rules stop unnecessary
-actions and allow required work. They cover read-only review, affected callers,
-shipped-data migrations, release checksums, and file, dependency, and subagent
-boundaries. Model behavior on real tasks is evaluated separately.
-
-The [evidence record](EVIDENCE.md) includes tests, historical Codex / GPT-5.6 runs,
-and results with no difference. See the [paired evaluation guide](evals/codex-paired/README.md)
-to reproduce the comparisons.
-
-## How it works
-
-When this SHIT appears, read the relevant code and trace the call path.
-Then decide in this order:
-
-```text
-1. What must be delivered?       → Establish the result, authority, and support commitments
-2. Can existing tools do it?     → Start with a direct solution
-3. What concrete gap remains?    → Add the behavior and protection it needs
-4. What does this defense do?    → Keep effective protection, omit waste, repair harm
-5. Is the result verified?       → Finish when no in-scope blocker remains
-```
-
-Check existing code, standard libraries, native platform features, and installed
-dependencies. Use what fits the required behavior and state lifetime. Add a
-mechanism when a concrete gap calls for it.
-
-A new optional mechanism without a purpose can wait. Existing protection with an
-unclear role needs inspection before removal. Real trust boundaries and support
-commitments justify protection before an incident occurs.
-
-Line counts, file counts, and check counts cannot replace this judgment.
-[Read the full rules](skills/stop-that-shit/SKILL.md).
+The **Skill** asks the agent to trace the call path and check what the
+safeguard actually does on failure. The **Guard** checks explicit limits
+before supported tools run, such as "review only, don't edit." Seeing a
+`catch` in the code doesn't trigger an automatic veto.
 
 ## Quick install
 
-These instructions target STS `0.3.0`. Before using the tag or download links,
-check that the version is available on [GitHub Releases](https://github.com/lennney/stop-that-shit/releases).
+Pick your host. [Install the Skill alone](INSTALL.md#optional-skill-only)
+for guidance. Include the Guard if you want it to stop a tool call.
 
-The STS core requires Node.js 18 or newer. Pi 0.84.4 requires Node.js 22.19
-or newer. [DeepSeek Harness](#deepseek-harness) has separate requirements.
-See [INSTALL.md](INSTALL.md) for the full setup.
+These instructions cover STS `0.3.0`. If the [latest release](https://github.com/lennney/stop-that-shit/releases/latest)
+is older, follow the README in that release.
 
-Expand your host. For guidance without runtime enforcement, [install only the Skill](INSTALL.md#optional-skill-only).
+The STS core needs Node.js 18 or newer. Pi 0.84.4 needs Node.js 22.19 or newer.
+DeepSeek Harness has its own requirements below. See the [full installation guide](INSTALL.md).
 
 <details>
 <summary>Claude Code</summary>
@@ -153,10 +165,10 @@ claude plugin marketplace add ./
 claude plugin install stop-that-shit@stop-that-shit
 ```
 
-Restart Claude Code or run `/reload-plugins`, then invoke:
+Restart Claude Code or run `/reload-plugins`. Try a read-only review.
 
 ```text
-/stop-that-shit:stop-that-shit review -- Review this diff. Report findings; do not edit.
+/stop-that-shit:stop-that-shit review -- Review this diff. Report issues. Don't edit.
 ```
 
 </details>
@@ -169,184 +181,264 @@ codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
-`--ref` pins the install to a version tag instead of mutable
-`main`. Restart Codex. In a fresh CLI TUI, enter `/hooks`, compare the
-[packaged Hook list](INSTALL.md#review-the-packaged-hooks), and trust the
-commands after inspection. You can
-also give [`INSTALL_FOR_AGENTS.md`](INSTALL_FOR_AGENTS.md) to Codex for the
-non-interactive steps.
+`--ref` pins the version. Restart Codex, open `/hooks` in a fresh CLI session
+and compare each command with the [packaged Hooks](INSTALL.md#review-the-packaged-hooks)
+before trusting it. You can give [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)
+to Codex for the installation steps.
 
 </details>
 
 <details>
 <summary>OpenCode V1 / V2</summary>
 
-OpenCode V1 (1.18.18 and later in the 1.x series) can install the repository's
-default branch globally. To pin STS `0.3.0`, use the [local package instructions](INSTALL.md#opencode-install-from-github).
+OpenCode V1 (1.18.18 and later in the 1.x series) can install the default
+branch globally. To pin STS `0.3.0`, use the [local package](INSTALL.md#opencode-install-from-github).
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
 ```
 
-Restart OpenCode and use `$stop-that-shit review -- ...`. The command installs
-the Guard. Configure the two Skills and the optional `/sts` alias separately.
+This installs the Guard. Restart OpenCode and use `$stop-that-shit review -- ...`.
+Configure the two Skills and the optional `/sts` alias separately.
 
-OpenCode V2 uses a different install command. See the [V2 install steps](INSTALL.md#opencode-v2).
+V2 uses a different command. See [OpenCode V2](INSTALL.md#opencode-v2).
 
 </details>
 
 <details>
 <summary>Hermes Agent CLI</summary>
 
-Requires Node.js 18+. This GitHub command leaves the version unpinned.
-Check the plugin version as described in the [Hermes guide](INSTALL.md#hermes-agent-cli).
+The GitHub command follows the default branch. [Check the installed version](INSTALL.md#hermes-agent-cli)
+before enabling it.
 
-```fish
+```sh
 hermes plugins install lennney/stop-that-shit/.hermes-plugin --no-enable
+```
+
+```sh
 hermes plugins enable stop-that-shit
 hermes plugins list
 ```
 
-After enabling it, CLI users need to start a new Hermes CLI process or session;
-Gateway users need to run:
+Start a new Hermes CLI session after enabling the plugin. If you use the
+Gateway, restart it.
 
-```fish
+```sh
 hermes gateway restart
 ```
 
-These steps are not required every time the plugin is used. The corresponding
-Hermes process only needs to be restarted after enabling, disabling, updating,
-rolling back, or reinstalling the plugin.
+A restart is not required every time. Restart the relevant process after
+enabling, disabling, updating, rolling back or reinstalling the plugin.
+Use the CLI for task switching and history. See the [Telegram group and topic limits](INSTALL.md#hermes-telegram).
 
 </details>
 
 <details>
 <summary>Pi Coding Agent</summary>
 
-The adapter was tested with `@earendil-works/pi-coding-agent` `0.84.4`.
-Use the pinned tag to install the adapter and both Skills.
+Tested with `@earendil-works/pi-coding-agent` `0.84.4`.
+The pinned package includes the extension and both Skills.
 
 ```bash
 pi install git:github.com/lennney/stop-that-shit@0.3.0
 ```
 
-Start a new Pi process, or run `/reload` in the TUI after resource changes. Then
-invoke:
+Restart Pi or run `/reload` in the TUI, then try a review.
 
 ```text
-/skill:stop-that-shit review -- Review this diff. Report findings; do not edit.
+/skill:stop-that-shit review -- Review this diff. Report issues. Don't edit.
 ```
 
-For a local installation, see [INSTALL.md](INSTALL.md#pi-coding-agent).
+You can also [install from a local directory](INSTALL.md#pi-coding-agent).
 
 </details>
 
 <details>
 <summary>Oh My Pi</summary>
 
-The separate Extension was checked with `@oh-my-pi/pi-coding-agent` `18.4.4`.
-Replace the paths below with the path to your `0.3.0` checkout or extracted
-release package.
+Tested with `@oh-my-pi/pi-coding-agent` `18.4.4`.
+Replace both paths with your local STS `0.3.0` paths. The `--skills` flag loads both Skills.
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
 ```
 
-Confirm that OMP loaded the Extension. Use `/sts change -- ...` to change mode
-or `/sts status` to inspect the contract. These native commands also work in
-RPC. The TUI also accepts first-line `$stop-that-shit` directives.
-See [INSTALL.md](INSTALL.md#oh-my-pi).
+Check your settings with `/sts status`. Both the TUI and RPC accept `/sts`.
+The TUI also accepts first-line `$stop-that-shit` directives.
+See the [Oh My Pi guide](INSTALL.md#oh-my-pi).
 
 </details>
 
 <a name="dsh-preview"></a>
+<a name="deepseek-harness"></a>
 
-### DeepSeek Harness
+<details>
+<summary>DeepSeek Harness · Web Standard</summary>
 
-The standalone DSH package contains only the Guard. It omits the
-`stop-that-shit` and `stss` Skills. Support is limited to DSH `0.3.0-rc.1`
-on Windows x64 and Linux x86_64 with the Standard preset in the `web` profile.
+The standalone Guard omits the Skills and the STS CLI.
+Use DSH `0.3.0-rc.1` on Windows x64 or Linux x86_64 with the
+Standard preset in the `web` profile.
 
-Use Node.js `^24.22.3 || >=26.13.1`. Check `dsh --version` and `pnpm --version`
-in the same terminal. Download [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)
-and run this command from the download directory.
+Check `node --version`, `dsh --version` and `pnpm --version` in the same terminal.
+Node.js must satisfy `^24.22.3 || >=26.13.1`.
+Download [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)
+and run the command from the download directory.
 
 ```sh
 dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
 ```
 
-Restart DSH and open a fresh session. See the [DSH installation guide](INSTALL.md#deepseek-harness)
-for verification and removal steps.
+Restart DSH and open a fresh main Web chat.
+See the [DSH installation guide](INSTALL.md#deepseek-harness) for verification and removal.
+
+</details>
 
 ## Use it
 
-In Codex or a host-neutral prompt, start the first non-empty line with one
-directive, outside quotes and code blocks. Put task text after `--`:
+Try this on your own diff in Codex with the Guard installed. Send one message
+at a time in the main session. Start the first non-empty line with the
+directive. Leave out the code fences.
 
 ```text
-$stop-that-shit review -- Review this diff. Report findings; do not edit.
-$stop-that-shit change -- Fix the config read failure, including affected callers and checks.
+$stop-that-shit review -- Check the fallbacks and retries. What breaks without each one? Don't edit.
 ```
 
-The Claude Code plugin uses `/stop-that-shit:stop-that-shit`.
-The Pi Skill uses `/skill:stop-that-shit`.
+For the chat history bug, "improve error handling" tells you very little.
+Follow that `[]` all the way to the sidebar. What does a user see when
+they lose their connection?
 
-| Command | Purpose |
-| --- | --- |
-| `review` | Review and report findings |
-| `answer` | Answer a question |
-| `monitor` | Keep checking and reporting |
-| `change` | Permit changes needed to complete the task |
-| `watch` | Observe actions without blocking |
-| `status` / `runtime` | Inspect the current state and local records |
-| `new <mode>` | Start another task in the same session with the new mode's defaults |
-| `timeline` | Show the last 30 boundary changes and Guard interventions |
-| `explain latest` | Explain the last Guard intervention, even if it was on a previous task |
+### Same task or a new one?
 
-When the main session is idle, try `$stop-that-shit new review -- Inspect the migration`.
-Restate any limits you want to keep. Once the switch succeeds, the old task's
-one-time approvals expire. If delegated work is still running or its completion
-is uncertain, the Guard refuses the switch. **The old permissions still apply
-and may allow writes.**
-
-Send `$stop-that-shit timeline` and `$stop-that-shit explain latest` as separate
-messages. Both queries are read-only. [All three commands](INSTALL.md#task-commands)
-require the Guard. In Hermes, use the CLI.
-
-Add parameters when the task needs a more specific boundary:
+Once you know what went wrong, let it fix the bug. One agent can handle this.
 
 ```text
-$stop-that-shit lock change files=src/config.cjs|test/config.test.cjs -- Fix this behavior.
-$stop-that-shit change deps=allow -- Add the requested parser dependency.
-$stop-that-shit change hash=allow -- Generate the checksum required by the release process.
-$stop-that-shit change agents=1 -- Use one independent test subagent.
+$stop-that-shit change agents=0 -- Fix chat history. Check a new account, going offline and retrying.
 ```
 
-If you do not yet know every affected file, trace the call path before setting `files=`.
+Now check the diff.
+
+```text
+$stop-that-shit review -- Review that diff. List the issues. Don't edit.
+```
+
+Same task. The agent has lost write access. The `agents=0` limit still applies.
+
+Done with the fix? Move on to the migration script in the same chat.
+
+```text
+$stop-that-shit new review -- Can the migration still read old data? Don't edit.
+```
+
+**Change modes to keep working on the same task. Add `new` to start another.**
+A successful switch expires old one-time approvals and starts with the new
+mode's defaults. Previous `files=`, `deps=`, `hash=` and `agents=` settings
+don't carry over. Still want one agent working alone? Use `new review agents=0`.
+
+**Did the switch fail?** If a subagent is still running or completion is
+uncertain, the Guard refuses the switch. The old permissions **may still
+allow writes**. Send `$stop-that-shit status` on its own to check.
+
+![From change, review keeps other limits. A successful new review starts read-only with defaults. An active or unresolved subagent leaves old permissions in effect.](assets/readme/task-switch.en.svg)
+
+The first successful switch upgrades the session to v5.
+[Start a fresh session if you downgrade](INSTALL.md#downgrade).
+
+### What just got blocked?
+
+```text
+$stop-that-shit explain latest
+```
+
+Find out why the Guard last stepped in. If nothing has happened on this task
+yet, you might see a warning or denial from the previous one.
+
+Can't remember when the permissions changed?
+
+```text
+$stop-that-shit timeline
+```
+
+See the last 30 changes and Guard interventions in this session.
+Both queries are read-only.
+
+[All three commands](INSTALL.md#task-commands) require the Guard.
+Send each separately while the main session is idle. Use
+`/stop-that-shit:stop-that-shit` in the Claude Code plugin, `/skill:stop-that-shit`
+in Pi and `/sts` in Oh My Pi. On Hermes, use the CLI. If your OpenCode agent
+can edit, repeat `review` on follow-up turns that should stay read-only.
 
 ### What the stamp covers
 
-The Skill guides engineering judgment. The Guard checks explicit boundaries
-before supported tool calls:
+Installing only the Skill gives you no runtime enforcement.
 
-| Action | Default when the Guard is armed |
+| What you say | What the Guard does on supported paths |
 | --- | --- |
-| Write during `review`, `answer`, or `monitor` | Stop |
-| Add a dependency | Ask; `deps=allow` permits it |
-| Launch a subagent | Stop above the `agents=N` budget |
-| Add a recognized hash operation | Stop; `hash=allow` permits it |
-| Write outside `files=` | Stop |
+| `review`, `answer` or `monitor` | Blocks writes during a review, answer or monitoring task |
+| `change` | Allows edits within the active limits |
+| `files=src/**` | Blocks writes outside that scope |
+| `agents=1` | Allows at most one active subagent at a time |
+| No authorization to add dependencies | Stops the operation. Some Codex commands support [one-time approval](INSTALL.md#single-use-dependency-approvals) |
+| No authorization for checksums | Blocks recognized hash operations |
+| `watch` | Observes without blocking |
 
-The Guard does not decide that a cache, retry, or migration is unnecessary from
-its name. See the [Adapter contract](HOST-ADAPTER-CONTRACT.md) for host integration.
+<details>
+<summary>How do I set limits on files, dependencies or subagents?</summary>
+
+Pick one example. Each line stands alone. On the same task, any settings
+you leave out stay in effect.
+
+```text
+$stop-that-shit lock change files=src/config.cjs|test/config.test.cjs -- Edit only these two files.
+$stop-that-shit change deps=allow -- Add the parser dependency I requested.
+$stop-that-shit change hash=allow -- Generate the checksum our release process verifies.
+$stop-that-shit change agents=1 -- Have one subagent run the tests independently.
+```
+
+If you don't know every affected file yet, trace the call path before setting `files=`.
+
+</details>
+
+Seeing `cache`, `retry` or `migration` in a name doesn't tell the Guard whether
+you need it. See the [adapter contract](HOST-ADAPTER-CONTRACT.md) for each host's coverage.
+
+## How it works
+
+Read the relevant code, trace the call path, then ask five questions.
+
+1. **What do I owe the user?** Include existing support commitments.
+2. **Can I use what we have?** Check the codebase, standard library, platform and installed dependencies.
+3. **What's missing?** Fill the gap the current task exposes.
+4. **Does this defense work?** Keep useful safeguards. Drop unused ones. Fix retries that charge twice and error handling that reports success.
+5. **Is the job done?** Once the result is delivered and verified, stop.
+
+If an existing safeguard looks pointless, find out what it's protecting before
+you remove it. A real risk can justify a safeguard before the first incident.
+
+Counting lines, files and test runs won't answer these questions.
+[Read the full rules](skills/stop-that-shit/SKILL.md).
+
+## What we have checked
+
+A denial appeared. Did the file change?
+
+We installed STS in seven hosts, checked the file after a denied write,
+required a follow-up read to succeed, and checked exactly what an authorized
+write put on disk. OpenCode V1 and V2 ran separately. DeepSeek Harness ran
+on Windows and Linux. That's nine installation paths, all using local model stand-ins.
+
+The [case catalogue](cases/README.md) has 12 pairs, 24 cases in all.
+We give the rules the relevant facts, such as whether a deployed client
+still needs the old format, and check both decisions. Finding those facts is a separate test
+of the model.
+
+The [evidence record](EVIDENCE.md) also keeps earlier Codex / GPT-5.6 comparisons
+where the result didn't change. See the [paired evaluation guide](evals/codex-paired/README.md)
+to reproduce them.
 
 ## Optional: Stop That Shit Slop
 
-The work is done, but the agent keeps talking. STSS removes unused defenses,
-tightens repeated hedging, and keeps conditions that affect understanding or a
-decision. It also covers articles and captions, including defensive wording
-added during drafting.
-An example from the fixed offline cases:
+The work is done, but the agent keeps talking. STSS cuts the hedging and
+keeps the conditions that matter. Take a migration estimate.
 
 ```text
 INPUT   We may perhaps potentially be able to finish the migration in roughly six to
@@ -358,8 +450,9 @@ The range and approval condition remain. If approval is required before work
 starts, state that timing explicitly: “The estimated migration time is six to
 eight weeks after access approval.”
 
-The full plugin includes STSS. You can also install it alone, without a Hook.
-From the repository root:
+The Codex and Claude Code plugins and the Pi package include STSS.
+See [host setup](INSTALL.md) for other options. To install it on its own
+without Hooks, run this in the repository root.
 
 ```bash
 npx skills add ./skills/stss --global
@@ -383,29 +476,31 @@ wording that must remain.
 
 **Should every checksum go?**
 
-Release integrity checks, deduplication, and skipping repeated processing can
-all give a checksum a job. Comparing a file against a trusted expected digest
-and rejecting a mismatch is useful even if it adds computation. Use `hash=allow`
-when it is needed. The Guard checks authority; the task determines the purpose.
+Checksums can verify releases, deduplicate files or help you skip work you've
+already done. Ask who checks the digest and what happens on a mismatch.
 
 **I installed it. Why is nothing blocked yet?**
 
-Installation starts in `OBSERVING / unconfirmed`. An explicit `review`, `answer`,
-`monitor`, or `change` sets the Guard to `ARMED`. `watch` always observes without
-blocking. A Skill-only installation has no runtime enforcement.
+The default is `OBSERVING / unconfirmed`. For a read-only review, send
+`$stop-that-shit guard review`. When that turn ends, send `$stop-that-shit status`
+on its own. Look for `ARMED / review`. If you previously used `off`, include
+`guard` to turn enforcement back on.
+
+Still quiet? Try the [smoke test](INSTALL.md#run-a-smoke-test).
+From the full package or checkout, `npm run sts -- doctor --host all` helps
+locate installations. Check the active session in the host itself.
 
 **Does a stop stamp prove the action never ran?**
 
-`permission_deny_returned` (`execution_denial_returned` in OpenCode) means the
-Guard returned a denial. The host's final action needs separate observation,
-so the Runtime records `hostEffect: unobserved`. The host sandbox handles
-security isolation.
+It means the Guard returned a denial. To find out whether a file changed,
+check the file. That's what `hostEffect: unobserved` in the log means.
+The host sandbox handles security isolation.
 
 **Does it save my code or conversations?**
 
-Runtime events do not store code or conversation text. Separate session state
-retains explicit paths, correlation IDs, and directive errors. Inspect that
-state before sharing plugin data. See [PRIVACY.md](PRIVACY.md).
+Guard events don't store code or conversation text. Session state separately
+retains explicit file limits, correlation IDs and directive errors.
+Inspect it before sharing any data. See [PRIVACY.md](PRIVACY.md).
 
 **How do I update, uninstall, or work on it?**
 

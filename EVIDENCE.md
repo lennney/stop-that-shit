@@ -10,24 +10,39 @@ user can start a separate task, inspect recent changes and ask why Guard
 last intervened. A successful switch expires the old one-time grants.
 If delegation prevents a switch, the old permissions remain in force.
 
-The same candidate is checked in Codex, Claude Code, OpenCode V1 and V2,
-Hermes CLI, Pi, Oh My Pi and DeepSeek Harness 0.3.0-rc.1 Web Standard
-on Windows and Linux x86_64. These nine paths cover seven integrations.
-The two OpenCode paths share an npm archive. The two DeepSeek Harness
-paths share a standalone Guard archive.
+### Installed hosts
 
-Local model endpoints record what reached the model. The checks also inspect
-the file system after a denied write, require a subsequent read to succeed,
-compare the bytes of an authorized write and compare history with the CLI.
-A denial response alone does not establish what the host did. These checks
-do not measure model quality, elapsed work or avoided retries.
+We ran the same 0.3.0 candidate through nine installation paths across
+seven hosts. Each row shows where the host ran.
+
+| Host | Version tested | Environment |
+| --- | --- | --- |
+| Codex CLI | 0.177.1 | Linux x64 |
+| Claude Code | 2.1.337 | Windows x64 |
+| OpenCode V1 and V2 | 1.18.18 and 2.0.18 | Linux x64, each installed from the same npm archive |
+| Hermes CLI | 0.16.0 | Windows x64 |
+| Pi | 0.84.4 | Linux x64 |
+| Oh My Pi | 18.4.4 | Linux x64 |
+| DeepSeek Harness Web Standard | 0.3.0-rc.1 | Windows and Linux x64, both using the same standalone Guard archive |
+
+The Linux runs used WSL2. Local model stand-ins recorded what reached the
+model. We tried a write in review mode, checked the file after the denial,
+then verified that a read could still run. After an explicit grant, we checked
+the exact bytes written. We also compared the in-session history with the
+CLI. A denial message alone cannot establish what a host did.
+
+The [12 public case pairs](cases/README.md) test a different question.
+Given a set of facts, do the rules stop the unwanted action and let the
+necessary one through? All 24 cases passed. The tests supply facts such as
+whether a downstream process checks the digest. They do not measure a model's
+ability to discover those facts, time saved or retries avoided.
 
 ### Compatibility checks
 
 - The Codex and Claude Code command-hook tests keep the input pipe open.
   They check process exit, split UTF-8 and both outcomes of a write request.
 - The Orca mail cases pair a conditional reply instruction with an independent
-  user restriction. The Codex chat checks run under Linux. The original
+  user restriction. Nine Orca 1.4.302 chat turns ran in Codex on Linux. The original
   macOS environment remains untested.
 - An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
   the native plugin loader, admission callbacks and file tools. It covered
@@ -47,6 +62,8 @@ The local Runtime now records metadata-only Hook checks and separates checked
 actions, context responses, and permission denies. It records host effect as
 `unobserved`; a returned permission deny is not evidence that the host skipped
 the action.
+
+## 0.2.6 — Task boundaries and DeepSeek Harness
 
 Version: 0.2.6 Task boundaries and DeepSeek Harness
 Release candidate: https://github.com/lennney/stop-that-shit/releases/tag/0.2.6

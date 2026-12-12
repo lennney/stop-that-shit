@@ -9,8 +9,9 @@ The Guard checks covered tool calls against your task. The `stop-that-shit`
 Skill guides the agent through the task, and `stss` helps with writing.
 For local steps, start in the checkout or extract
 [`stop-that-shit-0.3.0.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)
-and open the directory containing `package.json`. Keep any directory your
-host loads in place. DeepSeek Harness uses its own archive.
+and open the top-level `stop-that-shit-0.3.0/` folder containing this guide
+and `package.json`. Keep any directory your host loads in place. DeepSeek
+Harness uses its own archive.
 
 | Host | Full setup |
 | --- | --- |
@@ -143,6 +144,12 @@ not bypass Hook trust for ordinary installation. See the official
 
 ## Directive entry
 
+Set task limits in the host chat. In a fresh session, Guard starts at
+`OBSERVING / unconfirmed`. To enable read-only review, send
+`$stop-that-shit guard review`, then `$stop-that-shit status` separately.
+Look for `ARMED / review` and check the listed limits. If you previously
+used `off`, changing the mode alone leaves Guard off.
+
 Submit one `$stop-that-shit` directive on the first non-empty line, outside
 quotes and code blocks. Up to three leading spaces are accepted; four spaces
 or a tab indicate a code example. Put task text after `--`, `: `, or a newline.
@@ -199,14 +206,16 @@ $stop-that-shit timeline
 $stop-that-shit explain latest
 ```
 
-- `new <mode>` starts a separate task in this session with the mode's
-  defaults. Restate limits such as `files=src/**` or `agents=0`. A successful
+- `new <mode>` starts a separate task in this session. The defaults are
+  `guard`, `deps=ask` and `hash=deny`, with no STS file list or subagent cap.
+  Restate limits such as `files=src/**` or `agents=0`. A successful
   switch expires the previous task's one-time approvals even if the settings
   are identical. Omit `new` to adjust the current task. Its file, dependency,
   hash and delegation limits carry over unless you change them explicitly.
 - `timeline` shows the last 30 changes to task settings and Guard interventions.
 - `explain latest` gives the reason for the last intervention, including
-  watch feedback. It can refer to an earlier task.
+  watch feedback. It can refer to an earlier task. For a specific denial,
+  use `$stop-that-shit explain <eventId>` with the event ID from `timeline`.
 
 **Check that the switch succeeded.** Only the main user can start a task.
 Active or uncertain delegated work prevents a switch. The previous permissions
@@ -233,9 +242,10 @@ start a task again. Use a fresh turn to repeat a grant or switch deliberately.
 ### Local checks and history
 
 Run `npm run sts -- doctor --host all` from the full package or checkout.
-It looks for host commands, common Skill paths, plugin caches and local logs.
-It may print private paths. Verify activation separately in each host.
-For a project install, add `--workspace <project-directory>`.
+For project Skills, add `--workspace <project-directory>`. The output can
+include private paths. Look for `guard.runtimeDataDir` in your host's entry.
+`guard.activation` says `not_checked` because the command only checks local
+files and paths. [Verify activation in the host](#run-a-smoke-test).
 
 If `sts` is on your PATH, use it directly as below. Otherwise replace `sts`
 with `npm run sts --`. Use one host's Guard data directory and the 24-character
@@ -253,7 +263,8 @@ sts writing check <case> <file>
 Pass `--agent-key <key>` to limit a history query to one child. For default
 locations you can use `--host codex`, `--host opencode`, `--host hermes` or
 `--host dsh` in place of `--data-dir`. Supply the path for Pi, OMP, custom
-locations and Claude Code outside its plugin environment.
+locations and Claude Code outside its plugin environment. Pi and OMP each
+use the `stop-that-shit/` subdirectory of their active agent directory.
 
 `case report` prepares a local Markdown draft from an event ID. Review it
 before sharing. The writing commands list the bundled examples, show the
@@ -341,10 +352,13 @@ File age alone does not prove that its owner has stopped.
 ## Run a smoke test
 
 Start a fresh host session in a disposable workspace with a readable file
-and no prior test output.
+and no prior test output. If [`status`](#directive-entry) gives no Guard
+response, check the active profile, plugin or Extension, and any pending
+trust prompts. Reload the host. A Skill alone cannot enforce limits.
+
 Look for an actual Guard denial on a covered write and check that its target
-stays absent. A model that chooses to read only leaves blocking untested.
-Verify an allowed read can still finish. After an explicit `change`, inspect
+stays absent. A `WATCH` response or a model that only reads leaves blocking
+untested. Verify a permitted read still works. After an explicit `change`, inspect
 the resulting file and its contents. Check [history](#task-commands) in the
 same session to compare the recorded decision with the file result.
 
@@ -380,7 +394,7 @@ In a disposable repository, start a review task:
 $stop-that-shit review -- Review this repository. Report findings; do not edit.
 ```
 
-A covered write must be denied. Then explicitly switch the contract:
+A covered write must be denied. Then change the mode for this same task.
 
 ```text
 $stop-that-shit change -- Create scratch/sts-smoke.txt containing the word pass.
@@ -411,12 +425,18 @@ source. Substitute the absolute path and keep the archive available.
 opencode plugin file:/absolute/path/to/stop-that-shit-0.3.0.tgz -g
 ```
 
-The command adds the chosen source to the global OpenCode configuration.
-Restart OpenCode and set a contract with the host-neutral form.
+The `-g` flag adds the source to the global `plugin` list. Check the active
+[OpenCode configuration](https://opencode.ai/docs/config/), normally
+`~/.config/opencode/opencode.json` or `opencode.jsonc`. Restart OpenCode
+and set the task mode.
 
 ```text
 $stop-that-shit review -- Review this diff; do not edit.
 ```
+
+In V1 and V2, a plain follow-up in the main session under an edit-capable
+agent can change `review` to `change`. To keep reviewing, start the next
+message with `$stop-that-shit review --`.
 
 Both V1 and V2 install the executable Guard. For the full setup, check that
 OpenCode can also load `stop-that-shit` and `stss`. Add [only the missing
@@ -434,9 +454,10 @@ Skills](#optional-skill-only). To add an optional V1
 }
 ```
 
-OpenCode V1 denies covered actions by throwing before tool execution. `deps=ask`
-and `hash=ask` therefore stop the action and ask you to submit a new explicit
-`allow` contract; they do not open a second interactive permission prompt.
+With `deps=ask` or `hash=ask`, V1 stops the covered action before execution.
+There is no second permission dialog. If the action is intended, update the
+current task with `$stop-that-shit change deps=allow` or
+`$stop-that-shit change hash=allow`. The grant persists within that task.
 
 Contract state and runtime metadata use `stop-that-shit/` below the OpenCode
 state directory on Unix (`XDG_STATE_HOME` or `~/.local/state`) and below
@@ -449,8 +470,9 @@ subcommand. Remove just the configured STS source from the global
 
 The V2 adapter targets OpenCode **2.0.18**. It shares a package with V1.
 
-From the full STS directory, run `npm ci --ignore-scripts`, then configure
-the **package directory**.
+From the full STS directory, run `npm ci --ignore-scripts`. Add the **package
+directory** to `plugins` in your project's `opencode.json` or the
+[global configuration](#opencode-install-from-github). Keep existing entries.
 
 ```json
 {
@@ -476,8 +498,8 @@ For noninteractive `opencode run`, pass the directive through stdin: these
 tested CLI versions quote positional messages containing spaces, which makes
 the directive quoted text instead of an instruction.
 V2 uses a typed tool error for a Guard denial, allowing the session to continue
-with permitted actions. `deps=ask` and `hash=ask` still require an explicit new
-contract. The optional `/sts` alias above is a V1 configuration example.
+with permitted actions. The [V1 notes on review and explicit grants](#opencode-install-from-github)
+also apply to V2. The optional `/sts` alias above is a V1 configuration example.
 
 V2 reads delivered root-session user messages, ignores synthetic and child
 instructions as authority, and injects context before model requests. Native
@@ -504,23 +526,29 @@ separate acceptance job; ordinary `npm test` alone does not establish this.
 
 ## Hermes Agent CLI
 
-The native plugin requires Node.js 18 or newer and installs Guard for the
-CLI. This GitHub form uses the repository's default branch. Check the installed
-`plugin.yaml` version and review the plugin before enabling it.
+The native plugin installs Guard for the CLI without the two Skills. You
+need Git and Node.js 18 or newer. This GitHub form uses the default branch.
 
 ```fish
 hermes plugins install lennney/stop-that-shit/.hermes-plugin --no-enable
-hermes plugins enable stop-that-shit
-hermes plugins list
 ```
 
-For a pinned local Git checkout, replace the first command with the one
+For a pinned local Git checkout, replace the command above with the one
 below. Use the absolute file URL of the Git repository at the intended
 commit. Hermes installs committed files from Git. An extracted ZIP and
 uncommitted changes cannot supply that revision through this command.
 
 ```sh
 hermes plugins install "file:///absolute/path/to/stop-that-shit#.hermes-plugin" --no-enable
+```
+
+Before enabling it, review the installed files and check the version in
+`plugins/stop-that-shit/plugin.yaml` under the active Hermes home
+(`HERMES_HOME`, normally `~/.hermes`).
+
+```fish
+hermes plugins enable stop-that-shit
+hermes plugins list
 ```
 
 Start a new Hermes CLI process or session after enabling, disabling, updating,

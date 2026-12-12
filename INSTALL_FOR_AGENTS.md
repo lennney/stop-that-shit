@@ -34,7 +34,8 @@ Check each host's plugin and Skill lists first. From a full checkout or
 extracted [`stop-that-shit-0.3.0.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip),
 `npm run sts -- doctor --host all` can locate commands and common install
 paths. Add `--workspace <project-directory>` to look for project Skills.
-It may print private paths and cannot verify activation.
+It may print private paths. `guard.activation: not_checked` is expected.
+Verify activation in the host before reporting that Guard works.
 
 Keep the existing scope and add only missing parts. When the user adds a
 host later, set up just that host. The [host table](INSTALL.md) shows which
@@ -99,18 +100,25 @@ Check the installed OpenCode version. Follow the
 full setup, also check that OpenCode can load both `stop-that-shit` and `stss`.
 If either is missing, add it using the [Skill-only instructions](#skill-only-fallback).
 The GitHub shortcut follows the default branch. Use a local package to pin
-the version. Restart OpenCode after setup. Run the [smoke test](#smoke-test)
-with `$stop-that-shit` on the first line. For `opencode run`, use stdin so
+the version. The V1 `-g` examples change global settings. For a project-only
+request, keep installation in the project. Restart OpenCode after setup.
+Run the [smoke test](#smoke-test) with `$stop-that-shit` on the first line.
+For `opencode run`, use stdin so
 the CLI does not turn the directive into quoted text.
 
 ## Hermes Agent CLI
 
-Requires Node.js 18 or newer. The GitHub shortcut follows the default branch.
-Check the installed version and source before enabling. For a fixed revision,
-use the [local Git instructions](INSTALL.md#hermes-agent-cli).
+Requires Git and Node.js 18 or newer. The GitHub shortcut follows the default
+branch. For a fixed revision, use the [local Git instructions](INSTALL.md#hermes-agent-cli).
 
 ```fish
 hermes plugins install lennney/stop-that-shit/.hermes-plugin --no-enable
+```
+
+Review the plugin and check `plugins/stop-that-shit/plugin.yaml` under
+the active Hermes home before enabling it.
+
+```fish
 hermes plugins enable stop-that-shit
 hermes plugins list
 ```
@@ -206,8 +214,9 @@ $stop-that-shit timeline
 $stop-that-shit explain latest
 ```
 
-Confirm the new task started. If the switch was refused, the previous
-permissions still apply and **may allow writes**. Use a fresh session if
+Confirm the new task started and [check for `ARMED / review`](INSTALL.md#directive-entry).
+If the switch was refused, the previous permissions still apply and
+**may allow writes**. Use a fresh session if
 the host cannot confirm delegation finished. Both history commands
 are read-only. They cover the session, including earlier tasks and child
 activity. Check for a Guard denial on a covered write, confirm its target

@@ -32,6 +32,7 @@
     "scripts/case-bundle-lib.cjs",
     "scripts/generated/case-bundle-v1-validator.cjs",
     "evals/stss/cases/",
+    "assets/",
     "INSTALL.md",
     "LICENSE",
     "PRIVACY.md",
