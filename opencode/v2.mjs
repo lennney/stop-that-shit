@@ -33,7 +33,7 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
     return { session, root };
   });
 
-  const prepare = (sessionID, consumeReply = false) => Effect.gen(function* () {
+  const prepare = (sessionID, contextEvent) => Effect.gen(function* () {
     const initial = yield* resolveSession(sessionID);
     if (!gates.has(initial.root.id)) gates.set(initial.root.id, Semaphore.makeUnsafe(1));
     return yield* Semaphore.withPermit(gates.get(initial.root.id))(Effect.gen(function* () {
@@ -82,22 +82,24 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
         handled.add(message.id);
         yield* ctx.storage.set(key, [...handled]);
       }
-      let reply;
-      if (consumeReply && sessionID === root.id && replies.length) {
-        reply = replies.map(item => item.text).join('\n');
-        yield* ctx.storage.remove(replyKey);
+      const state = readState(root.id, dataDir);
+      if (contextEvent) {
+        const deliver = sessionID === root.id && replies.length > 0;
+        const text = [
+          state.directiveError && directiveErrorText(state.directiveError),
+          deliver && replies.map(item => item.text).join('\n'),
+          contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError)
+        ].filter(Boolean).join('\n');
+        // Acknowledge only after the root context accepted the entire batch.
+        // The same permit prevents a concurrent hook from adding replies in between.
+        contextEvent.system.push({ type: 'text', text: `Stop That Shit context:\n${text}` });
+        if (deliver) yield* ctx.storage.remove(replyKey);
       }
-      return { session, root, reply, state: readState(root.id, dataDir) };
+      return { session, root, state };
     }));
   });
 
-  yield* ctx.session.hook('context', (event) => Effect.gen(function* () {
-    const current = yield* prepare(event.sessionID, true);
-    const text = [current.reply, contractContext(current.state.contract, current.state.delegation,
-      'active', current.state.directiveWarning, current.state.storageError)].filter(Boolean).join('\n');
-    event.system.push({ type: 'text', text: `Stop That Shit context:\n${current.state.directiveError
-      ? directiveErrorText(current.state.directiveError) + '\n' : ''}${text}` });
-  }));
+  yield* ctx.session.hook('context', event => Effect.asVoid(prepare(event.sessionID, event)));
 
   yield* ctx.tool.hook('execute.before', (event) => Effect.gen(function* () {
     const current = yield* prepare(event.sessionID);
