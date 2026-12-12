@@ -3517,14 +3517,10 @@ function analyzeShellInput(toolInput) {
   const command = toolInput && toolInput.command;
   const text = typeof toolInput === 'string' ? toolInput
     : toolInput && typeof toolInput === 'object'
-      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '') : '';
-  const analysis = analyzeShell(command);
-  if (text !== String(command || '')) {
-    const intents = analyzeShell(text);
-    analysis.hashIntent = intents.hashIntent;
-    analysis.dependencyIntent = intents.dependencyIntent;
-  }
-  return analysis;
+      ? String(command || toolInput.patch || toolInput.content || toolInput.new_string || '') : '';
+  const analysis = analyzeShell(text);
+  if (command || !text) return analysis;
+  return { ...analysis, mutability: 'unknown', analysisReason: 'shell_syntax_unproven' };
 }
 
 module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
@@ -3533,13 +3529,12 @@ module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDepen
 "src/adapters/codex-tool-classifier.cjs": function(module, exports, __require) {
 'use strict';
 
-const nodePath = require('node:path');
 const { analyzeShell, analyzeShellInput, classifyShell } = __require("src/shell-analysis.cjs");
+const { analyzeFile, analyzePatch, inputText, normalizeNativePath, patchAffectedPaths } = __require("src/tool-facts.cjs");
 const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
 const { detectHashIntent } = __require("src/hash-intent.cjs");
+const { classifyToolName } = __require("src/legacy-tool-names.cjs");
 
-const WRITE_NAME = /(?:^|__|_)(?:add|append|apply|archive|close|commit|copy|create|delete|deploy|edit|install|merge|move|patch|post|publish|push|remove|rename|send|set|submit|update|upload|write)(?:$|__|_)/i;
-const READ_NAME = /(?:^|__|_)(?:cat|check|diff|fetch|find|get|inspect|list|load|open|read|review|search|show|status|view)(?:$|__|_)/i;
 const CONTROL_TOOLS = new Set(['send_input', 'update_plan', 'request_user_input', 'request_user_input_async', 'wait', 'wait_agent', 'interrupt_agent', 'close_agent']);
 // Match the host's known flattened namespaces exactly; do not strip arbitrary
 // prefixes from MCP or third-party tool names.
@@ -3550,35 +3545,13 @@ const CODEX_TOOL_NAMES = new Map([
     .map(name => [`collaboration${name}`, name])
 ]);
 
-function inputText(toolInput) {
-  if (typeof toolInput === 'string') return toolInput;
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  return String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '');
-}
-
-function normalizePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
-  if (cwd && nodePath.isAbsolute(normalized)) {
-    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
-  }
-  return normalized.replace(/^\.\//, '');
-}
-
 function extractAffectedPaths(toolName, toolInput, cwd) {
   const name = String(toolName || '');
   if (name === 'Edit' || name === 'Write') {
-    const filePath = normalizePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
+    const filePath = normalizeNativePath(toolInput && (toolInput.file_path || toolInput.path), cwd);
     return filePath ? [filePath] : [];
   }
-  if (name !== 'apply_patch') return [];
-
-  const paths = [];
-  for (const line of inputText(toolInput).split(/\r?\n/)) {
-    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
-      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
-    if (match) paths.push(normalizePath(match[1], cwd));
-  }
-  return [...new Set(paths.filter(Boolean))];
+  return name === 'apply_patch' ? patchAffectedPaths(inputText(toolInput), cwd) : [];
 }
 
 function detectDependencyIntent(toolName, toolInput) {
@@ -3605,27 +3578,115 @@ function classifyCodexTool(toolName, toolInput) {
   if (name === 'Agent' || name === 'spawn_agent') return 'delegate';
   if (name === 'mcp__codex_app__wait_threads') return 'read';
   if (CONTROL_TOOLS.has(name)) return 'control';
-  if (WRITE_NAME.test(name)) return 'write';
-  if (READ_NAME.test(name)) return 'read';
-  return 'unknown';
+  return classifyToolName(name);
 }
 
 function analyzeCodexTool(toolName, toolInput, cwd) {
   const name = canonicalCodexToolName(toolName);
-  let analysis;
-  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    analysis = analyzeShellInput(toolInput);
-  } else {
-    analysis = {
-      mutability: classifyCodexTool(name, toolInput),
-      hashIntent: detectHashIntent(name, toolInput),
-      dependencyIntent: detectDependencyIntent(name, toolInput)
-    };
+  if (name === 'apply_patch') {
+    const text = inputText(toolInput);
+    return analyzePatch(text, patchAffectedPaths(text, cwd));
   }
-  return { ...analysis, affectedPaths: extractAffectedPaths(name, toolInput, cwd) };
+  if (name === 'Edit' || name === 'Write') {
+    const filePath = toolInput && (toolInput.file_path || toolInput.path);
+    return analyzeFile({ filePath, content: inputText(toolInput), affectedPath: normalizeNativePath(filePath, cwd) });
+  }
+  if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
+    return { ...analyzeShellInput(toolInput), affectedPaths: [] };
+  }
+  return {
+    mutability: classifyCodexTool(name, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: []
+  };
 }
 
 module.exports = { analyzeCodexTool, analyzeShell, canonicalCodexToolName, classifyCodexTool, classifyShell, detectDependencyIntent, detectHashIntent, extractAffectedPaths };
+
+},
+"src/tool-facts.cjs": function(module, exports, __require) {
+'use strict';
+
+const nodePath = require('node:path');
+const { fileHashIntent, patchHashIntent } = __require("src/hash-intent.cjs");
+const { patchDependencyIntent } = __require("src/manifest-dependencies.cjs");
+
+function normalizeNativePath(value, cwd) {
+  let normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  if (cwd && nodePath.isAbsolute(normalized)) {
+    normalized = nodePath.relative(String(cwd), normalized).replace(/\\/g, '/');
+  }
+  return normalized.replace(/^\.\//, '');
+}
+
+function isWindowsAbsolute(value) {
+  return /^[A-Za-z]:[\\/]/.test(String(value || '')) || /^\\\\[^\\]+\\[^\\]+/.test(String(value || ''));
+}
+
+// Used by adapters that accept Windows paths even on a non-Windows runtime.
+// Literal paths and native-only paths have different normalization rules.
+function normalizeToolPath(value, cwd) {
+  const raw = String(value || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!raw) return '';
+
+  const windowsStyle = isWindowsAbsolute(raw) || isWindowsAbsolute(cwd);
+  const pathApi = windowsStyle ? nodePath.win32 : nodePath;
+  let normalized = raw.replace(/\\/g, '/');
+  const normalizedCwd = String(cwd || '').replace(/\\/g, '/');
+
+  if (cwd && (pathApi.isAbsolute(raw) || isWindowsAbsolute(raw))) {
+    try {
+      normalized = pathApi.relative(String(cwd), raw).replace(/\\/g, '/');
+    } catch {
+      normalized = raw.replace(/\\/g, '/');
+    }
+  } else if (normalizedCwd && normalized.startsWith(normalizedCwd.replace(/\/+$/, '') + '/')) {
+    normalized = normalized.slice(normalizedCwd.replace(/\/+$/, '').length + 1);
+  }
+
+  return normalized.replace(/^\.\//, '');
+}
+
+function inputText(input, fallback = '') {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return '';
+  return String(input.command || input.patch || input.content || input.new_string || fallback || '');
+}
+
+// The raw file extension determines hash intent. Scope checks use the
+// adapter's normalized target, which can differ even for the same write.
+function analyzeFile({ filePath, content, affectedPath, dependencyIntent = false }) {
+  return {
+    mutability: 'write',
+    hashIntent: fileHashIntent(filePath, content),
+    dependencyIntent,
+    affectedPaths: affectedPath ? [affectedPath] : []
+  };
+}
+
+// Only for the Add/Update/Delete and Move to grammar. Each host owns the
+// selection and validation of its paths, including alternate rename syntaxes.
+function patchAffectedPaths(text, cwd, normalize = normalizeNativePath) {
+  const paths = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
+      || /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (match) paths.push(normalize(match[1], cwd));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+function analyzePatch(text, affectedPaths) {
+  return {
+    mutability: 'write',
+    hashIntent: patchHashIntent(text),
+    dependencyIntent: patchDependencyIntent(text),
+    affectedPaths
+  };
+}
+
+module.exports = {
+  analyzeFile, analyzePatch, inputText, isWindowsAbsolute,
+  normalizeNativePath, normalizeToolPath, patchAffectedPaths
+};
 
 },
 "src/hash-intent.cjs": function(module, exports, __require) {
@@ -3670,6 +3731,46 @@ function detectHashIntent(toolName, toolInput) {
 }
 
 module.exports = { containsHashApi, fileHashIntent, patchHashIntent, detectHashIntent };
+
+},
+"src/legacy-tool-names.cjs": function(module, exports, __require) {
+'use strict';
+
+const { classifyShell } = __require("src/shell-analysis.cjs");
+
+const WRITE_NAME = /(?:^|__|_)(?:add|append|apply|archive|close|commit|copy|create|delete|deploy|edit|install|merge|move|patch|post|publish|push|remove|rename|send|set|submit|update|upload|write)(?:$|__|_)/i;
+const READ_NAME = /(?:^|__|_)(?:cat|check|diff|fetch|find|get|inspect|list|load|open|read|review|search|show|status|view)(?:$|__|_)/i;
+
+function classifyToolName(name) {
+  if (WRITE_NAME.test(name)) return 'write';
+  if (READ_NAME.test(name)) return 'read';
+  return 'unknown';
+}
+
+// Some adapters historically fell back to Codex classification, including
+// its exact flattened aliases. Keep this list independent of live host tools.
+const LEGACY_CONTROL = new Set([
+  'send_input', 'update_plan', 'request_user_input', 'request_user_input_async',
+  'wait', 'wait_agent', 'interrupt_agent', 'close_agent',
+  'multi_agent_v1send_input', 'multi_agent_v1wait_agent', 'multi_agent_v1close_agent',
+  'collaborationwait_agent', 'collaborationinterrupt_agent'
+]);
+
+function isLegacyShellName(name) {
+  return name === 'Bash' || name === 'exec_command' || name === 'shell_command';
+}
+
+function classifyLegacyTool(toolName, input) {
+  const name = String(toolName || '');
+  if (isLegacyShellName(name)) return classifyShell(input && input.command);
+  if (name === 'Agent' || name === 'spawn_agent' || name === 'collaborationspawn_agent') return 'delegate';
+  if (name === 'mcp__codex_app__wait_threads' || name === 'collaborationlist_agents') return 'read';
+  if (LEGACY_CONTROL.has(name)) return 'control';
+  if (name === 'collaborationsend_message') return 'write';
+  return classifyToolName(name);
+}
+
+module.exports = { classifyLegacyTool, classifyToolName, isLegacyShellName };
 
 },
 "src/adapters/lifecycle-fields.cjs": function(module, exports, __require) {

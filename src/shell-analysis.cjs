@@ -338,14 +338,10 @@ function analyzeShellInput(toolInput) {
   const command = toolInput && toolInput.command;
   const text = typeof toolInput === 'string' ? toolInput
     : toolInput && typeof toolInput === 'object'
-      ? String(toolInput.command || toolInput.patch || toolInput.content || toolInput.new_string || '') : '';
-  const analysis = analyzeShell(command);
-  if (text !== String(command || '')) {
-    const intents = analyzeShell(text);
-    analysis.hashIntent = intents.hashIntent;
-    analysis.dependencyIntent = intents.dependencyIntent;
-  }
-  return analysis;
+      ? String(command || toolInput.patch || toolInput.content || toolInput.new_string || '') : '';
+  const analysis = analyzeShell(text);
+  if (command || !text) return analysis;
+  return { ...analysis, mutability: 'unknown', analysisReason: 'shell_syntax_unproven' };
 }
 
 module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
