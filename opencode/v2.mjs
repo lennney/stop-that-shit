@@ -19,12 +19,15 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
 
   const resolveSession = (sessionID) => Effect.gen(function* () {
     const session = yield* ctx.session.get({ sessionID });
+    if (session?.id !== sessionID) return yield* Effect.die(new Error('OpenCode session identity unavailable'));
     let root = session;
     const seen = new Set();
     while (root.parentID) {
       if (seen.has(root.id)) return yield* Effect.die(new Error('OpenCode session ancestry contains a cycle'));
       seen.add(root.id);
-      root = yield* ctx.session.get({ sessionID: root.parentID });
+      const parentID = root.parentID;
+      root = yield* ctx.session.get({ sessionID: parentID });
+      if (root?.id !== parentID) return yield* Effect.die(new Error('OpenCode parent identity unavailable'));
     }
     roots.set(session.id, root.id);
     return { session, root };
@@ -38,14 +41,26 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
       const { session, root } = yield* resolveSession(sessionID);
       const key = `prompts:${root.id}`;
       const handled = new Set((yield* ctx.storage.get(key)) ?? []);
+      const replyKey = `reply:${root.id}`;
+      const saved = yield* ctx.storage.get(replyKey);
+      // Older installations stored one string. Keep those pending replies,
+      // and bind new replies to their message before advancing the checkpoint.
+      const replies = typeof saved === 'string' ? [{ text: saved }] : [...(saved ?? [])];
       const history = yield* ctx.session.context({ sessionID: root.id });
       // context contains delivered messages; prompt hooks also see queued or
       // rejected submissions, which must not change the active contract.
-      const users = history.filter((message) => message.type === 'user');
+      const users = history.filter(message => message?.type === 'user' && !message.synthetic && !message.ignored
+        && typeof message.id === 'string' && message.id.trim() && typeof message.text === 'string'
+        && (message.sessionID === undefined || message.sessionID === root.id));
       // IDs identify messages, not delivery order. A queued message can arrive
       // after newer IDs, including after compaction removes earlier context.
-      const fresh = users.filter((message) => !handled.has(message.id));
-      for (const message of fresh) {
+      for (const message of users) {
+        if (handled.has(message.id)) continue;
+        if (replies.some(item => item.id === message.id)) {
+          handled.add(message.id);
+          yield* ctx.storage.set(key, [...handled]);
+          continue;
+        }
         let promoteReview = false;
         if (message === users.at(-1) && root.agent && shouldCheckEditPermission(root.id, message.text, dataDir)) {
           const agent = yield* ctx.agent.get({ agentID: root.agent, location: { directory: root.location.directory } });
@@ -57,20 +72,20 @@ export const openCodeV2Effect = (ctx) => Effect.gen(function* () {
           { sessionID: root.id, messageID: message.id, agent: root.agent,
             model: root.model && { providerID: root.model.providerID, modelID: root.model.id } },
           { parts: [{ type: 'text', text: message.text }] },
-          { directory: root.location.directory, promoteReview }, { dataDir },
+          { directory: root.location.directory, promoteReview, userMessageId: message.id }, { dataDir },
         );
-        const reply = runtimeCommand(message.text) ? response?.text : response?.notice;
+        const reply = response?.query || runtimeCommand(message.text) ? response?.text : response?.notice;
         if (reply) {
-          const pending = yield* ctx.storage.get(`reply:${root.id}`);
-          yield* ctx.storage.set(`reply:${root.id}`, pending ? `${pending}\n${reply}` : reply);
+          replies.push({ id: message.id, text: reply });
+          yield* ctx.storage.set(replyKey, replies);
         }
         handled.add(message.id);
         yield* ctx.storage.set(key, [...handled]);
       }
       let reply;
-      if (consumeReply && sessionID === root.id) {
-        reply = yield* ctx.storage.get(`reply:${root.id}`);
-        if (reply !== undefined) yield* ctx.storage.remove(`reply:${root.id}`);
+      if (consumeReply && sessionID === root.id && replies.length) {
+        reply = replies.map(item => item.text).join('\n');
+        yield* ctx.storage.remove(replyKey);
       }
       return { session, root, reply, state: readState(root.id, dataDir) };
     }));

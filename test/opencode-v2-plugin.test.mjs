@@ -333,3 +333,114 @@ for (const consumer of ['tool', 'child context']) {
     assert.ok(!JSON.stringify(next.system).includes('Checked actions:'));
   });
 }
+
+test('V2 recovers after committing a task but losing the host checkpoint', async t => {
+  const h = await host(t);
+  const context = async () => {
+    const input = { sessionID: 'root', system: [] };
+    await h.run(h.hooks.session.context(input));
+    return input.system[0].text;
+  };
+  const original = h.ctx.storage.set;
+  let interrupted = true;
+  h.ctx.storage.set = (key, value) => interrupted
+    ? Effect.die(new Error('host interrupted before recording progress')) : original(key, value);
+  const text = '$stop-that-shit new review';
+  const messages = h.messages.get('root');
+  messages.push(user('first', text));
+  await assert.rejects(context(), /interrupted/);
+  const previous = readState('root', h.dataDir).contract;
+  assert.equal(previous.mode, 'review');
+  assert.ok(previous.taskId);
+  interrupted = false;
+  await h.run(entry.default.effect(h.ctx));
+  assert.match(await context(), /already started/);
+  assert.deepEqual(readState('root', h.dataDir).contract, previous);
+  const notDelivered = '$stop-that-shit new change';
+  messages.push({ ...user('s', notDelivered), type: 'synthetic' }, { ...user('u', notDelivered), synthetic: true },
+    { ...user('a', notDelivered), sessionID: 'other' }, user('', notDelivered), { ...user('i', notDelivered), ignored: true });
+  await context();
+  assert.deepEqual(readState('root', h.dataDir).contract, previous);
+  messages.push(user('second', text));
+  assert.match(await context(), /Started a new task/);
+  assert.notEqual(readState('root', h.dataDir).contract.taskId, previous.taskId);
+  const journal = path.join(h.dataDir, 'runtime', 'mode-changes', sessionKey('root') + '.jsonl');
+  assert.equal(readJsonl(journal).records.filter(r => r.newTask).length, 2);
+});
+
+test('V2 preserves a batch in order when a reply persists before its message checkpoint', async t => {
+  const h = await host(t);
+  const push = (...items) => h.messages.get('root').push(...items);
+  const context = async () => {
+    const input = { sessionID: 'root', system: [] };
+    await h.run(h.hooks.session.context(input));
+    return input.system[0].text;
+  };
+  push(user('review', '$stop-that-shit new review'));
+  const denied = await h.run(Effect.result(h.hooks.tool['execute.before'](write())));
+  assert.equal(denied.failure._tag, 'Tool.Error');
+  await context();
+  const timeline = user('timeline', '$stop-that-shit timeline');
+  push(timeline, timeline, user('latest', '$stop-that-shit explain latest'));
+  const save = h.ctx.storage.set;
+  h.ctx.storage.set = (key, value) => key === 'prompts:root'
+    ? Effect.die(new Error('checkpoint interrupted')) : save(key, value);
+  await assert.rejects(context(), /checkpoint interrupted/);
+  h.ctx.storage.set = save;
+  await h.run(entry.default.effect(h.ctx));
+  const first = await context();
+  assert.match(first, /Stop That Shit timeline[\s\S]*latest Guard intervention/);
+  assert.equal(first.match(/Stop That Shit timeline/g).length, 1);
+  assert.equal(first.match(/latest Guard intervention/g).length, 1);
+  push(user('again', '$stop-that-shit explain latest'), user('later', '$stop-that-shit timeline'));
+  assert.match(await context(), /latest Guard intervention[\s\S]*Stop That Shit timeline/);
+  assert.doesNotMatch(await context(), /latest Guard intervention|Stop That Shit timeline/);
+});
+
+test('V2 keeps both prior permissions on refusal until confirmed child completion and an explicit retry', async t => {
+  for (const mode of ['review', 'change']) {
+    const h = await host(t);
+    const to = mode === 'review' ? 'change' : 'review';
+    const push = (id, text) => h.messages.get('root').push(user(id, '$stop-that-shit new ' + text));
+    const context = async () => {
+      const input = { sessionID: 'root', system: [] };
+      await h.run(h.hooks.session.context(input));
+      return input.system[0].text;
+    };
+    push('first', mode + ' agents=1');
+    const task = { ...write('run'), tool: 'subagent', input: { agent: 'general', prompt: 'inspect', description: 'inspect' } };
+    await h.run(h.hooks.tool['execute.before'](task));
+    h.sessions.set('child', { id: 'child', parentID: 'root', location: { directory: '/repo' } });
+    await h.run(h.hooks.tool['execute.after']({ ...task, status: 'completed',
+      result: { output: { sessionID: 'child', status: 'running', output: 'running' } } }));
+    const old = readState('root', h.dataDir);
+    await h.emit({ type: 'session.idle', data: { sessionID: 'child' } });
+    push('refused', to);
+    const result = await h.run(Effect.result(h.hooks.tool['execute.before'](write('try'))));
+    assert.equal(result._tag, mode === 'review' ? 'Failure' : 'Success');
+    assert.deepEqual(readState('root', h.dataDir).contract, old.contract);
+    assert.deepEqual(readState('root', h.dataDir).delegation, old.delegation);
+    assert.match(await context(), /existing permissions remain in effect/);
+    await h.emit({ type: 'session.execution.succeeded', data: { sessionID: 'child' } });
+    await h.run(entry.default.effect(h.ctx));
+    assert.doesNotMatch(await context(), /existing permissions remain in effect/);
+    assert.deepEqual(readState('root', h.dataDir).contract, old.contract);
+    push('retry', to);
+    assert.match(await context(), /Started a new task/);
+    assert.equal(readState('root', h.dataDir).contract.mode, to);
+  }
+});
+
+test('V2 carries an older pending text and a new switch audit warning through reload', async t => {
+  const h = await host(t);
+  fs.mkdirSync(path.join(h.dataDir, 'runtime'));
+  fs.writeFileSync(path.join(h.dataDir, 'runtime', 'mode-changes'), 'not a directory');
+  h.storage.set('reply:root', 'Previously queued text');
+  h.messages.get('root').push(user('fresh', '$stop-that-shit new review'));
+  await h.run(h.hooks.tool['execute.before']({ ...write(), tool: 'read' }));
+  await h.run(entry.default.effect(h.ctx));
+  const input = { sessionID: 'root', system: [] };
+  await h.run(h.hooks.session.context(input));
+  assert.match(input.system[0].text, /Previously queued text[\s\S]*MODE_AUDIT_UNAVAILABLE[\s\S]*mode=review/);
+  assert.ok(readState('root', h.dataDir).contract.taskId);
+});

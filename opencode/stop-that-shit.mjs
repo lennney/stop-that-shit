@@ -174,8 +174,8 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     return null;
   }
 
-  async function injectContext(sessionID, info, text) {
-    if (!text || lastInjected.get(sessionID) === text) return;
+  async function injectContext(sessionID, info, text, explicit = false) {
+    if (!text || (!explicit && lastInjected.get(sessionID) === text)) return true;
     const model = info && info.model && info.model.providerID && info.model.modelID
       ? { providerID: info.model.providerID, modelID: info.model.modelID }
       : undefined;
@@ -186,10 +186,13 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
     if (info && info.agent) body.agent = info.agent;
     if (model) body.model = model;
     try {
-      await client.session.prompt({ path: { id: sessionID }, body });
+      const response = await client.session.prompt({ path: { id: sessionID }, body });
+      if (response?.error) throw new Error('OpenCode could not accept plugin context');
       lastInjected.set(sessionID, text);
+      return true;
     } catch (error) {
       await logFailure('context injection', error);
+      return false;
     }
   }
 
@@ -236,21 +239,23 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
       const output = { message: info || {}, parts: [{ type: 'text', text }] };
       const promoteReview = input.agent && shouldCheckEditPermission(controlSessionID, text, dataDir)
         && await agentAllowsEdits(input.agent);
-      result = handleOpenCodeMessage(input, output, { controlSessionID, directory, promoteReview }, { dataDir });
+      result = handleOpenCodeMessage(input, output,
+        { controlSessionID, directory, promoteReview, userMessageId: info.id }, { dataDir });
       lastAppliedMessage.set(controlSessionID, sequence);
     }
     const state = readState(controlSessionID, dataDir);
     const active = contractContext(state.contract, state.delegation, 'active', null, state.storageError);
     const resultText = result && result.kind === 'context' ? result.text : active;
     const contextText = state.directiveError ? `${directiveErrorText(state.directiveError)}\n${resultText}` : resultText;
-    await injectContext(controlSessionID, info, contextText);
-    return resolved.certain;
+    const delivered = await injectContext(controlSessionID, info, contextText, result?.query || result?.notice);
+    return resolved.certain && delivered;
   }
 
   async function handlePartUpdated(part) {
     if (!part || part.type !== 'text' || part.synthetic || part.ignored) return;
-    if (!part.sessionID || !part.messageID) return;
-    const state = trackMessage(part.messageID);
+    if (typeof part.sessionID !== 'string' || !part.sessionID.trim()
+        || typeof part.messageID !== 'string' || !part.messageID.trim()) return;
+    const state = trackMessage(JSON.stringify([part.sessionID, part.messageID]));
     if (state.processed) return;
     await enqueueSession(part.sessionID, async () => {
       // Queued duplicates must check again after the earlier attempt finishes.
@@ -259,11 +264,13 @@ export const StopThatShitPlugin = async ({ client, directory }, options = {}) =>
       const message = await fetchMessage(part.sessionID, part.messageID);
       if (!message) return;
       const info = message.info;
+      if (info.id !== part.messageID || info.sessionID !== part.sessionID) return;
       if (info.role !== 'user') {
         state.processed = true;
         return;
       }
-      const text = promptText(message.parts);
+      const text = promptText(message.parts.filter(item => item?.sessionID === info.sessionID
+        && item.messageID === info.id && typeof item.text === 'string'));
       if (!text) return;
       if (await processUserText(part.sessionID, info, text, state.sequence)) state.processed = true;
     });
