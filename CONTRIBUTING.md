@@ -164,6 +164,9 @@ and `STS_OPENCODE_V2_BIN` to the installed executables, then run
 executable is missing, the wrong major version is supplied, or either check is
 skipped, incomplete, or fails. CI runs this acceptance separately on Linux x64
 using OpenCode 1.18.18 and 2.0.18 archives pinned by version and SHA-512 digest.
+Run `npm run test:hosts -- --global-v1` separately with `STS_OPENCODE_V1_BIN`
+to check a real global plugin install and compare verbatim and quoted inputs.
+This route requires one passing test and does not count toward the two packed hosts.
 
 The packed-plugin checks verify review denial, a permitted read, and a fresh
 process resuming the same session without a new contract. The resumed prompt
