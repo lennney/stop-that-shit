@@ -327,8 +327,8 @@ Policy and approval changes still write only the relevant policy file.
 A native adapter supplies `userMessageId` only for a verified user submission.
 The controller records a digest for ordinary submissions in their own scope.
 Even a prompt that needed no change at the time can look like a correction
-under a later policy. A redelivery reports the current policy without
-reapplying the prompt. Read-only queries do not change session state.
+under a later policy. A redelivery from an earlier turn reports the current
+policy without reapplying the prompt. Read-only queries do not change session state.
 The controller accepts `new <mode>` in a root session and stores a digest of
 that delivery with the result of the switch in the same state update.
 Active or unresolved delegation leaves the task and its permissions intact.
@@ -337,6 +337,12 @@ retry, even with identical text. An ordinary correction retains prior limits.
 The delegation ledger belongs to the session across all of its tasks.
 When a native host assigns an identifier to a whole turn, the adapter
 distinguishes separate inputs before the controller records a receipt.
+Codex also supplies a digest of the turn. Repeating identical text within
+the latest policy turn can mean either a retry or a renewed restriction.
+For example, `review`, `change`, then `review` must stop writes. Only the
+intersection of the current and requested policies can take effect. No
+approval, permission grant or task reset is replayed. A repeated switch
+cannot change limits while delegation is unsettled.
 
 The older v4 runtime treats a v5 root as damaged. It can deny even child
 reads, and cannot claim an unspent child approval. Use a task-aware runtime

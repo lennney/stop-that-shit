@@ -25,10 +25,14 @@ function approvalReply(record, text) {
   return related ? data : null;
 }
 
-function applyPromptReply(state, text, gate) {
-  const items = approvalReply(state.actionApproval, text);
+function clearIncompatibleApproval(state) {
   const { mode, level, dependencyPolicy } = state.contract;
   if (mode !== 'change' || level !== 'guard' || dependencyPolicy !== 'ask') state.actionApproval = null;
+}
+
+function applyPromptReply(state, text, gate) {
+  const items = approvalReply(state.actionApproval, text);
+  clearIncompatibleApproval(state);
   if (!items) return null;
   const reply = gate?.reply(state, items);
   if (reply?.status === 'approved') {
@@ -40,4 +44,4 @@ function applyPromptReply(state, text, gate) {
   return 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
 }
 
-module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
+module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, clearIncompatibleApproval, hasReplyMarker, isNativeReply };

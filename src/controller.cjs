@@ -1,7 +1,7 @@
 'use strict';
 
-const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
-const { deliveryKey, isUserMessage, switchTask } = require('./task-switch.cjs');
+const { defaultContract, intersectPolicy, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
+const { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask } = require('./task-switch.cjs');
 const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
@@ -10,7 +10,7 @@ const { decide } = require('./decision.cjs');
 const { contractTransition, readRuntime, readTimeline, readLatest, recordDecision, recordTransition } = require('./runtime-audit.cjs');
 const { recordAnnotation } = require('./runtime-annotations.cjs');
 const { recoveryState } = require('./state.cjs');
-const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = require('./approval-reply.cjs');
+const { approvalReply, applyPromptReply, clearIncompatibleApproval, hasReplyMarker, isNativeReply } = require('./approval-reply.cjs');
 const scopedState = require('./scoped-state.cjs');
 
 const STATE_STORAGE_ERROR_CODES = new Set([
@@ -158,6 +158,29 @@ function handleRuntimeCommand(command, event, options) {
   return context(runtimeResultText(command, runtime, annotation));
 }
 
+// A host may expose only a turn ID for several user inputs. An identical
+// correction in that turn could be a retry or a fresh request to stop.
+// Preserve the task and every current limit. Never replay an approval.
+function repeatedCorrection(state, parsed, switched) {
+  if (parsed.error || !(parsed.directive || parsed.correction)) return null;
+  if (parsed.newTask && switched !== 'started') return null;
+  if (parsed.newTask && !canTightenRepeatedSwitch(state)) {
+    return promptNotice('This switch was already processed. Delegated work is active or unresolved. The existing permissions remain in effect.',
+      context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning)));
+  }
+  const current = state.scope?.child ? state.childContract : state.contract;
+  const limited = intersectPolicy(current, parsed.contract);
+  if (!contractTransition(current, limited)) return null;
+  if (state.scope?.child) {
+    state.childContract = limited;
+    state.contract = scopedState.effectiveChildContract(state.parentContract, limited);
+  } else state.contract = limited;
+  clearIncompatibleApproval(state);
+  state.lastPromptContext = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
+  return promptNotice('Repeated input in this turn. Kept the task and applied only tighter limits. Use a fresh turn to grant access again.',
+    context(state.lastPromptContext));
+}
+
 function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   if (staleOpenCodePrompt(event)) {
@@ -174,7 +197,14 @@ function handlePrompt(event, state, options = {}) {
     const key = deliveryKey(event);
     // An earlier "fix" may have been a no-op under change, yet widen a later
     // review. Remember even those submissions in the same write as the policy.
-    if (state.promptReceipts?.includes(key) || (!parsed.newTask && state.switchReceipts?.[key])) {
+    const ordinary = state.promptReceipts?.includes(key);
+    const switched = state.switchReceipts?.[key];
+    if (!ordinary && !switched) state.promptTurnKey = event.userTurnKey;
+    else if (event.userTurnKey && state.promptTurnKey === event.userTurnKey) {
+      const correction = repeatedCorrection(state, parsed, switched);
+      if (correction) return correction;
+    }
+    if (ordinary || (!parsed.newTask && switched)) {
       if (parsed.error && state.directiveError?.code === parsed.error.code) {
         return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
       }

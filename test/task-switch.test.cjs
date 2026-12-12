@@ -253,6 +253,22 @@ test('a corrupt ordinary receipt cannot turn a retry into new authority', t => {
   }
 });
 
+test('the optional prompt turn key is always a digest', t => {
+  const { prompt, file, state } = scenario(t);
+  prompt('review', 'old');
+  const raw = JSON.parse(fs.readFileSync(file));
+  for (const invalid of [null, 'raw-turn', ['a'.repeat(64)]]) {
+    assert.throws(() => prompt('change', 'other', { userTurnKey: invalid }), /userTurnKey/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), raw);
+    fs.writeFileSync(file, JSON.stringify({ ...raw, promptTurnKey: invalid }));
+    const before = fs.readFileSync(file);
+    prompt('change', 'new');
+    assert.equal(state().storageError.code, 'STATE_DAMAGED');
+    assert.deepEqual(fs.readFileSync(file), before);
+    fs.writeFileSync(file, JSON.stringify(raw));
+  }
+});
+
 test('a corrupt switch receipt cannot turn a retry into new authority', t => {
   const { prompt, file, state } = scenario(t);
   prompt('new review', 'once');

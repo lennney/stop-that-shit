@@ -126,6 +126,7 @@ function update(event, options, callback, delegationOnly = false) {
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
+      if (current.promptTurnKey) state.promptTurnKey = current.promptTurnKey;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
       if (!scope.child && !state.delegationByAgent && current.delegationByAgent) {
         state.delegationByAgent = current.delegationByAgent;

@@ -23,6 +23,13 @@ function unsettled(delegation) {
   return activity.reservedUpperBound > 0 || activity.unknownResults > 0 || activity.unresolvedReasons.length > 0;
 }
 
+// A started switch has already migrated the child ledgers. Older state
+// without a complete index cannot prove that a repeated switch is safe.
+function canTightenRepeatedSwitch(state) {
+  return Boolean(state.delegationByAgent) && !unsettled(state.delegation)
+    && !Object.values(state.delegationByAgent).some(unsettled);
+}
+
 function switchTask(event, state, next) {
   if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
   const delivery = deliveryKey(event);
@@ -65,4 +72,4 @@ function switchTask(event, state, next) {
   return null;
 }
 
-module.exports = { deliveryKey, isUserMessage, switchTask };
+module.exports = { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask };

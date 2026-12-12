@@ -193,7 +193,9 @@ Use `/stop-that-shit:stop-that-shit` for the Claude Code slash form,
 `/skill:stop-that-shit` for the Pi Skill and `/sts` for Oh My Pi RPC.
 Submit commands while idle. In Codex, corrections during an active turn
 can change the policy. The hook cannot distinguish two identical inputs
-within one turn. Use a fresh turn to repeat the same command deliberately.
+within one turn. Repeating an instruction can tighten limits after another
+correction, but cannot grant access or start another task. Use a fresh turn
+to repeat the same command deliberately.
 The DSH Web Standard integration supplies the Guard separately.
 
 With the candidate CLI, run `sts doctor --host all` to check installation

@@ -446,10 +446,14 @@ function approvalReply(record, text) {
   return related ? data : null;
 }
 
-function applyPromptReply(state, text, gate) {
-  const items = approvalReply(state.actionApproval, text);
+function clearIncompatibleApproval(state) {
   const { mode, level, dependencyPolicy } = state.contract;
   if (mode !== 'change' || level !== 'guard' || dependencyPolicy !== 'ask') state.actionApproval = null;
+}
+
+function applyPromptReply(state, text, gate) {
+  const items = approvalReply(state.actionApproval, text);
+  clearIncompatibleApproval(state);
   if (!items) return null;
   const reply = gate?.reply(state, items);
   if (reply?.status === 'approved') {
@@ -461,7 +465,7 @@ function applyPromptReply(state, text, gate) {
   return 'No one-time approval was accepted: the question is unavailable, expired or does not match. The dependency policy is unchanged.';
 }
 
-module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, hasReplyMarker, isNativeReply };
+module.exports = { PROPOSAL_PREFIX, approvalReply, applyPromptReply, clearIncompatibleApproval, hasReplyMarker, isNativeReply };
 
 },
 "src/contract-transition.cjs": function(module, exports, __require) {
@@ -844,10 +848,13 @@ function narrowContract(parentContract, childContract) {
   if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
     return { ...parent };
   }
-  // A child's local restrictions survive a reset, its previous task does not.
-  if (parent.taskId === undefined) delete child.taskId;
-  else child.taskId = parent.taskId;
-  return {
+  return intersectPolicy(parent, child);
+}
+
+// Intersect two normalized policies without granting authority or importing
+// the proposed task identity. Child inheritance handles its own defaults.
+function intersectPolicy(parent, child) {
+  const limited = {
     ...child,
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
@@ -856,6 +863,9 @@ function narrowContract(parentContract, childContract) {
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };
+  if (parent.taskId === undefined) delete limited.taskId;
+  else limited.taskId = parent.taskId;
+  return limited;
 }
 
 function parseContractPrompt(prompt, previousContract = defaultContract()) {
@@ -948,6 +958,7 @@ module.exports = {
   boundaryContains,
   widensFileBoundary,
   narrowContract,
+  intersectPolicy,
   normalizeContract,
   requestsTaskSwitch,
   parseContractPrompt
@@ -1257,6 +1268,10 @@ function assertControlEvent(event) {
   if (event.kind === 'prompt.submit' && typeof event.prompt !== 'string') {
     throw new TypeError('ControlEvent prompt.submit requires a string prompt.');
   }
+  if (event.userTurnKey !== undefined && (event.kind !== 'prompt.submit'
+      || typeof event.userTurnKey !== 'string' || !/^[0-9a-f]{64}$/.test(event.userTurnKey))) {
+    throw new TypeError('ControlEvent userTurnKey requires a prompt turn digest.');
+  }
   if (event.kind === 'action.before') {
     if (!event.action || typeof event.action !== 'object') {
       throw new TypeError(`ControlEvent ${event.kind} requires an action object.`);
@@ -1337,8 +1352,8 @@ module.exports = {
 "src/controller.cjs": function(module, exports, __require) {
 'use strict';
 
-const { defaultContract, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = __require("src/contracts.cjs");
-const { deliveryKey, isUserMessage, switchTask } = __require("src/task-switch.cjs");
+const { defaultContract, intersectPolicy, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = __require("src/contracts.cjs");
+const { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask } = __require("src/task-switch.cjs");
 const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = __require("src/control-format.cjs");
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
 const delegationState = __require("src/delegation-state.cjs");
@@ -1347,7 +1362,7 @@ const { decide } = __require("src/decision.cjs");
 const { contractTransition, readRuntime, readTimeline, readLatest, recordDecision, recordTransition } = __require("src/runtime-audit.cjs");
 const { recordAnnotation } = __require("src/runtime-annotations.cjs");
 const { recoveryState } = __require("src/state.cjs");
-const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = __require("src/approval-reply.cjs");
+const { approvalReply, applyPromptReply, clearIncompatibleApproval, hasReplyMarker, isNativeReply } = __require("src/approval-reply.cjs");
 const scopedState = __require("src/scoped-state.cjs");
 
 const STATE_STORAGE_ERROR_CODES = new Set([
@@ -1495,6 +1510,29 @@ function handleRuntimeCommand(command, event, options) {
   return context(runtimeResultText(command, runtime, annotation));
 }
 
+// A host may expose only a turn ID for several user inputs. An identical
+// correction in that turn could be a retry or a fresh request to stop.
+// Preserve the task and every current limit. Never replay an approval.
+function repeatedCorrection(state, parsed, switched) {
+  if (parsed.error || !(parsed.directive || parsed.correction)) return null;
+  if (parsed.newTask && switched !== 'started') return null;
+  if (parsed.newTask && !canTightenRepeatedSwitch(state)) {
+    return promptNotice('This switch was already processed. Delegated work is active or unresolved. The existing permissions remain in effect.',
+      context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning)));
+  }
+  const current = state.scope?.child ? state.childContract : state.contract;
+  const limited = intersectPolicy(current, parsed.contract);
+  if (!contractTransition(current, limited)) return null;
+  if (state.scope?.child) {
+    state.childContract = limited;
+    state.contract = scopedState.effectiveChildContract(state.parentContract, limited);
+  } else state.contract = limited;
+  clearIncompatibleApproval(state);
+  state.lastPromptContext = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
+  return promptNotice('Repeated input in this turn. Kept the task and applied only tighter limits. Use a fresh turn to grant access again.',
+    context(state.lastPromptContext));
+}
+
 function handlePrompt(event, state, options = {}) {
   if (state.storageError) return context(`${state.storageError.code}: ${state.storageError.message}`);
   if (staleOpenCodePrompt(event)) {
@@ -1511,7 +1549,14 @@ function handlePrompt(event, state, options = {}) {
     const key = deliveryKey(event);
     // An earlier "fix" may have been a no-op under change, yet widen a later
     // review. Remember even those submissions in the same write as the policy.
-    if (state.promptReceipts?.includes(key) || (!parsed.newTask && state.switchReceipts?.[key])) {
+    const ordinary = state.promptReceipts?.includes(key);
+    const switched = state.switchReceipts?.[key];
+    if (!ordinary && !switched) state.promptTurnKey = event.userTurnKey;
+    else if (event.userTurnKey && state.promptTurnKey === event.userTurnKey) {
+      const correction = repeatedCorrection(state, parsed, switched);
+      if (correction) return correction;
+    }
+    if (ordinary || (!parsed.newTask && switched)) {
       if (parsed.error && state.directiveError?.code === parsed.error.code) {
         return { kind: 'prompt-error', error: parsed.error, message: parsed.error.message };
       }
@@ -3148,6 +3193,7 @@ function update(event, options, callback, delegationOnly = false) {
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
+      if (current.promptTurnKey) state.promptTurnKey = current.promptTurnKey;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
       if (!scope.child && !state.delegationByAgent && current.delegationByAgent) {
         state.delegationByAgent = current.delegationByAgent;
@@ -3647,6 +3693,7 @@ function normalizeState(parsed, facts) {
       delegationPartitionCount: source.delegationPartitionCount
     } : {}),
     ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
+    ...(source.promptTurnKey ? { promptTurnKey: source.promptTurnKey } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
@@ -3707,14 +3754,18 @@ function validPartitions(state) {
       /^[0-9a-f]{24}$/.test(key) && validStoredDelegation(ledger));
 }
 
+function validDigest(key) {
+  return typeof key === 'string' && /^[0-9a-f]{64}$/.test(key);
+}
+
 function validPromptReceipts(receipts) {
   return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
-    && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
+    && receipts.every(validDigest);
 }
 
 function validSwitchReceipts(receipts) {
   return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
-    && Object.entries(receipts).every(([key, outcome]) => /^[0-9a-f]{64}$/.test(key)
+    && Object.entries(receipts).every(([key, outcome]) => validDigest(key)
       && (outcome === 'started' || outcome === 'refused'));
 }
 
@@ -3725,6 +3776,7 @@ function decodeState(parsed, facts = {}) {
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
       || !validPartitions(parsed)
+      || parsed.promptTurnKey !== undefined && !validDigest(parsed.promptTurnKey)
       || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');
@@ -4117,6 +4169,13 @@ function unsettled(delegation) {
   return activity.reservedUpperBound > 0 || activity.unknownResults > 0 || activity.unresolvedReasons.length > 0;
 }
 
+// A started switch has already migrated the child ledgers. Older state
+// without a complete index cannot prove that a repeated switch is safe.
+function canTightenRepeatedSwitch(state) {
+  return Boolean(state.delegationByAgent) && !unsettled(state.delegation)
+    && !Object.values(state.delegationByAgent).some(unsettled);
+}
+
 function switchTask(event, state, next) {
   if (event.agent || state.scope?.child || !isUserMessage(event)) throw new TypeError('Expected a root user submission');
   const delivery = deliveryKey(event);
@@ -4159,7 +4218,7 @@ function switchTask(event, state, next) {
   return null;
 }
 
-module.exports = { deliveryKey, isUserMessage, switchTask };
+module.exports = { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask };
 
 },
 "src/tool-facts.cjs": function(module, exports, __require) {

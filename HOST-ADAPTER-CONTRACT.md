@@ -125,9 +125,13 @@ The [native prompt hook](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
 supplies `turn_id`. [Steering an active turn](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn)
 can submit more than one prompt with that ID. The hook has no individual
 message ID, so the adapter distinguishes different input within a verified
-turn using a digest of the turn ID and exact prompt. Identical input in the
-same turn counts as a redelivery. To intentionally repeat the same command,
-send it in a new turn. Approval still requires a matching registered question.
+turn using a digest of the turn ID and exact prompt. The adapter supplies
+`userTurnKey` as a digest of the host and turn. Identical input in the same
+turn cannot restart a task or restore authority. A repeated restriction can
+still stop writes after an intervening correction. A refused switch stays
+refused and an unsettled delegation keeps its original permissions.
+To deliberately repeat a command in full, send it in a new turn. Approval
+still requires a matching registered question.
 The active task can change only at the root. Child history stays scoped to that child.
 Missing identity leaves the task in place and cannot expose its history.
 

@@ -295,10 +295,13 @@ function narrowContract(parentContract, childContract) {
   if (child.source === 'default' && Object.keys(defaults).every(key => child[key] === defaults[key])) {
     return { ...parent };
   }
-  // A child's local restrictions survive a reset, its previous task does not.
-  if (parent.taskId === undefined) delete child.taskId;
-  else child.taskId = parent.taskId;
-  return {
+  return intersectPolicy(parent, child);
+}
+
+// Intersect two normalized policies without granting authority or importing
+// the proposed task identity. Child inheritance handles its own defaults.
+function intersectPolicy(parent, child) {
+  const limited = {
     ...child,
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
@@ -307,6 +310,9 @@ function narrowContract(parentContract, childContract) {
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };
+  if (parent.taskId === undefined) delete limited.taskId;
+  else limited.taskId = parent.taskId;
+  return limited;
 }
 
 function parseContractPrompt(prompt, previousContract = defaultContract()) {
@@ -399,6 +405,7 @@ module.exports = {
   boundaryContains,
   widensFileBoundary,
   narrowContract,
+  intersectPolicy,
   normalizeContract,
   requestsTaskSwitch,
   parseContractPrompt

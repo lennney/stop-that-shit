@@ -106,6 +106,10 @@ function assertControlEvent(event) {
   if (event.kind === 'prompt.submit' && typeof event.prompt !== 'string') {
     throw new TypeError('ControlEvent prompt.submit requires a string prompt.');
   }
+  if (event.userTurnKey !== undefined && (event.kind !== 'prompt.submit'
+      || typeof event.userTurnKey !== 'string' || !/^[0-9a-f]{64}$/.test(event.userTurnKey))) {
+    throw new TypeError('ControlEvent userTurnKey requires a prompt turn digest.');
+  }
   if (event.kind === 'action.before') {
     if (!event.action || typeof event.action !== 'object') {
       throw new TypeError(`ControlEvent ${event.kind} requires an action object.`);

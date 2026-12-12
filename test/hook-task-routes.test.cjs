@@ -78,6 +78,75 @@ for (const initial of ['change', 'new change']) {
   }
 }
 
+for (const instruction of ['review', 'new review']) {
+  test('repeated Codex ' + instruction + ' can still stop a write within one turn', t => {
+    const { current, submit, tool, changes, stateBytes } = fixture(t, 'codex');
+    const id = 'private-steer-turn';
+    submit(id, instruction);
+    const task = current().contract.taskId;
+    submit(id, 'change');
+    const write = key => tool('Write', key, { file_path: 'test.txt', content: 'text' });
+    assert.equal(write('allowed'), null);
+    const count = changes().length;
+    const response = submit(id, instruction);
+    assert.equal(current().contract.mode, 'review');
+    assert.equal(write('blocked').hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(response.hookSpecificOutput.additionalContext, /tighter limits/);
+    submit(id, 'change');
+    submit(id, instruction);
+    assert.equal(current().contract.taskId, task);
+    assert.equal(current().contract.mode, 'review');
+    assert.equal(changes().length, count + 1);
+    assert.equal(changes().at(-1).newTask, false);
+    assert.doesNotMatch(stateBytes().toString(), /private-steer-turn/);
+    submit('next-turn', 'change');
+    submit(id, instruction);
+    assert.equal(write('allowed-again'), null);
+    assert.equal(current().contract.taskId, task);
+  });
+}
+
+test('same-turn repeats keep tighter file, dependency, hash and delegation limits', t => {
+  const { current, submit, tool } = fixture(t, 'codex');
+  const first = 'new change files=src/** agents=0 deps=allow hash=deny';
+  submit('t', first);
+  const task = current().contract.taskId;
+  submit('t', 'change lock files=src/one.txt|other.txt agents=3 deps=deny hash=allow');
+  submit('t', first);
+  assert.deepEqual(current().contract, {
+    taskId: task, mode: 'change', source: 'directive', level: 'lock',
+    allowedPaths: ['src/one.txt'], agentBudget: 0, dependencyPolicy: 'deny', hashPolicy: 'deny'
+  });
+  assert.equal(tool('Write', 'allow', { file_path: 'src/one.txt', content: 'x' }), null);
+  assert.equal(tool('Write', 'deny', { file_path: 'other.txt', content: 'x' }).hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('a repeated Codex switch cannot override a refusal or change policy during delegated work', t => {
+  const { current, submit, start, post, child } = fixture(t, 'codex');
+  submit('t', 'new review');
+  submit('t', 'change agents=2');
+  start();
+  const currentTask = current().contract;
+  assert.match(submit('t', 'new review').hookSpecificOutput.additionalContext, /Delegated work/);
+  assert.deepEqual(current().contract, currentTask);
+  assert.match(submit('t', 'new answer').hookSpecificOutput.additionalContext, /delegated work/);
+  post('wait_agent', 'matched', { timed_out: false, status: { [child]: { completed: 'done' } } }, { targets: [child] });
+  assert.match(submit('t', 'new answer').hookSpecificOutput.additionalContext, /previously refused/);
+  assert.deepEqual(current().contract, currentTask);
+});
+
+test('repeated Codex steering limits the child without editing its parent', t => {
+  const { current, submit, child, tool } = fixture(t, 'codex');
+  const fields = { agent_id: child };
+  submit('root', 'new change');
+  const before = current().contract;
+  for (const input of ['review guard', 'change off', 'review guard']) submit('c', input, fields);
+  const write = { file_path: 'test.txt', content: 'x' };
+  assert.equal(tool('Write', 'child', write, fields).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(tool('Write', 'root', write), null);
+  assert.deepEqual(current().contract, before);
+});
+
 test('a new Codex steering instruction can explicitly permit work or tighten it with natural language', t => {
   const { current, invoke, submit } = fixture(t, 'codex');
   submit('same', 'review agents=0');
@@ -86,6 +155,10 @@ test('a new Codex steering instruction can explicitly permit work or tighten it 
   invoke({ hook_event_name: 'UserPromptSubmit', turn_id: 'same', prompt: 'Review only.' });
   assert.equal(current().contract.mode, 'review');
   assert.equal(current().contract.agentBudget, 0);
+  submit('same', 'change -- deliberately different');
+  assert.equal(current().contract.mode, 'change');
+  invoke({ hook_event_name: 'UserPromptSubmit', turn_id: 'same', prompt: 'Review only.' });
+  assert.equal(current().contract.mode, 'review');
 });
 
 for (const host of ['codex','claude']) {

@@ -68,6 +68,7 @@ function toControlEvent(input) {
     const turn = verifiedPromptId(input, input.turn_id, input.prompt);
     if (turn && (agent || !input.agent_type)) {
       event.userMessageId = createHash('sha256').update(JSON.stringify([turn, event.prompt])).digest('hex');
+      event.userTurnKey = createHash('sha256').update(JSON.stringify([event.host.family, turn])).digest('hex');
     }
   }
   if (kind === 'action.after') {

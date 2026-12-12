@@ -133,6 +133,7 @@ function normalizeState(parsed, facts) {
       delegationPartitionCount: source.delegationPartitionCount
     } : {}),
     ...(source.promptReceipts ? { promptReceipts: source.promptReceipts } : {}),
+    ...(source.promptTurnKey ? { promptTurnKey: source.promptTurnKey } : {}),
     ...(source.switchReceipts ? { switchReceipts: source.switchReceipts } : {}),
     contract,
     delegation,
@@ -193,14 +194,18 @@ function validPartitions(state) {
       /^[0-9a-f]{24}$/.test(key) && validStoredDelegation(ledger));
 }
 
+function validDigest(key) {
+  return typeof key === 'string' && /^[0-9a-f]{64}$/.test(key);
+}
+
 function validPromptReceipts(receipts) {
   return receipts === undefined || Array.isArray(receipts) && new Set(receipts).size === receipts.length
-    && receipts.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
+    && receipts.every(validDigest);
 }
 
 function validSwitchReceipts(receipts) {
   return receipts === undefined || receipts !== null && typeof receipts === 'object' && !Array.isArray(receipts)
-    && Object.entries(receipts).every(([key, outcome]) => /^[0-9a-f]{64}$/.test(key)
+    && Object.entries(receipts).every(([key, outcome]) => validDigest(key)
       && (outcome === 'started' || outcome === 'refused'));
 }
 
@@ -211,6 +216,7 @@ function decodeState(parsed, facts = {}) {
       || !parsed.contract || typeof parsed.contract !== 'object' || Array.isArray(parsed.contract)
       || !validStoredContract(parsed.contract, parsed.schemaVersion)
       || !validPartitions(parsed)
+      || parsed.promptTurnKey !== undefined && !validDigest(parsed.promptTurnKey)
       || !validPromptReceipts(parsed.promptReceipts) || !validSwitchReceipts(parsed.switchReceipts)
       || parsed.schemaVersion >= LEDGER_VERSION && !validStoredDelegation(parsed.delegation)) {
     throw new SyntaxError('Invalid control state structure');

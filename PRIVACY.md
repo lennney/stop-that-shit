@@ -66,6 +66,9 @@ Task identity and delivery receipts stay in private session state. For each
 identified policy input the receipt stores a SHA-256 digest of the host
 family and native delivery identity. Codex can submit several inputs in one
 turn, so its identity includes a digest of the turn ID and exact prompt.
+The scope also retains a digest of the latest identified Codex policy turn.
+This lets a repeated instruction tighten limits within that turn without
+storing its text or reading the conversation.
 Receipts cover ordinary prompts that could be interpreted differently if
 replayed under a later policy. Switch receipts
 also record whether a task started or the switch was refused. Receipts last
