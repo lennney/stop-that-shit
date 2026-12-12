@@ -37,6 +37,12 @@ diffs, tool output, model responses, or raw session identifiers. Manual labels
 annotation log. The most recent label is used for summaries; prior labels are
 not rewritten.
 
+`timeline` and `explain latest` show local evidence for one session, including
+its previous tasks and child activity. A child sees only its own records.
+History omits tool names, approval details, private task identifiers and
+file paths. It can include derived keys, event IDs, file rule counts and
+manual labels. A Guard response does not establish whether a tool ran.
+
 Session state is separate from these metadata-only runtime events. It includes
 the explicit file boundary, delegation reservations, host action/agent IDs and
 aliases used for correlation, unresolved activity, and directive errors. An

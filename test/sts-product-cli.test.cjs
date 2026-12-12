@@ -217,7 +217,8 @@ test('npm and source archives ship a working CLI, writing cases and generated va
   const dataDir = path.join(directory, 'state');
   const event = recordDecision({ sessionId: 'vm', contract: { mode: 'review', level: 'guard' },
     action: { name: 'edit', mutability: 'write' },
-    decision: { outcome: 'deny_and_explain', reasonCode: 'MODE_FORBIDS_MUTATION' } }, { dataDir });
+    decision: { outcome: 'deny_and_explain', reasonCode: 'MODE_FORBIDS_MUTATION' },
+    responseOutcome: 'permission_deny_returned' }, { dataDir });
   const env = { ...process.env, HOME: directory, USERPROFILE: directory, HERMES_HOME: directory, PATH: '' };
   for (const dir of [path.join(directory, 'package'), released]) {
     const bin = path.join(dir, require(path.join(dir, 'package.json')).bin.sts);
@@ -231,6 +232,11 @@ test('npm and source archives ship a working CLI, writing cases and generated va
     cli(['doctor', '--host', 'bad'], 1);
     assert.match(cli(['case', 'report', event.eventId, '--data-dir', dataDir]), /MODE_FORBIDS_MUTATION/);
     cli(['case', 'report', 'evt_dead', '--data-dir', dataDir], 1);
+    const scope = ['--session-key', sessionKey('vm'), '--data-dir', dataDir];
+    assert.equal(JSON.parse(cli(['timeline', ...scope])).entries[0].event.eventId, event.eventId);
+    assert.equal(JSON.parse(cli(['explain', 'latest', ...scope])).event.eventId, event.eventId);
+    cli(['timeline', '--session-key', '../bad'], 1);
+    cli(['explain', 'latest', '--session-key', 'bad'], 1);
     assert.equal(JSON.parse(cli(['writing', 'list'])).cases.length, 16);
     const id = 'proposal-disclaimer-good';
     assert.match(JSON.parse(cli(['writing', 'show', id])).source, /internal pilot/);

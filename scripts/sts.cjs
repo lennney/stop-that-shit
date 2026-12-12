@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const packageJson = require('../package.json');
 const { narrowContract } = require('../src/contracts.cjs');
-const { readRuntime } = require('../src/runtime-audit.cjs');
+const { readRuntime, readTimeline, readLatest } = require('../src/runtime-audit.cjs');
 const { recordAnnotation } = require('../src/runtime-annotations.cjs');
 const { childStatePath, readState, sessionKey } = require('../src/state.cjs');
 const { validateCaseBundle } = require('./case-bundle-lib.cjs');
@@ -21,12 +21,13 @@ function parseArgs(argv) {
   const positional = [];
   const options = {};
   const valueOptions = { '--data-dir': 'dataDir', '--id': 'id', '--output': 'output',
-    '--host': 'host', '--workspace': 'workspace' };
+    '--host': 'host', '--workspace': 'workspace', '--session-key': 'sessionKey', '--agent-key': 'agentKey' };
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (Object.hasOwn(valueOptions, value)) {
       const argument = argv[++index];
       if (!argument || argument.startsWith('--')) throw new Error(`${value} requires a value`);
+      if (Object.hasOwn(options, valueOptions[value])) throw new Error(`Duplicate option: ${value}`);
       options[valueOptions[value]] = argument;
     } else if (value === '--check-update') options.checkUpdate = true;
     else if (value.startsWith('--')) throw new Error(`unknown option: ${value}`);
@@ -147,6 +148,8 @@ function newCase(id, output) {
 async function main() {
   const { positional, options } = parseArgs(process.argv.slice(2));
   const [command, subcommand, ...rest] = positional;
+  const history = command === 'timeline' || (command === 'explain' && subcommand === 'latest');
+  if (!history && (options.sessionKey || options.agentKey)) throw new Error('Session and agent keys require timeline or explain latest.');
   if (options.workspace && (command !== 'doctor' || !options.host)) throw new Error('--workspace requires doctor --host.');
   if (command === 'doctor' && options.host) {
     if (subcommand) throw new Error('doctor accepts options only.');
@@ -155,7 +158,7 @@ async function main() {
       ...(options.checkUpdate ? await latestRelease() : {}) });
   }
   const reporting = command === 'case' && subcommand === 'report';
-  if (options.host && !reporting) throw new Error('--host requires doctor or case report.');
+  if (options.host && !reporting && !history) throw new Error('--host requires doctor, case report, timeline or explain latest.');
   if (command === 'writing') {
     const result = writingCommand(root, subcommand, rest);
     if (result.passed === false) process.exitCode = 1;
@@ -163,6 +166,12 @@ async function main() {
   }
   const dataDir = resolveDataDir(options.dataDir, options.host);
 
+  if (history) {
+    const ids = command === 'timeline' ? positional.slice(1) : rest;
+    if (ids.length > 1) throw new Error('History requires a single session ID or --session-key.');
+    const scope = { sessionId: ids[0], sessionKey: options.sessionKey, agentKey: options.agentKey };
+    return print(command === 'timeline' ? readTimeline(scope, { dataDir }) : readLatest(scope, { dataDir }));
+  }
   if (command === 'doctor') return print(await doctor(dataDir, options));
   if (command === 'runtime') return print(readRuntime({}, { dataDir }));
   if (command === 'children') {
@@ -202,6 +211,9 @@ async function main() {
     '  npm run sts -- doctor [--check-update] [--data-dir <path>]',
     '  npm run sts -- doctor --host <host|all> [--workspace <path>] [--data-dir <path>]',
     '  npm run sts -- runtime [--data-dir <path>]',
+    '  npm run sts -- timeline <sessionId> [--host <host>] [--data-dir <path>]',
+    '  npm run sts -- explain latest <sessionId> [--host <host>] [--data-dir <path>]',
+    '  Either history command accepts --session-key <key> instead of <sessionId> and --agent-key <key> for one child.',
     '  npm run sts -- children <sessionId> [--data-dir <path>]',
     '  npm run sts -- explain <eventId> [--data-dir <path>]',
     '  npm run sts -- label <eventId> correct|incorrect|inconclusive [--data-dir <path>]',

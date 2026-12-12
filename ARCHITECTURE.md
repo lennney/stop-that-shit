@@ -115,6 +115,12 @@ OMP Extension         ----> OMP Adapter ----------/           |
   start events cannot charge or bind a later reservation; this metadata is not
   active usage or runtime audit data.
 - `src/runtime-audit.cjs` appends and reads metadata-only decision events.
+  History readers use one root session and optionally one child. The timeline
+  merges legacy mode changes, contract transitions and Guard interventions,
+  retaining the latest 30 by instant. Ties use root decisions first, then
+  children in ascending key order, then transitions. Each log keeps append
+  order. `explain latest` selects the last intervention, including watch
+  responses and interventions before a task switch in the same session.
 - `src/runtime-annotations.cjs` appends independent human labels.
 - `src/runtime-storage.cjs` scans JSONL in chunks, preserving UTF-8 characters
   across reads. Event and label readers validate each record before selecting
@@ -131,6 +137,15 @@ partially updating the contract. Runtime queries and label commands follow the
 same first-line boundary. This is syntax validation, not a general interpreter
 of user intent. See [directive entry](INSTALL.md#directive-entry).
 
+The controller marks a history reply with `query: 'timeline'` or
+`query: 'explain latest'` alongside the context text. Adapters must deliver
+each reply in input order, including when a batch also changes the contract.
+These commands read evidence without taking a state lock or consuming an
+approval. An unavailable child identity never grants a root history query.
+The CLI accepts a session ID or a derived `--session-key` with optional
+`--agent-key`. Use `--host` to select its data root or `--data-dir` to
+specify one explicitly.
+
 Codex maps `UserPromptSubmit` to `prompt.submit`, `PreToolUse` to
 `action.before`, `PostToolUse` to `action.after`, and `SessionEnd` to `session.end`.
 Its supported UUID spawn results bind a child; confirmed matching wait results
@@ -138,7 +153,7 @@ release it. The plugin does not register `SubagentStart` or `SubagentStop` for
 Codex. Payloads from older configurations remain ignored.
 
 Codex child state stores only the child's additional restrictions and its own
-delegation ledger. Each child prompt, query, and action resolves an effective
+delegation ledger. Each child directive, status and action resolves an effective
 contract from the latest parent contract plus those restrictions. The stricter
 mode, level, agent budget, file boundary, hash policy, and dependency policy
 wins. A child can therefore narrow authority but cannot promote it, and a later

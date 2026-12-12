@@ -938,9 +938,10 @@ const { inspectDelegation } = __require("src/delegation-state.cjs");
 const defaults = defaultContract();
 
 function runtimeCommand(prompt) {
-  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|runtime(?:[ \t]+all)?|explain[ \t]+(evt_[0-9a-f-]+)|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
+  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|timeline|runtime(?:[ \t]+all)?|explain[ \t]+(?:latest|(evt_[0-9a-f-]+))|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
   if (!match) return null;
   const words = match[1].toLowerCase().split(/\s+/);
+  if (words[1] === 'latest') return { name: 'explain', latest: true };
   return { name: words[0], all: words[1] === 'all', eventId: match[2] || match[3] || null, label: match[4] || null };
 }
 
@@ -1037,6 +1038,58 @@ function runtimeSummaryText(runtime) {
   return lines.join('\n');
 }
 
+function damageLines(result) {
+  return result.damagedRecords ? [`Damaged records ignored: ${result.damagedRecords}`] : [];
+}
+
+function displayLimit(value) {
+  return value === defaults.agentBudget ? 'unlimited' : value ?? 'unrecorded';
+}
+
+function timelineText(timeline) {
+  const lines = timeline.entries.map(entry => {
+    const scope = entry.agentKey ? ` / child ${entry.agentKey}` : '';
+    const prefix = `${entry.occurredAt}${scope} |`;
+    if (entry.kind === 'intervention') {
+      const { decision, eventId, label } = entry.event;
+      return `${prefix} ${decision.reasonCode} · ${decision.responseOutcome} · ${eventId}${label ? ' / ' + label : ''}`;
+    }
+    const changes = Object.entries(entry.changes).map(([key, { from, to }]) => (
+      key === 'files' && from === to ? `files: ${to} rule(s) after edit` : `${key}: ${displayLimit(from)} → ${displayLimit(to)}`
+    ));
+    return `${prefix} ${entry.newTask ? 'New task' : 'Contract changed'} (${entry.source})${changes.length ? ' · ' + changes.join(', ') : ''}`;
+  });
+  return [
+    'Stop That Shit timeline (latest 30 entries, host effect remains unobserved)',
+    ...(lines.length ? lines : ['No contract changes or Guard interventions recorded.']),
+    ...damageLines(timeline)
+  ].join('\n');
+}
+
+function latestText(latest) {
+  if (!latest.event) return [latest.message, ...damageLines(latest)].join('\n');
+  const { eventId, controlState: state, action, contract, decision, label, occurredAt } = latest.event;
+  const { level, mode, hashPolicy, dependencyPolicy, allowedPathCount, agentBudget, reservedUpperBound } = contract;
+  const response = decision.responseOutcome === 'context_returned' ? 'The Guard returned context without denying the action.'
+    : decision.responseOutcome === 'execution_denial_returned' ? 'The Guard returned a pre-execution denial.'
+      : 'The Guard denied permission.';
+  return [
+    `Stop That Shit event ${eventId} (latest Guard intervention, ${occurredAt})`,
+    `State: ${state.toUpperCase()} / ${mode}`,
+    ...(level && hashPolicy && dependencyPolicy ? [
+      `Boundary at the time: level=${level}, hash=${hashPolicy}, deps=${dependencyPolicy}, file rules=${allowedPathCount ?? 'unrecorded'}, agents reserved=${reservedUpperBound ?? '?'}/${displayLimit(agentBudget)}`
+    ] : []),
+    `Why: ${decision.why}`,
+    `Action: ${action.mutability}, paths=${action.pathCount ?? 'unrecorded'}`,
+    ...(isShellAnalysisReason(action.analysisReason) ? [`Analysis: ${SHELL_ANALYSIS_REASONS[action.analysisReason]}`] : []),
+    `Decision: ${decision.policyOutcome} / ${decision.reasonCode}`,
+    `Response: ${decision.responseOutcome}. ${response}`,
+    'Host effect: unobserved',
+    `Label: ${label || 'unlabeled'}`,
+    ...damageLines(latest)
+  ].join('\n');
+}
+
 function runtimeResultText(command, runtime, annotation) {
   if (command.name === 'runtime') return runtimeSummaryText(runtime);
   if (runtime.events.length === 0) return `Stop That Shit runtime event not found: ${command.eventId}`;
@@ -1059,7 +1112,7 @@ function runtimeResultText(command, runtime, annotation) {
   ].join('\n');
 }
 
-module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText };
+module.exports = { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText };
 
 },
 "src/control-protocol.cjs": function(module, exports, __require) {
@@ -1076,15 +1129,34 @@ const EVENT_KINDS = new Set([
   'session.end'
 ]);
 const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']);
-// Only codes produced by the Guard are safe to include in a shareable draft.
-const REASONS = Object.freeze(Object.fromEntries([
-  'SESSION_STATE_UNAVAILABLE', 'APPROVED_LAUNCHER_UNAVAILABLE', 'APPROVAL_QUESTION_INVALID',
-  'STS_LOCK_DAMAGED', 'RECOVERY_READ_ONLY', 'STATE_DAMAGED', 'CONTROL_INACTIVE', 'INVALID_DIRECTIVE',
-  'LIFECYCLE_PROTOCOL_REQUIRED', 'MODE_FORBIDS_MUTATION', 'MUTABILITY_UNPROVEN', 'HASH_NOT_AUTHORIZED',
-  'HYPOTHETICAL_UNREACHABLE', 'WRITE_PATH_UNPROVEN', 'PATH_OUTSIDE_CONTRACT', 'DEPENDENCY_NOT_AUTHORIZED',
-  'UNBOUNDED_DELEGATION', 'DUPLICATE_ACTION_ID', 'DELEGATION_STATE_UNPROVEN', 'DELEGATION_LIFECYCLE_UNPROVEN',
-  'AGENT_BUDGET_EXHAUSTED', 'UNAPPROVED_SCOPE_EXPANSION', 'WITHIN_CONTRACT'
-].map(code => [code, code])));
+// The live decision can mention private paths or a command. History uses
+// only these descriptions, derived from the code retained in the log.
+const DECISION_REASONS = Object.freeze({
+  SESSION_STATE_UNAVAILABLE: 'The Guard could not confirm or save the session state.',
+  APPROVED_LAUNCHER_UNAVAILABLE: 'The Guard could not verify the launcher for the approved operation.',
+  APPROVAL_QUESTION_INVALID: 'The approval question could not be matched to a pending operation.',
+  STS_LOCK_DAMAGED: 'The session lock was damaged.',
+  RECOVERY_READ_ONLY: 'The Guard allowed a read during recovery.',
+  STATE_DAMAGED: 'The saved contract was damaged and recovery allowed only reads.',
+  CONTROL_INACTIVE: 'The session had no active enforcing contract.',
+  INVALID_DIRECTIVE: 'The active directive needed correction before delegation.',
+  LIFECYCLE_PROTOCOL_REQUIRED: 'The host could not establish whether the action respects the agent limit.',
+  MODE_FORBIDS_MUTATION: 'The task mode allowed only read-only work.',
+  MUTABILITY_UNPROVEN: 'The Guard could not confirm that the action was read-only.',
+  HASH_NOT_AUTHORIZED: 'The contract did not authorize hashing.',
+  HYPOTHETICAL_UNREACHABLE: 'The proposed hardening had no supported reachable input.',
+  WRITE_PATH_UNPROVEN: 'The Guard could not confirm that all targets were within the allowed files.',
+  PATH_OUTSIDE_CONTRACT: 'At least one target was outside the allowed files.',
+  DEPENDENCY_NOT_AUTHORIZED: 'The contract did not authorize the dependency change.',
+  UNBOUNDED_DELEGATION: 'The number of delegated tasks had no proven bound.',
+  DUPLICATE_ACTION_ID: 'The host reused an accepted action identifier.',
+  DELEGATION_STATE_UNPROVEN: 'Earlier delegated work had no confirmed bound.',
+  DELEGATION_LIFECYCLE_UNPROVEN: 'The host could restart a worker without identifying its completion.',
+  AGENT_BUDGET_EXHAUSTED: 'The requested work would exceed the remaining agent capacity.',
+  UNAPPROVED_SCOPE_EXPANSION: 'The proposed expansion lacked authorization.',
+  WITHIN_CONTRACT: 'The action was within the active contract.'
+});
+const REASONS = Object.freeze(Object.fromEntries(Object.keys(DECISION_REASONS).map(code => [code, code])));
 
 function isDecisionReason(value) {
   return typeof value === 'string' && Object.hasOwn(REASONS, value);
@@ -1208,6 +1280,7 @@ function assertControlEvent(event) {
 }
 
 module.exports = {
+  DECISION_REASONS,
   REASONS,
   isDecisionReason,
   SHELL_ANALYSIS_REASONS,
@@ -1224,12 +1297,12 @@ module.exports = {
 'use strict';
 
 const { defaultContract, parseContractPrompt, widensFileBoundary } = __require("src/contracts.cjs");
-const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = __require("src/control-format.cjs");
+const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = __require("src/control-format.cjs");
 const { REASONS, assertControlEvent, supportsLifecycleFacts } = __require("src/control-protocol.cjs");
 const delegationState = __require("src/delegation-state.cjs");
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = __require("src/decision.cjs");
-const { readRuntime, recordDecision, recordModeChange } = __require("src/runtime-audit.cjs");
+const { readRuntime, readTimeline, readLatest, recordDecision, recordModeChange } = __require("src/runtime-audit.cjs");
 const { recordAnnotation } = __require("src/runtime-annotations.cjs");
 const { recoveryState } = __require("src/state.cjs");
 const { approvalReply, applyPromptReply, hasReplyMarker, isNativeReply } = __require("src/approval-reply.cjs");
@@ -1348,13 +1421,21 @@ function ordinaryScope(event, options) {
   return scopedState.resolve(event, options).available ? event : { sessionId: event.sessionId };
 }
 
-function handleRuntimeCommand(command, event, state, options) {
-  if (command.name === 'status') return context(statusText(state, event.agent));
+function handleRuntimeCommand(command, event, options) {
+  if (command.name === 'status') return context(statusText(scopedState.read(ordinaryScope(event, options), options), event.agent));
+  const history = command.name === 'timeline' ? 'timeline' : command.latest ? 'explain latest' : null;
+  if (event.agent && !scopedState.resolve(event, options).available) {
+    return { ...context('Stop That Shit child history is unavailable.'), ...(history ? { query: history } : {}) };
+  }
   const query = {};
   if (command.eventId) query.eventId = command.eventId;
-  else if (!command.all) {
+  if (event.agent || (!command.eventId && !command.all)) {
     query.sessionId = event.sessionId;
     if (event.agent) query.agentId = event.agent.agentId;
+  }
+  if (history) {
+    const text = command.latest ? latestText(readLatest(query, options)) : timelineText(readTimeline(query, options));
+    return { ...context(text), query: history };
   }
   const runtime = readRuntime(query, options);
   const annotation = command.name === 'label' && runtime.events.length
@@ -1622,10 +1703,7 @@ function handleControlEvent(rawEvent, options = {}) {
   switch (event.kind) {
     case 'prompt.submit': {
       const command = runtimeCommand(event.prompt);
-      if (command) {
-        const state = scopedState.read(ordinaryScope(event, options), options);
-        return handleRuntimeCommand(command, event, state, options);
-      }
+      if (command) return handleRuntimeCommand(command, event, options);
       try {
         return event.agent
           ? handleScopedPrompt(event, options)
@@ -2455,8 +2533,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const pluginVersion = __require("package.json").version;
-const { REASONS, PROTOCOL_VERSION, isShellAnalysisReason } = __require("src/control-protocol.cjs");
-const { controlState, defaultContract } = __require("src/contracts.cjs");
+const { REASONS, DECISION_REASONS, PROTOCOL_VERSION, MUTABILITIES, isDecisionReason, isShellAnalysisReason } = __require("src/control-protocol.cjs");
+const { controlState, defaultContract, MODES, LEVELS, HASH_POLICIES, SCOPE_POLICIES } = __require("src/contracts.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
 const { readAnnotations } = __require("src/runtime-annotations.cjs");
 const { appendJsonl, scanJsonl, runtimeRoot } = __require("src/runtime-storage.cjs");
@@ -2578,10 +2656,8 @@ function recordDecision(facts, options = {}) {
   }
 }
 
-function eventFiles(query, options) {
+function allEventFiles(options) {
   const root = runtimeRoot(options);
-  if (query.sessionId) return [eventPath(query.sessionId, options)];
-  if (query.sessionKey) return [path.join(root, `${query.sessionKey}.jsonl`)];
   const files = [];
   for (const directory of [root, path.join(root, 'children')]) {
     if (!fs.existsSync(directory)) continue;
@@ -2599,19 +2675,36 @@ function eventFiles(query, options) {
   return files.sort();
 }
 
-function childEventFiles(query, options) {
-  const agentId = query.agentId;
-  if (agentId) return [agentEventPath(query.sessionId, sessionKey(agentId), options)];
-  if (query.agentKey) return [agentEventPath(query.sessionId, query.agentKey, options)];
-  if (!query.sessionId) return [];
-  const directory = path.join(runtimeRoot(options), 'children', sessionKey(query.sessionId));
+const validKey = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
+
+function scopeKey(name, id, key) {
+  if (key !== undefined && id === undefined && validKey(key)) return key;
+  if (id !== undefined && key === undefined && typeof id === 'string' && id.trim()
+      && (name !== 'agent' || Buffer.byteLength(id) <= 4096)) return sessionKey(id);
+  throw new TypeError(`Provide the ${name} ID or a 24-character hexadecimal --${name}-key.`);
+}
+
+function historyScope(query) {
+  const key = scopeKey('session', query.sessionId, query.sessionKey);
+  const child = query.agentId !== undefined || query.agentKey !== undefined;
+  return { sessionKey: key, ...(child ? { agentKey: scopeKey('agent', query.agentId, query.agentKey) } : {}) };
+}
+
+function eventFiles(scope, options) {
+  if (!scope) return allEventFiles(options).map(file => ({ file }));
+  const root = runtimeRoot(options);
+  const directory = path.join(root, 'children', scope.sessionKey);
+  if (scope.agentKey) return [{ file: path.join(directory, scope.agentKey + '.jsonl'), agentKey: scope.agentKey }];
+  const files = [{ file: path.join(root, scope.sessionKey + '.jsonl') }];
   try {
-    return fs.readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-      .sort().map(name => path.join(directory, name));
+    for (const name of fs.readdirSync(directory).sort()) {
+      const agentKey = path.basename(name, '.jsonl');
+      if (name.endsWith('.jsonl') && validKey(agentKey)) files.push({ file: path.join(directory, name), agentKey });
+    }
   } catch (error) {
-    if (error && error.code === 'ENOENT') return [];
-    throw error;
+    if (error.code !== 'ENOENT') throw error;
   }
+  return files;
 }
 
 function summarize(events, annotations, damagedRecords) {
@@ -2654,20 +2747,25 @@ function byInstant(left, right) {
   return Date.parse(left.occurredAt) - Date.parse(right.occurredAt);
 }
 
+const interventions = new Set(['context_returned', 'permission_deny_returned', 'execution_denial_returned']);
+
 function readRuntime(query = {}, options = {}) {
   let events = [];
   let damagedRecords = 0;
-  const files = query.agentId || query.agentKey
-    ? childEventFiles(query, options)
-    : [...eventFiles(query, options), ...childEventFiles(query, options)];
-  for (const file of files) {
+  const scoped = query.sessionId !== undefined || query.sessionKey !== undefined
+    || query.agentId !== undefined || query.agentKey !== undefined;
+  const scope = scoped ? historyScope(query) : null;
+  for (const { file, agentKey } of eventFiles(scope, options)) {
     const parsed = scanJsonl(file, event => {
-      if (!isRuntimeEvent(event)) {
+      if (!isRuntimeEvent(event)
+          || (scope && event.sessionKey !== undefined && event.sessionKey !== scope.sessionKey)
+          || (scope && (agentKey ? event.agent?.agentKey !== agentKey : event.agent !== undefined))) {
         damagedRecords += 1;
         return;
       }
       // Retain only selected events, while still counting damage in the whole log.
-      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)) events.push(event);
+      if (query.limit !== 0 && (!query.eventId || event.eventId === query.eventId)
+          && (!query.interventionsOnly || interventions.has(event.decision.responseOutcome))) events.push(event);
     });
     damagedRecords += parsed.damaged;
   }
@@ -2684,7 +2782,75 @@ function readRuntime(query = {}, options = {}) {
   return { schemaVersion: 1, ...result, annotations };
 }
 
-module.exports = { readRuntime, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };
+const outcomes = new Set(['allow', 'report_and_defer', 'require_user_approval', 'deny_and_explain']);
+const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+// Old logs can contain free-form tool names and extra fields. Project the
+// same metadata for CLI JSON and host replies, including on imported logs.
+function interventionView(event) {
+  const { action, contract, decision } = event;
+  const reasonCode = isDecisionReason(decision.reasonCode) ? decision.reasonCode : 'unrecorded';
+  const why = reasonCode === REASONS.MODE_FORBIDS_MUTATION && ['answer', 'review', 'monitor'].includes(contract.mode)
+    ? `${contract.mode} authorizes read-only work.` : DECISION_REASONS[reasonCode] || 'No recognized reason was recorded.';
+  return {
+    eventId: event.eventId, occurredAt: new Date(event.occurredAt).toISOString(),
+    controlState: event.controlState, label: event.label,
+    ...(event.agent ? { agent: { agentKey: event.agent.agentKey } } : {}),
+    action: {
+      mutability: MUTABILITIES.has(action.mutability) ? action.mutability : 'unknown',
+      pathCount: count(action.pathCount),
+      ...(isShellAnalysisReason(action.analysisReason) ? { analysisReason: action.analysisReason } : {})
+    },
+    contract: {
+      mode: MODES.has(contract.mode) ? contract.mode : 'unconfirmed',
+      level: LEVELS.has(contract.level) ? contract.level : null,
+      hashPolicy: HASH_POLICIES.has(contract.hashPolicy) ? contract.hashPolicy : null,
+      dependencyPolicy: SCOPE_POLICIES.has(contract.dependencyPolicy) ? contract.dependencyPolicy : null,
+      allowedPathCount: count(contract.allowedPathCount), agentBudget: count(contract.agentBudget),
+      reservedUpperBound: count(contract.reservedUpperBound)
+    },
+    decision: {
+      policyOutcome: outcomes.has(decision.policyOutcome) ? decision.policyOutcome : 'unrecorded',
+      reasonCode, why,
+      responseOutcome: decision.responseOutcome, hostEffect: 'unobserved'
+    }
+  };
+}
+
+function readLatest(query, options = {}) {
+  const scope = historyScope(query);
+  const runtime = readRuntime({ ...scope, interventionsOnly: true, limit: 1 }, options);
+  const event = runtime.events[0] ? interventionView(runtime.events[0]) : null;
+  return { schemaVersion: 1, ...scope, event, damagedRecords: runtime.summary.damagedRecords,
+    ...(!event ? { message: 'Stop That Shit has no recorded Guard intervention in this scope.' } : {}) };
+}
+
+function readTimeline(query, options = {}) {
+  const scope = historyScope(query);
+  const runtime = readRuntime({ ...scope, interventionsOnly: true, limit: 30 }, options);
+  const entries = runtime.events.map(interventionView).map(event => ({
+    kind: 'intervention', occurredAt: event.occurredAt, ...(event.agent ? { agentKey: event.agent.agentKey } : {}), event
+  }));
+  let damagedRecords = runtime.summary.damagedRecords;
+  const directory = path.join(runtimeRoot(options), 'mode-changes');
+  // On Windows a non-directory ancestor can look like a missing file.
+  const stat = fs.statSync(directory, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) damagedRecords += 1;
+  else if (stat) {
+    const parsed = scanJsonl(path.join(directory, scope.sessionKey + '.jsonl'), row => {
+      const change = readTransition(row);
+      if (!change || (row.sessionKey !== undefined && row.sessionKey !== scope.sessionKey)) damagedRecords += 1;
+      else if (!scope.agentKey || change.agentKey === scope.agentKey) entries.push(change);
+    });
+    damagedRecords += parsed.damaged;
+  }
+  // Equal instants retain root then sorted child logs, then the transition
+  // journal. Each file keeps its append order.
+  entries.sort(byInstant);
+  return { schemaVersion: 1, ...scope, entries: entries.slice(-30), damagedRecords };
+}
+
+module.exports = { readRuntime, readTimeline, readLatest, recordDecision, recordModeChange, contractTransition, recordTransition, readTransition };
 
 },
 "src/runtime-storage.cjs": function(module, exports, __require) {
