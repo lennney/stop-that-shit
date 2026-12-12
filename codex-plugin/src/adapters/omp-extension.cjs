@@ -6,7 +6,7 @@ const { sessionKey } = require('../state.cjs');
 const { handleControlEvent } = require('../controller.cjs');
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleOmpPrompt, handleOmpTool, handleOmpToolAfter, handleOmpLifecycle, PARENT_LINK_ERROR } = require('./omp-hooks.cjs');
-const { isPiControlInput } = require('./pi-hooks.cjs');
+const { isControlInput } = require('../extension-prompt.cjs');
 
 // OMP initializes ordinary children in the same module graph. Record authority
 // before persistence: its event bus logs listener I/O errors and keeps going.
@@ -81,7 +81,7 @@ function registerOmpExtension(pi, options) {
         return { handled: true };
       }
       if (!ctx.isIdle()) {
-        if (!isPiControlInput(event.text, { sessionId: current.rootSessionId }, options)) return {};
+        if (!isControlInput(event.text, { sessionId: current.rootSessionId }, options)) return {};
         feedback(ctx, 'Stop That Shit contract changes are not applied mid-turn. Submit the instruction again after OMP is idle.');
         return { handled: true };
       }

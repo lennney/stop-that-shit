@@ -119,6 +119,8 @@ test('V2 reconciles joined and background subagents without treating shutdown as
   await h.run(h.hooks.tool['execute.before'](call('second')));
   h.sessions.set('child2', { id: 'child2', parentID: 'root', location: { directory: '/repo' } });
   await h.run(h.hooks.tool['execute.after']({ ...call('second'), status: 'completed', result: { output: { sessionID: 'child2', status: 'running', output: 'running' } } }));
+  await h.emit({ type: 'session.idle', data: { sessionID: 'child2' } });
+  await h.emit({ type: 'session.execution.succeeded', data: { sessionID: 'child1' } });
   await h.emit({ type: 'session.execution.interrupted', data: { sessionID: 'child2', reason: 'shutdown' } });
   assert.equal((await h.run(Effect.result(h.hooks.tool['execute.before'](call('third')))))._tag, 'Failure');
   await h.emit({ type: 'session.execution.succeeded', data: { sessionID: 'child2' } });

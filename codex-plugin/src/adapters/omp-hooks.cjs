@@ -2,7 +2,7 @@
 
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleControlEvent } = require('../controller.cjs');
-const { normalizePiPrompt } = require('./pi-hooks.cjs');
+const { normalizeSkillPrompt } = require('../extension-prompt.cjs');
 const { classifyOmpAction } = require('./omp-tool-classifier.cjs');
 
 const PARENT_LINK_ERROR = 'PARENT_LINK_DAMAGED: the saved parent session link cannot be read. Read-only recovery is active. Restore the link from a known-good backup or start a new root session. The damaged file is preserved.';
@@ -24,7 +24,7 @@ function handleOmpPrompt(input, context, options = {}) {
   };
   if (context.rootSessionId && context.rootSessionId !== context.sessionId) return { kind: 'none' };
   return handleControlEvent({
-    ...eventBase('prompt.submit', context), prompt: normalizePiPrompt(input.text)
+    ...eventBase('prompt.submit', context), prompt: normalizeSkillPrompt(input.text)
   }, options);
 }
 
