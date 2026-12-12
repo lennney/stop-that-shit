@@ -12,7 +12,8 @@ const {
   toSubagentStartEvent,
   toSubagentStopEvent
 } = require('../src/adapters/opencode-hooks.cjs');
-const { contractContext, handleControlEvent } = require('../src/controller.cjs');
+const { contractContext } = require('../src/control-format.cjs');
+const { handleControlEvent } = require('../src/controller.cjs');
 const { readState, updateSession } = require('../src/state.cjs');
 
 const CONTEXT_PREFIX = 'Stop That Shit context:';

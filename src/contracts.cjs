@@ -18,6 +18,11 @@ function defaultContract() {
   };
 }
 
+function controlState(contract) {
+  if (contract.level === 'off') return 'off';
+  return contract.level === 'watch' ? 'observing' : 'armed';
+}
+
 function directiveHead(prompt, matchEnd) {
   const tail = prompt.slice(matchEnd).replace(/^[ \t]+/, '');
   const boundaries = [tail.indexOf('--'), tail.search(/:(?=\s|$)/), tail.indexOf('\n')]
@@ -253,6 +258,12 @@ function boundaryContains(container, candidate) {
   return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
 }
 
+function widensFileBoundary(previous, next) {
+  if (previous === null) return false;
+  if (!Array.isArray(next)) return true;
+  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+}
+
 function narrowContract(parentContract, childContract) {
   const parent = normalizeContract(parentContract);
   const child = normalizeContract(childContract);
@@ -358,7 +369,9 @@ module.exports = {
   MODES,
   DEFAULT_AGENT_LIMIT,
   defaultContract,
+  controlState,
   boundaryContains,
+  widensFileBoundary,
   narrowContract,
   normalizeContract,
   parseContractPrompt

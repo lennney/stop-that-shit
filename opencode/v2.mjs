@@ -6,7 +6,8 @@ import { allowsHostPromotion, directiveErrorText, resolveDataDir } from './runti
 const require = createRequire(import.meta.url);
 const { handleOpenCodeMessage, handleOpenCodeSessionEnd, toSubagentStopEvent } = require('../src/adapters/opencode-hooks.cjs');
 const { toV2ActionEvent, toV2ActionAfterEvent } = require('../src/adapters/opencode-v2-hooks.cjs');
-const { contractContext, handleControlEvent, runtimeCommand } = require('../src/controller.cjs');
+const { contractContext, runtimeCommand } = require('../src/control-format.cjs');
+const { handleControlEvent } = require('../src/controller.cjs');
 const { readState, updateSession } = require('../src/state.cjs');
 
 export const openCodeV2Effect = (ctx) => Effect.gen(function* () {

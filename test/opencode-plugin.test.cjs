@@ -671,6 +671,24 @@ test('subagent messages do not advance the root contract', async (t) => {
   );
 });
 
+test('a status reply preserves review and the next quoted query restores the active context', async t => {
+  const messages = {
+    review: message('root', 'review', '$stop-that-shit review agents=2 files=src/**'),
+    status: message('root', 'status', '$stop-that-shit:stop-that-shit status'),
+    quoted: message('root', 'quoted', 'Explain "$stop-that-shit status".')
+  };
+  const { client, dataDir, hooks } = await plugin(t, { root: { id: 'root' } }, messages);
+  await sendPartEvent(hooks, messages.review.parts[0]);
+  const previous = readState('root', dataDir).contract;
+  const active = client.prompts.at(-1).parts[0].text;
+  assert.match(active, /Stop That Shit \(active\): mode=review; agents=0\/2/);
+  await sendPartEvent(hooks, messages.status.parts[0]);
+  assert.match(client.prompts.at(-1).parts[0].text, /Stop That Shit status\nState: ARMED \/ review/);
+  await sendPartEvent(hooks, messages.quoted.parts[0]);
+  assert.equal(client.prompts.at(-1).parts[0].text, active);
+  assert.deepEqual(readState('root', dataDir).contract, previous);
+});
+
 test('a quoted directive mention does not advance the review contract', async (t) => {
   const sessions = { root: { id: 'root' } };
   const messages = {

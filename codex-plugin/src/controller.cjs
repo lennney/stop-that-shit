@@ -1,7 +1,8 @@
 'use strict';
 
-const { DEFAULT_AGENT_LIMIT, boundaryContains, parseContractPrompt } = require('./contracts.cjs');
-const { SHELL_ANALYSIS_REASONS, isShellAnalysisReason, assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
+const { defaultContract, parseContractPrompt, widensFileBoundary } = require('./contracts.cjs');
+const { contractContext, decisionMessage, runtimeCommand, runtimeResultText, statusText } = require('./control-format.cjs');
+const { assertControlEvent, supportsLifecycleFacts } = require('./control-protocol.cjs');
 const delegationState = require('./delegation-state.cjs');
 const { inspectDelegation, applyDelegationFact } = delegationState;
 const { decide } = require('./decision.cjs');
@@ -44,7 +45,7 @@ function temporaryStateDenial(event, options, error, state = null) {
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
     action: { ...event.action, delegationCount: Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1 },
-    contract: state ? state.contract : { mode: 'unconfirmed', level: 'watch' },
+    contract: state ? state.contract : defaultContract(),
     delegation: state && state.delegation,
     decision: result,
     responseOutcome,
@@ -110,143 +111,18 @@ function coordinatedUpdate(event, options, update) {
     () => updateSession(event.sessionId, options.dataDir, update));
 }
 
-function contractFields(contract, summary) {
-  const limit = Number.isSafeInteger(contract.agentBudget) && contract.agentBudget >= 0 ? contract.agentBudget : DEFAULT_AGENT_LIMIT;
-  return `mode=${contract.mode}; agents=${summary.reservedUpperBound}/${limit} reserved${summary.unresolvedReasons.length ? '; count unproven' : ''}; hash=${contract.hashPolicy || 'deny'}; deps=${contract.dependencyPolicy || 'ask'}; files=${Array.isArray(contract.allowedPaths) ? contract.allowedPaths.join('|') : 'unbounded'}.`;
-}
-
-function contractContext(contract, delegation = {}, phase = 'active', directiveWarning = null, storageError = null) {
-  if (contract.source === 'recovery' && storageError) return `${storageError.code}: ${storageError.message}`;
-  if (contract.source === 'recovery') return 'STATE_DAMAGED: the saved contract is unavailable. Read-only recovery is active. Restore a known-good backup or start a new host session; the damaged file is preserved.';
-  if (typeof delegation === 'string') {
-    phase = delegation;
-    delegation = {};
-  }
-  if (contract.level === 'off') {
-    return [
-      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-      'Stop That Shit is disabled for this session. No plugin decision is being enforced.'
-    ].filter(Boolean).join(' ');
-  }
-  if (contract.mode === 'unconfirmed') {
-    return [
-      directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-      'Stop That Shit is in watch-only mode because no task mode is confirmed.',
-      'Use $stop-that-shit review for read-only work, or change for implementation. The default fast path relies on the Stop Ladder and does not claim a full machine contract.',
-      'Do not claim that mutations are being blocked until a mode is confirmed.'
-    ].filter(Boolean).join(' ');
-  }
-
-  return [
-    directiveWarning && directiveWarning.message ? `Warning: ${directiveWarning.message}` : null,
-    `Stop That Shit (${phase}): ${contractFields(contract, inspectDelegation(delegation))}`,
-    'Stop Ladder: Is it requested? Is it necessary? What reachable evidence proves that? Would omission fail the current acceptance?',
-    'Report real findings even when implementation is not authorized.',
-    'Before expanding scope, name reachable evidence, failure if omitted, and the fact that changes the next action.',
-    'Harness interception coverage is a guardrail, not a security boundary.'
-  ].filter(Boolean).join(' ');
-}
-
-const FAMILY_NAMES = { I: 'INTENT', H: 'HASH', S: 'SCOPE', T: 'THRASH' };
-
-function activeControlState(contract) {
-  if (contract.level === 'off') return 'OFF';
-  return contract.level === 'watch' ? 'OBSERVING' : 'ARMED';
-}
-
-function decisionMessage(result, contract, event, responseOutcome, analysisReason) {
-  const observing = responseOutcome === 'context_returned';
-  const executionDenial = responseOutcome === 'execution_denial_returned';
-  const lines = [
-    `${observing ? 'WATCH' : 'STOP'} / ${FAMILY_NAMES[result.family] || result.family || 'CONTROL'}`,
-    observing
-      ? 'Guard returned context; it did not deny the action.'
-      : executionDenial ? 'Guard returned a pre-execution denial.' : 'Guard returned permission deny.',
-    `Reason: ${result.reasonCode}`,
-    ...(result.explanation ? [`Detail: ${result.explanation}`] : []),
-    `Code: ${result.family}/${result.reasonCode}`,
-    `State: ${activeControlState(contract)} / ${contract.mode}`
-  ];
-  if (event) lines.push(`Event: ${event.eventId}`);
-  if (result.nextStep) lines.push(`Next: ${result.nextStep}`);
-  return lines.join('\n');
-}
-
-function runtimeCommand(prompt) {
-  const match = /^(?:[ \t]*\r?\n)* {0,3}\$(?:stop-that-shit:)?stop-that-shit[ \t]+(status|runtime(?:[ \t]+all)?|explain[ \t]+(evt_[0-9a-f-]+)|label[ \t]+(evt_[0-9a-f-]+)[ \t]+(correct|incorrect|inconclusive))[ \t]*(?:\r?\n[ \t]*)*$/i.exec(prompt);
-  if (!match) return null;
-  const words = match[1].toLowerCase().split(/\s+/);
-  return { name: words[0], all: words[1] === 'all', eventId: match[2] || match[3] || null, label: match[4] || null };
-}
-
-function runtimeSummaryText(runtime) {
-  const { summary } = runtime;
-  const labels = summary.labels;
-  const lines = [
-    'Stop That Shit runtime (host effect remains unobserved)',
-    `Checked actions: ${summary.checkedActions}`,
-    `Context responses: ${summary.contextResponses}`,
-    `Permission-deny responses: ${summary.permissionDenyResponses}`
-  ];
-  if (summary.executionDenialResponses) {
-    lines.push(`Execution-denial responses: ${summary.executionDenialResponses}`);
-  }
-  lines.push(
-    `Labels: correct=${labels.correct}; incorrect=${labels.incorrect}; inconclusive=${labels.inconclusive}`,
-    `Damaged records ignored: ${summary.damagedRecords}`
-  );
-  return lines.join('\n');
-}
-
 function handleRuntimeCommand(command, event, state, options) {
-  if (command.name === 'status') {
-    const summary = inspectDelegation(state.delegation);
-    return context([
-      'Stop That Shit status',
-      ...(event.agent ? [`Agent: ${event.agent.agentId}`] : []),
-      `State: ${activeControlState(state.contract)} / ${state.contract.mode}`,
-      contractFields(state.contract, summary),
-      `Authority source: ${state.contract.source || 'unconfirmed'}`,
-      ...(state.storageError ? [`${state.storageError.code}: ${state.storageError.message}`] : []),
-      ...(state.directiveError ? [`Directive error: ${state.directiveError.code}: ${state.directiveError.message}`] : []),
-      ...(summary.unresolvedReasons.length
-        ? [`Unresolved activity: ${summary.unresolvedReasons.join(', ')}. A confirmed completion or a new host session is required; do not reset the ledger.`] : []),
-      'Host effect: unobserved',
-      'Use runtime for checked-action and Guard-response counts.'
-    ].join('\n'));
+  if (command.name === 'status') return context(statusText(state, event.agent));
+  const query = {};
+  if (command.eventId) query.eventId = command.eventId;
+  else if (!command.all) {
+    query.sessionId = event.sessionId;
+    if (event.agent) query.agentId = event.agent.agentId;
   }
-  if (command.name === 'runtime') {
-    const query = command.all ? {} : event.agent
-      ? { sessionId: event.sessionId, agentId: event.agent.agentId }
-      : { sessionId: event.sessionId };
-    return context(runtimeSummaryText(readRuntime(query, options)));
-  }
-  const runtime = readRuntime({ eventId: command.eventId }, options);
-  if (runtime.events.length === 0) return context(`Stop That Shit runtime event not found: ${command.eventId}`);
-  if (command.name === 'label') {
-    const annotation = recordAnnotation(command.eventId, command.label, options);
-    return context(annotation
-      ? `Stop That Shit label recorded: ${command.eventId} = ${command.label}`
-      : `Stop That Shit could not record label for ${command.eventId}.`);
-  }
-  const found = runtime.events[0];
-  return context([
-    `Stop That Shit event ${found.eventId}`,
-    `State: ${found.controlState.toUpperCase()} / ${found.contract.mode}`,
-    `Action: ${found.action.toolName} (${found.action.mutability}); paths=${found.action.pathCount}`,
-    ...(isShellAnalysisReason(found.action.analysisReason)
-      ? [`Analysis: ${SHELL_ANALYSIS_REASONS[found.action.analysisReason]}`] : []),
-    `Decision: ${found.decision.policyOutcome} / ${found.decision.reasonCode}`,
-    `Response: ${found.decision.responseOutcome}`,
-    `Host effect: ${found.decision.hostEffect}`,
-    `Label: ${found.label || 'unlabeled'}`
-  ].join('\n'));
-}
-
-function widensFileBoundary(previous, next) {
-  if (previous === null) return false;
-  if (!Array.isArray(next)) return true;
-  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+  const runtime = readRuntime(query, options);
+  const annotation = command.name === 'label' && runtime.events.length
+    ? recordAnnotation(command.eventId, command.label, options) : null;
+  return context(runtimeResultText(command, runtime, annotation));
 }
 
 function handlePrompt(event, state) {
@@ -459,11 +335,11 @@ function handleApprovalAction(event, options) {
         : approval.live(record) && record.status !== 'consumed'
           ? 'An approval is already bound to another action or is awaiting execution. Use the matching operation; the session remains deps=ask.'
           : 'A single direct static dependency command or supported PowerShell wrapper can be proposed as a controlled child and still requires a card. For diagnostic text use a supported literal write or file edit; do not execute an install.';
-      message = decisionMessage({ ...result, nextStep }, state.contract, auditEvent, responseOutcome, event.action.analysisReason);
+      message = decisionMessage({ ...result, nextStep }, state.contract, auditEvent, responseOutcome);
       if (pending) message += `\nApproval question: ${pending.questionPrefix}<absolute canonical directory>?\nApproval options: ${approval.YES} | ${approval.NO}`;
       else if (!approval.live(record) || record.status === 'consumed') message += '\nOne-time approval is unavailable for this operation or no safe package manager entry was found.';
     } else {
-      message = decisionMessage(result, state.contract, auditEvent, responseOutcome, event.action.analysisReason);
+      message = decisionMessage(result, state.contract, auditEvent, responseOutcome);
     }
     if (denied) return { kind: 'deny', decision: result, eventId: auditEvent && auditEvent.eventId, message };
     if (rewrittenCommand) return { kind: 'rewrite', command: rewrittenCommand };
@@ -617,10 +493,10 @@ function handleBeforeAction(event, options) {
   }, options);
 
   if (denied) {
-    return { kind: 'deny', decision: result, eventId: auditEvent && auditEvent.eventId, message: decisionMessage(result, state.contract, auditEvent, responseOutcome, event.action.analysisReason) };
+    return { kind: 'deny', decision: result, eventId: auditEvent && auditEvent.eventId, message: decisionMessage(result, state.contract, auditEvent, responseOutcome) };
   }
   if (responseOutcome === 'context_returned') {
-    return context(decisionMessage(result, state.contract, auditEvent, responseOutcome, event.action.analysisReason));
+    return context(decisionMessage(result, state.contract, auditEvent, responseOutcome));
   }
   return none();
 }
@@ -746,4 +622,5 @@ function handleControlEvent(rawEvent, options = {}) {
   }
 }
 
+// Keep older adapters working while they move their format imports.
 module.exports = { contractContext, handleControlEvent, runtimeCommand };
