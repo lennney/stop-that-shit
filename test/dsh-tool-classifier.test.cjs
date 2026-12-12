@@ -12,6 +12,53 @@ function decideTool(contract, name, input, cwd = '/repo') {
   });
 }
 
+test('DSH terminal and message tools keep native mutability and independent path fallback', () => {
+  const input = { file_path: 'docs/extra.md' };
+  for (const [name, mutability, paths, reason] of [
+    ['terminal_read', 'read', [], 'WITHIN_CONTRACT'],
+    ['terminal_send', 'write', ['docs/extra.md'], 'PATH_OUTSIDE_CONTRACT'],
+    ['terminal_signal', 'write', [], 'WRITE_PATH_UNPROVEN'],
+    ['send_message', 'control', ['docs/extra.md'], 'PATH_OUTSIDE_CONTRACT']
+  ]) {
+    const action = analyzeDshTool(name, input, '/repo');
+    assert.equal(action.mutability, mutability, name);
+    assert.deepEqual(action.affectedPaths, paths, name);
+    assert.equal(decideTool({ mode: 'change', allowedPaths: ['src/**'] }, name, input).reasonCode, reason, name);
+  }
+});
+
+test('DSH legacy shell names retain path and hash evidence with dependency intent off and no reason', () => {
+  const hint = { file_path: 'docs/hint.md', path: 'other.md' };
+  const install = { ...hint, command: 'npm install demo' };
+  const output = { ...hint, command: 'git diff --output=review.patch' };
+  for (const name of ['exec_command', 'SHELL_COMMAND']) {
+    for (const input of [install, output]) {
+      assert.deepEqual(analyzeDshTool(name, input, '/repo'), {
+        mutability: 'write', hashIntent: false, dependencyIntent: false, affectedPaths: ['docs/hint.md']
+      }, name);
+    }
+    assert.deepEqual(analyzeDshTool(name, { ...hint, content: 'sha256sum sample' }, '/repo'), {
+      mutability: 'unknown', hashIntent: true, dependencyIntent: false, affectedPaths: []
+    });
+    assert.equal(decideTool({ mode: 'review' }, name, output).reasonCode, 'MODE_FORBIDS_MUTATION');
+    assert.equal(decideTool({ mode: 'review' }, name, { ...hint, command: 'git status' }).outcome, 'allow');
+  }
+  for (const name of ['bash', 'PwSh']) {
+    assert.equal(analyzeDshTool(name, install, '/repo').dependencyIntent, true);
+    assert.equal(analyzeDshTool(name, output, '/repo').analysisReason, 'git_output_file');
+  }
+});
+
+test('DSH editor checks the selected replacement text even on a non-source path', () => {
+  const args = { path: 'docs/snippet.md', file_text: 'example', new_str: 'crypto.subtle.digest(data)' };
+  const edit = command => analyzeDshTool('str_replace_editor', { ...args, command }, '/repo');
+  assert.equal(edit('view').hashIntent, false);
+  assert.equal(edit('create').hashIntent, false);
+  assert.equal(edit('insert').hashIntent, true);
+  assert.equal(edit('str_replace').hashIntent, true);
+  assert.equal(analyzeDshTool('write', { path: args.path, content: args.new_str }, '/repo').hashIntent, false);
+});
+
 test('DSH review blocks scheduled-task mutations and lets schedule inspection continue', () => {
   const contract = { mode: 'review' };
   const mutations = [

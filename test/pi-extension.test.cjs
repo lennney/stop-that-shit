@@ -34,6 +34,7 @@ function fakeContext(sessionId = 'pi-session', extra = {}) {
     cwd: '/repo',
     mode: 'tui',
     hasUI: true,
+    isIdle: () => true,
     model: { provider: 'openai', id: 'test' },
     sessionManager: { getSessionId: () => sessionId },
     ui: { notify: (message, level) => notifications.push({ message, level }) },
@@ -44,6 +45,88 @@ function fakeContext(sessionId = 'pi-session', extra = {}) {
 function input(text, extra = {}) {
   return { type: 'input', text, source: 'interactive', ...extra };
 }
+
+test('Pi switches once per idle native input, with a new identity for an intentional repeat', t => {
+  const dataDir = workspace(t);
+  const pi = fakePi();
+  const ctx = fakeContext('native-pi');
+  registerPiExtension(pi, { dataDir });
+  const state = () => readState('native-pi', dataDir);
+  function send(event, context = ctx) {
+    pi.handlers.get('input')(event, context);
+    return pi.handlers.get('before_agent_start')({}, context)?.message.content;
+  }
+  const direct = input('/skill:stop-that-shit new review -- inspect');
+  assert.match(send(direct), /Started a new task/);
+  const first = state().contract.taskId;
+  assert.match(send(direct), /already started/);
+  assert.equal(state().contract.taskId, first);
+  assert.match(send({ ...direct }), /Started a new task/);
+  const second = state().contract.taskId;
+  assert.notEqual(second, first);
+  for (const [event, context] of [
+    [input('$stop-that-shit new change', { source: 'extension' }), ctx],
+    [input('$stop-that-shit new change', { source: 'unknown' }), ctx],
+    [input('$stop-that-shit new change', { streamingBehavior: 'steer' }), ctx],
+    [input('$stop-that-shit new change'), { ...ctx, isIdle: () => false }],
+    [input('$stop-that-shit new change'), { ...ctx, isIdle: undefined }],
+    [input('$stop-that-shit new change'), { ...ctx, mode: 'json' }]
+  ]) {
+    send(event, context);
+    assert.equal(state().contract.taskId, second);
+  }
+  assert.equal(Object.keys(state().switchReceipts).length, 2);
+  assert.match(send(input('$stop-that-shit new change', { source: 'rpc' }), { ...ctx, mode: 'rpc' }), /Started a new task/);
+  assert.equal(state().contract.mode, 'change');
+  assert.match(send(direct), /already started/);
+  assert.equal(state().contract.mode, 'change');
+});
+
+test('Pi delivers both scoped queries in submission order without replaying them on later turns', t => {
+  const dataDir = workspace(t);
+  const pi = fakePi(), ctx = fakeContext('pi-history');
+  registerPiExtension(pi, { dataDir });
+  const submit = text => pi.handlers.get('input')(input('$stop-that-shit ' + text), ctx);
+  const deliver = () => pi.handlers.get('before_agent_start')({}, ctx)?.message.content;
+  submit('new review');
+  deliver();
+  const blocked = pi.handlers.get('tool_call')({
+    type: 'tool_call', toolCallId: 'denied', toolName: 'write', input: { path: 'x', content: 'no' }
+  }, ctx);
+  assert.equal(blocked.block, true);
+  const file = require('../src/state.cjs').statePath('pi-history', dataDir);
+  const before = fs.readFileSync(file);
+  for (const order of [['timeline', 'explain latest'], ['explain latest', 'timeline']]) {
+    order.forEach(submit);
+    const reply = deliver();
+    assert.match(reply, /Stop That Shit timeline/);
+    assert.match(reply, /latest Guard intervention/);
+    assert.equal(reply.indexOf('Stop That Shit timeline') < reply.indexOf('latest Guard intervention'), order[0] === 'timeline');
+    assert.equal(deliver(), undefined);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  submit('timeline');
+  submit('status');
+  assert.match(deliver(), /Stop That Shit timeline/);
+  require('../src/state.cjs').updateSession('pi-history', dataDir, s => {
+    s.delegation.unresolved.work = 'uncertain';
+  });
+  submit('new change');
+  submit('explain latest');
+  const reply = deliver();
+  assert.match(reply, /Could not start a new task/);
+  assert.match(reply, /mode=review/);
+  assert.match(reply, /latest Guard intervention/);
+  assert.ok(reply.indexOf('Could not start a new task') < reply.indexOf('latest Guard intervention'));
+  assert.equal(deliver(), undefined);
+  submit('timeline');
+  submit('new change');
+  submit('explain latest');
+  submit('answer');
+  const mixed = deliver();
+  assert.match(mixed, /Stop That Shit timeline[\s\S]+Could not start a new task[\s\S]+latest Guard intervention[\s\S]+mode=answer/);
+  assert.doesNotMatch(mixed, /mode=review;/);
+});
 
 test('Pi Extension registers the documented tool and session lifecycle surface', () => {
   const pi = fakePi();

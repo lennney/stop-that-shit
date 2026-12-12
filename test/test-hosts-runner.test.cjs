@@ -7,27 +7,39 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 
-function fixture(t) {
+function fixture(t, globalV1 = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sts host runner '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'scripts'));
   fs.mkdirSync(path.join(root, 'test'));
   const runner = path.join(root, 'scripts/test-hosts.cjs');
   fs.copyFileSync(path.join(__dirname, '../scripts/test-hosts.cjs'), runner);
-  const suite = path.join(root, 'test/opencode-dual-smoke.test.mjs');
+  const suite = path.join(root, globalV1 ? 'test/opencode-smoke.test.cjs' : 'test/opencode-dual-smoke.test.mjs');
   const env = { ...process.env, STS_OPENCODE_V1_BIN: process.execPath, STS_OPENCODE_V2_BIN: process.execPath };
   delete env.NODE_TEST_CONTEXT;
   return {
     root, suite,
     run: (source, overrides = {}) => {
       // Synthetic suites exercise the runner only; they are not host evidence.
-      fs.writeFileSync(suite, `import test from 'node:test';\n${source}\n`);
-      return spawnSync(process.execPath, [runner], {
+      const header = globalV1 ? "const test = require('node:test');" : "import test from 'node:test';";
+      fs.writeFileSync(suite, `${header}\n${source}\n`);
+      return spawnSync(process.execPath, globalV1 ? [runner, '--global-v1'] : [runner], {
         cwd: os.tmpdir(), env: { ...env, ...overrides }, encoding: 'utf8', timeout: 15000
       });
     }
   };
 }
+
+test('global V1 acceptance requires its own single pass and only the V1 executable', (t) => {
+  const { run } = fixture(t, true);
+  const pass = "test('installed OpenCode V1 globally', () => {});";
+  const success = run(pass, { STS_OPENCODE_V2_BIN: '' });
+  assert.equal(success.status, 0, success.stdout + success.stderr);
+  assert.equal(run(pass, { STS_OPENCODE_V1_BIN: '' }).status, 1);
+  for (const source of ['', "test('unrelated', () => {});", "test.skip('installed OpenCode V1', () => {});", "test.todo('pending');", pass + pass]) {
+    assert.equal(run(source).status, 1);
+  }
+});
 
 test('host runner refuses missing or invalid executables before running tests', (t) => {
   const { root, run } = fixture(t);

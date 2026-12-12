@@ -1,11 +1,12 @@
 'use strict';
 
-const pi = require('./pi-tool-classifier.cjs');
-const { normalizePath } = require('./opencode-tool-classifier.cjs');
-const codex = require('./codex-tool-classifier.cjs');
+const {
+  analyzeFile, analyzeTextEdits, normalizeSameStylePath: normalizePath, patchAffectedPaths
+} = require('../tool-facts.cjs');
 const { analyzeShell } = require('../shell-analysis.cjs');
 const { fileHashIntent } = require('../hash-intent.cjs');
 const { manifestDependencyIntent, manifestEditDependencyIntent, patchDependencyIntent } = require('../manifest-dependencies.cjs');
+const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 const HUB_READ = new Set(['wait', 'inbox', 'list', 'jobs', 'ps', 'logs', 'describe']);
 
 function anchoredEdits(text) {
@@ -60,6 +61,69 @@ function editDependencyIntent(input, anchored) {
       : patchDependencyIntent(`*** Update File: ${input.path}\n${target !== input.path ? `*** Move to: ${target}\n` : ''}${edit.diff || ''}`)));
 }
 
+function analyzeEdit(input, cwd) {
+  const anchored = typeof input.input === 'string' ? anchoredEdits(input.input) : null;
+  const edits = Array.isArray(input.edits) ? input.edits : [];
+  const added = edits.map(edit => edit.new_string ?? (edit.op === 'create' ? edit.diff
+    : String(edit.diff || '').split(/\r?\n/).filter(line => line.startsWith('+')).join('\n'))).join('\n');
+  let newText = input.new_string ?? added;
+  let affectedPaths;
+  if (anchored) {
+    affectedPaths = anchored.map(edit => normalizePath(edit.path, cwd));
+  } else if (typeof input.input === 'string') {
+    // apply_patch uses native paths. Hashline and MV use matching path styles.
+    affectedPaths = patchAffectedPaths(input.input, cwd);
+    for (const line of input.input.split(/\r?\n/)) {
+      const match = /^\[(.+)#[0-9a-fA-F]{4}\]$/.exec(line) || /^MV (.+)$/.exec(line);
+      if (match) affectedPaths.push(normalizePath(match[1], cwd));
+    }
+    newText = input.input.split(/\r?\n/).filter(line => line.startsWith('+')).join('\n');
+  } else {
+    const target = normalizePath(input.path, cwd);
+    affectedPaths = target ? [target] : [];
+    affectedPaths.push(...edits.filter(edit => edit.rename).map(edit => normalizePath(edit.rename, cwd)));
+  }
+  return {
+    mutability: 'write', affectedPaths: [...new Set(affectedPaths)],
+    dependencyIntent: editDependencyIntent(input, anchored),
+    hashIntent: anchored
+      ? anchored.some(edit => fileHashIntent(edit.path, edit.addedText))
+      : affectedPaths.some(target => fileHashIntent(target, newText))
+  };
+}
+
+function analyzeTool(name, input, cwd) {
+  if (name === 'edit') return analyzeEdit(input, cwd);
+
+  // Only the historical built-ins are case-insensitive. In particular, a
+  // mixed-case Edit uses oldText/newText, not OMP's native edit transports.
+  const folded = String(name || '').toLowerCase();
+  if (folded === 'bash' || folded === 'powershell') {
+    const { mutability, dependencyIntent, hashIntent } = analyzeShell(input.command);
+    return { mutability, affectedPaths: [], dependencyIntent, hashIntent };
+  }
+  if (folded === 'write' || folded === 'edit') {
+    const affectedPath = normalizePath(input.path, cwd);
+    if (folded === 'edit') {
+      return analyzeTextEdits(input.path, affectedPath, Array.isArray(input.edits) ? input.edits : input);
+    }
+    return analyzeFile({
+      filePath: input.path, content: input.content, affectedPath,
+      dependencyIntent: manifestDependencyIntent(input.path, input.content)
+    });
+  }
+
+  let mutability = 'unknown';
+  if (name === 'task' || (folded === 'subagent' && name !== 'subagent')) mutability = 'delegate';
+  if (READ_TOOLS.has(folded) || name === 'glob' || name === 'web_search') mutability = 'read';
+  if (['ask', 'todo', 'yield'].includes(name)) mutability = 'control';
+  if (name === 'hub') {
+    mutability = HUB_READ.has(input.op) ? 'read'
+      : ['cancel', 'stop'].includes(input.op) ? 'control' : 'unknown';
+  }
+  return { mutability, affectedPaths: [], dependencyIntent: false, hashIntent: false };
+}
+
 function classifyOmpAction(name, input, cwd) {
   const protocolPath = typeof input.path === 'string' ? input.path.trim() : '';
   if (name === 'write' && /^(?:agent|proc):\/\//i.test(protocolPath)) {
@@ -76,51 +140,13 @@ function classifyOmpAction(name, input, cwd) {
   const batch = Array.isArray(input.tasks) && input.tasks.length > 0;
   const validTask = batch ? input.tasks.every(item => typeof item?.task === 'string' && item.task.trim())
     : typeof input.task === 'string' && input.task.trim();
-  const shell = name === 'bash' || name === 'powershell' ? analyzeShell(input.command) : null;
-  let mutability = shell ? shell.mutability : pi.classifyPiTool(name, input);
-  if (task) mutability = 'delegate';
-  if (name === 'subagent') mutability = 'unknown';
-  if (['glob', 'web_search'].includes(name)) mutability = 'read';
-  if (['ask', 'todo', 'yield'].includes(name)) mutability = 'control';
-  if (name === 'hub') {
-    mutability = HUB_READ.has(input.op) ? 'read'
-      : ['cancel', 'stop'].includes(input.op) ? 'control' : 'unknown';
-  }
   const delegationLifecycleUnproven = ['eval', 'subagent'].includes(name)
     || (name === 'hub' && input.op === 'send' && !input.name?.trim());
-  let params = input;
-  const anchored = name === 'edit' && typeof input.input === 'string' ? anchoredEdits(input.input) : null;
-  let affectedPaths = pi.extractAffectedPaths(name, input, cwd);
-  if (name === 'edit') {
-    const edits = Array.isArray(input.edits) ? input.edits : [];
-    const added = edits.map(edit => edit.new_string ?? (edit.op === 'create' ? edit.diff
-      : String(edit.diff || '').split(/\r?\n/).filter(line => line.startsWith('+')).join('\n'))).join('\n');
-    params = { ...input, edits: undefined, newText: input.new_string ?? added };
-    affectedPaths.push(...edits.filter(edit => edit.rename).map(edit => normalizePath(edit.rename, cwd)));
-    if (typeof input.input === 'string') {
-      // OMP's apply_patch and hashline transports carry several file sections.
-      affectedPaths = codex.extractAffectedPaths('apply_patch', input.input, cwd);
-      for (const line of input.input.split(/\r?\n/)) {
-        const match = /^\[(.+)#[0-9a-fA-F]{4}\]$/.exec(line) || /^MV (.+)$/.exec(line);
-        if (match) affectedPaths.push(normalizePath(match[1], cwd));
-      }
-      params = { newText: input.input.split(/\r?\n/).filter(line => line.startsWith('+')).join('\n') };
-    }
-    if (anchored) affectedPaths = anchored.map(edit => normalizePath(edit.path, cwd));
-  }
   return {
-    mutability, affectedPaths: [...new Set(affectedPaths)],
+    ...analyzeTool(name, input, cwd),
     delegationCount: task ? (batch ? input.tasks.length : 1) : 0,
     unboundedDelegation: task && !validTask,
-    delegationLifecycleUnproven,
-    dependencyIntent: name === 'edit'
-      ? editDependencyIntent(input, anchored)
-      : shell ? shell.dependencyIntent : pi.detectDependencyIntent(name, params),
-    hashIntent: anchored
-      ? anchored.some(edit => fileHashIntent(edit.path, edit.addedText))
-      : name === 'edit'
-      ? affectedPaths.some(target => fileHashIntent(target, params.newText))
-      : shell ? shell.hashIntent : pi.detectHashIntent(name, params)
+    delegationLifecycleUnproven
   };
 }
 

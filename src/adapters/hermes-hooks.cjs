@@ -3,6 +3,7 @@
 const { PROTOCOL_VERSION } = require('../control-protocol.cjs');
 const { handleControlEvent } = require('../controller.cjs');
 const { readState } = require('../state.cjs');
+const { parseContractPrompt } = require('../contracts.cjs');
 const {
   analyzeHermesTool,
   countHermesDelegation
@@ -17,6 +18,56 @@ const EVENT_KIND = {
   subagent_stop: 'subagent.stop',
   on_session_end: 'session.end'
 };
+
+// Timeout and interruption can both be reported while a worker is alive.
+const SETTLED_CHILD_STATUSES = new Set(['completed', 'failed', 'error']);
+
+function delegationResult(id, result) {
+  if (typeof result === 'string') {
+    try { result = JSON.parse(result); } catch { return { id, lifecycle: 'unknown' }; }
+  }
+  if (result?.status === 'dispatched' && result.mode === 'background') {
+    const action = { id, lifecycle: 'running' };
+    if (Array.isArray(result.subagent_ids)) {
+      action.agentAliases = result.subagent_ids.filter(alias => typeof alias === 'string' && alias);
+    }
+    return action;
+  }
+  const entries = result?.results;
+  const joined = Array.isArray(entries) && entries.length
+    && entries.every(entry => SETTLED_CHILD_STATUSES.has(entry?.status));
+  return { id, lifecycle: joined ? 'joined' : 'unknown' };
+}
+
+function telegramPrompt(text, extra) {
+  if (!['group', 'dm'].includes(extra.telegram_chat)) return null;
+  const examples = extra.telegram_examples || [];
+  if (extra.telegram_chat === 'dm' && !examples.length) return text;
+  // Telegram offsets and JS string indices both count UTF-16 code units.
+  // Leave separators in place so an example cannot create a new instruction.
+  let prose = text;
+  if (examples.length) {
+    const units = text.split('');
+    for (const [start, size] of examples) units.fill('\uFFFC', start, start + size);
+    prose = units.join('');
+  }
+  // A shared chat can tighten an existing contract with ordinary prose.
+  // Only a formal directive can widen it. Classify without prior authority
+  // so an imperative like "Implement ..." cannot promote a review.
+  const parsed = parseContractPrompt(prose);
+  if (!parsed.directive) {
+    return parsed.correction && ['review', 'answer', 'monitor'].includes(parsed.contract.mode) ? prose : null;
+  }
+  // Formatting may start in the task text, including the space after a colon.
+  // Check the separator in the original message before trusting the head.
+  if (examples.length) {
+    const first = text.trimStart();
+    const separator = /--|:(?=\s|$)|\n/.exec(first);
+    const end = separator ? text.length - first.length + separator.index + separator[0].length : text.length;
+    if (examples.some(([start]) => start < end)) return null;
+  }
+  return text;
+}
 
 function toControlEvent(input) {
   if (!input || typeof input !== 'object') return null;
@@ -41,13 +92,25 @@ function toControlEvent(input) {
 
   if (kind === 'prompt.submit') {
     event.prompt = String(extra.user_message || '');
+    if (extra.platform === 'telegram') {
+      event.prompt = telegramPrompt(event.prompt, extra);
+      if (event.prompt === null) return null;
+    }
+    // Hermes supplies a fresh turn ID to the main CLI callback. A parent
+    // fallback, delegated prompt or tool callback cannot identify that user.
+    if (extra.platform === 'cli' && !extra.is_subagent && !extra.synthetic
+        && !extra.parent_session_id && !extra.parent_turn_id && !extra.parent_subagent_id
+        && typeof input.session_id === 'string' && input.session_id.trim()
+        && typeof extra.user_message === 'string' && typeof extra.turn_id === 'string' && extra.turn_id.trim()) {
+      event.userMessageId = extra.turn_id;
+    }
   }
 
   if (kind === 'action.before') {
     const analysis = analyzeHermesTool(input.tool_name, input.tool_input, input.cwd);
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (analysis.mutability === 'delegate' && !actionId) return null;
-    const action = {
+    event.action = {
       id: actionId,
       name: String(input.tool_name || 'unknown'),
       input: input.tool_input,
@@ -56,35 +119,17 @@ function toControlEvent(input) {
       cwd: input.cwd,
       unboundedDelegation: false
     };
-    event.action = {
-      ...action
-    };
   }
 
   if (kind === 'action.after') {
     if (input.tool_name !== 'delegate_task') return null;
     const actionId = optionalIdentifier(input.tool_call_id, extra.tool_call_id);
     if (!actionId) return null;
-    event.action = { id: String(actionId) };
-    event.action.lifecycle = 'unknown';
-    if (input.tool_name === 'delegate_task') {
-      let result = extra.result;
-      if (typeof result === 'string') { try { result = JSON.parse(result); } catch { result = null; } }
-      if (result && result.status === 'dispatched' && result.mode === 'background') {
-        event.action.lifecycle = 'running';
-        if (Array.isArray(result.subagent_ids)) {
-          event.action.agentAliases = result.subagent_ids.filter(id => typeof id === 'string' && id);
-        }
-      } else if (result && Array.isArray(result.results) && result.results.length
-          && result.results.every(entry => entry && ['completed', 'failed', 'error'].includes(entry.status))) {
-        event.action.lifecycle = 'joined';
-      }
-    }
+    event.action = delegationResult(actionId, extra.result);
   }
 
   if (kind === 'subagent.start' || kind === 'subagent.stop') {
-    // timeout/interrupted hooks can fire while a worker is still alive.
-    if (kind === 'subagent.stop' && !['completed', 'failed', 'error'].includes(extra.child_status)) return null;
+    if (kind === 'subagent.stop' && !SETTLED_CHILD_STATUSES.has(extra.child_status)) return null;
     if (kind === 'subagent.start') {
       const alias = optionalIdentifier(extra.child_subagent_id, input.child_subagent_id);
       if (alias) event.agentAlias = alias;

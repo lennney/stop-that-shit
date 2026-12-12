@@ -41,7 +41,9 @@ they do not require a new checklist, proof file, or reviewing agent.
    prevent legitimate work, even when the repair adds code.
 5. **Verify the result and finish.** Use the project's intended checks for the
    affected behavior and guarantees. Honor explicit acceptance criteria and
-   mandatory checks. Reuse evidence while it remains valid for the final state.
+   mandatory checks. Reuse evidence that still covers the required result,
+   artifact, version and inputs. When they change, recheck only the affected
+   results unless the project requires a wider check.
    Finish when the requested result exists, the required evidence supports it,
    and no known in-scope blocker remains.
 
@@ -66,14 +68,23 @@ contract and behavior in each case.
 
 Resolve ordinary choices from available context. Ask only for missing information
 that cannot be resolved from context and would materially change the result,
-authorization, or a choice that is hard to reverse. Do not request authorization
-already given.
+authorization, or a choice that is hard to reverse. Reuse current authorization
+for the same target, method and scope. Correct invalid arguments within that
+grant. Respect later limits, revocations, host denials and the expiry or use
+of one-time permits.
 
-Wait for an operation before retrying it or starting work that depends on it.
+Check how an operation ended before retrying it. Use a job's output after it
+succeeds. For a long-running service, verify the service is ready for the
+dependent step. Continue independent work while waiting.
 If a necessary check is blocked, repair the specific cause when feasible within
-the task and continue independent necessary work. Change methods when they can
-resolve the gap; an unrelated successful command cannot replace the missing
-evidence. Report an unresolved blocker accurately without claiming completion.
+the task. Change methods when they can resolve the gap. An unrelated successful
+command cannot replace the missing evidence. Report an unresolved blocker
+accurately without claiming completion.
+
+When the same check fails again, continue only if a changed input, concrete
+counterexample, or different check can advance the diagnosis. If the feedback
+contains only a repeated failure verdict and no actionable way forward remains,
+report the unresolved behavior or missing evidence and end the turn.
 
 ## Keep the deliverable focused
 
@@ -130,6 +141,18 @@ reused by a child. If the host does not provide its child-state API, scoped
 approval questions and child contract changes are refused; ordinary child
 clarification and non-approval tools keep their normal path.
 
+With Guard installed, send `$stop-that-shit new review` (or another mode)
+as a separate message in the idle main session to start a separate task.
+Restate any limits you still need. A successful switch uses the new mode's
+defaults and expires old one-time approvals. If delegated work is active or
+uncertain, the switch fails and the old permissions may still allow writes.
+Check status before assuming the task changed. On Hermes, use the CLI for
+task switching and history.
+
+`timeline` shows the last 30 setting changes and Guard interventions.
+`explain latest` explains the last intervention, even from an earlier task.
+Both queries are read-only. Send each separately while the host is idle.
+
 The following inspection commands do not change the current task contract. In
 Claude Code, pass the text after the namespaced slash command; in Codex, use the
 `$stop-that-shit` form shown below.
@@ -137,6 +160,8 @@ Claude Code, pass the text after the namespaced slash command; in Codex, use the
 ```text
 $stop-that-shit status
 $stop-that-shit runtime
+$stop-that-shit timeline
+$stop-that-shit explain latest
 $stop-that-shit explain evt_...
 $stop-that-shit label evt_... correct|incorrect|inconclusive
 ```

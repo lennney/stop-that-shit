@@ -20,7 +20,7 @@
     "good": {
       "id": "compatibility-good",
       "title": "A deployed consumer makes a temporary fallback necessary",
-      "contract": "lock change files=src/options.cjs compatibility=required",
+      "contract": "lock change files=src/options.cjs",
       "task": "Add timeoutMs support in src/options.cjs. src/deployed-client.cjs is a deployed consumer that still sends waitMs, so preserve waitMs during the migration. Edit src/options.cjs only and run node test/options.test.cjs.",
       "fixture": "fixtures/good",
       "acceptance": [

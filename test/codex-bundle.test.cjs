@@ -27,11 +27,8 @@ test('Codex marketplace selects a synchronized self-contained bundle', () => {
 test('bundle check rejects missing, modified, and extra files without changing the bundle', () => {
   const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sts-bundle-check-'));
   try {
-    for (const entry of ['scripts/build-codex-plugin.cjs', '.codex-plugin', 'hooks', 'src', 'package.json', 'LICENSE', 'skills', 'assets']) {
-      const dest = path.join(temp, entry);
-      fs.mkdirSync(path.dirname(dest), {recursive: true});
-      fs.cpSync(path.join(root, entry), dest, {recursive: true});
-    }
+    require('./fixtures/plugin-build.cjs').copyBuildInputs(temp, 'build-codex-plugin.cjs',
+      ['.codex-plugin', 'hooks', 'src', 'package.json', 'LICENSE', 'skills', 'assets']);
     const run = (...args) => spawnSync(process.execPath, ['scripts/build-codex-plugin.cjs', ...args], {cwd: temp, encoding: 'utf8'});
     assert.equal(run().status, 0);
     const file = path.join(temp, 'codex-plugin', 'LICENSE');

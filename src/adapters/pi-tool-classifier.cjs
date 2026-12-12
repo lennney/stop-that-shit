@@ -1,10 +1,8 @@
 'use strict';
 
-const { manifestDependencyIntent, manifestEditDependencyIntent } = require('../manifest-dependencies.cjs');
-
+const { manifestDependencyIntent } = require('../manifest-dependencies.cjs');
 const { analyzeShell, classifyShell } = require('../shell-analysis.cjs');
-const { normalizePath } = require('./opencode-tool-classifier.cjs');
-const { fileHashIntent } = require('../hash-intent.cjs');
+const { analyzeFile, analyzeTextEdits, normalizeSameStylePath } = require('../tool-facts.cjs');
 
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 const WRITE_TOOLS = new Set(['write', 'edit']);
@@ -34,64 +32,39 @@ function classifyPiTool(toolName, toolInput) {
   return 'unknown';
 }
 
-function editAddedText(toolInput) {
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (Array.isArray(input.edits)) {
-    return input.edits
-      .map((edit) => edit && typeof edit === 'object' ? edit.newText : '')
-      .filter((text) => typeof text === 'string')
-      .join('\n');
-  }
-  return String(input.newText || '');
-}
-
 function extractAffectedPaths(toolName, toolInput, cwd) {
   const name = String(toolName || '').toLowerCase();
   if (!WRITE_TOOLS.has(name)) return [];
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const target = normalizePath(input.path, cwd);
+  const target = normalizeSameStylePath(input.path, cwd);
   return target ? [target] : [];
 }
 
 function detectDependencyIntent(toolName, toolInput) {
-  const name = String(toolName || '').toLowerCase();
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (name === 'bash' || name === 'powershell') {
-    return analyzeShell(input.command).dependencyIntent;
-  }
-  if (name === 'write') return manifestDependencyIntent(input.path, input.content);
-  if (name === 'edit') {
-    const edits = Array.isArray(input.edits) ? input.edits : [input];
-    return edits.some(edit => edit && manifestEditDependencyIntent(input.path, edit.oldText, edit.newText));
-  }
-  return false;
+  return analyzePiTool(toolName, toolInput).dependencyIntent;
 }
 
 function detectHashIntent(toolName, toolInput) {
-  const name = String(toolName || '').toLowerCase();
-  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (name === 'bash' || name === 'powershell') {
-    return analyzeShell(input.command).hashIntent;
-  }
-  if (name === 'write') {
-    return fileHashIntent(input.path, input.content);
-  }
-  if (name === 'edit') {
-    return fileHashIntent(input.path, editAddedText(input));
-  }
-  return false;
+  return analyzePiTool(toolName, toolInput).hashIntent;
 }
 
 function analyzePiTool(toolName, toolInput, cwd) {
   const name = String(toolName || '').toLowerCase();
-  const analysis = name === 'bash' || name === 'powershell'
-    ? analyzeShell(toolInput && toolInput.command)
-    : {
-      mutability: classifyPiTool(toolName, toolInput),
-      hashIntent: detectHashIntent(toolName, toolInput),
-      dependencyIntent: detectDependencyIntent(toolName, toolInput)
-    };
-  return { ...analysis, affectedPaths: extractAffectedPaths(toolName, toolInput, cwd) };
+  if (name === 'bash' || name === 'powershell') {
+    return { ...analyzeShell(toolInput && toolInput.command), affectedPaths: [] };
+  }
+  if (WRITE_TOOLS.has(name)) {
+    const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+    const affectedPath = normalizeSameStylePath(input.path, cwd);
+    if (name === 'edit') {
+      return analyzeTextEdits(input.path, affectedPath, Array.isArray(input.edits) ? input.edits : input);
+    }
+    return analyzeFile({
+      filePath: input.path, content: input.content, affectedPath,
+      dependencyIntent: manifestDependencyIntent(input.path, input.content)
+    });
+  }
+  return { mutability: classifyPiTool(toolName, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: [] };
 }
 
 module.exports = {

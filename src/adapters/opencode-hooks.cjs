@@ -28,13 +28,22 @@ function hostMetadata(input) {
 }
 
 function toPromptEvent(input, output, context = {}) {
+  const sessionId = String(context.controlSessionID || input && input.sessionID || '');
+  const prompt = promptText(output && output.parts);
+  const host = hostMetadata(input);
+  const userMessageId = input?.sessionID === sessionId && context.userMessageId === host.messageId && prompt.trim()
+    ? optionalIdentifier(host.messageId) : null;
+  if (context.ignoreStale === true) {
+    if (userMessageId) host.ignoreStale = true;
+  } else if (context.promoteReview === true && host.agent && input.sessionID === sessionId && prompt.trim()) {
+    host.promoteReview = true;
+  }
   return {
     protocolVersion: PROTOCOL_VERSION,
     lifecycleVersion: 2,
     kind: 'prompt.submit',
-    sessionId: String(context.controlSessionID || input && input.sessionID || ''),
-    prompt: promptText(output && output.parts),
-    host: hostMetadata(input)
+    ...(userMessageId ? { userMessageId } : {}),
+    sessionId, prompt, host
   };
 }
 

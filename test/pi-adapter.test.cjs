@@ -123,6 +123,7 @@ test('Pi uses an explicit built-in allowlist and conservative custom-tool fallba
 
 test('Pi paths normalize for POSIX and Windows workspaces', () => {
   assert.deepEqual(extractAffectedPaths('write', { path: '/repo/src/a.cjs' }, '/repo'), ['src/a.cjs']);
+  assert.deepEqual(extractAffectedPaths('edit', { path: '/repo/a.js' }, 'C:\\repo'), ['/repo/a.js']);
   assert.deepEqual(
     extractAffectedPaths('edit', { path: 'C:\\repo\\src\\a.cjs', edits: [] }, 'C:\\repo'),
     ['src/a.cjs']
@@ -130,6 +131,10 @@ test('Pi paths normalize for POSIX and Windows workspaces', () => {
 });
 
 test('Pi detects dependency and hash intent in current write and edit shapes', () => {
+  const code = 'createHash("sha256")';
+  assert.equal(detectHashIntent('edit', {
+    path: 'src/value.js', newText: code, newString: code, new_string: code, edits: [{ newText: 'plain' }]
+  }), false);
   assert.equal(detectDependencyIntent('write', {
     path: 'package.json',
     content: '{"dependencies":{"yaml":"^2.0.0"}}'

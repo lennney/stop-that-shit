@@ -60,6 +60,15 @@ test('the packaged Skill declares advisory use without the Guard hooks', () => {
   assert.match(skill, /advisory/i);
 });
 
+test('the Skill distinguishes a new diagnostic lead from a repeated verdict with no next step', () => {
+  const file = 'skills/stop-that-shit/SKILL.md';
+  const read = base => fs.readFileSync(path.join(base, file), 'utf8').replace(/\s+/g, ' ');
+  const guidance = read(root);
+  assert.match(guidance, /continue only if a changed input, concrete counterexample, or different check can advance the diagnosis/i);
+  assert.match(guidance, /repeated failure verdict and no actionable way forward remains, report the unresolved behavior or missing evidence and end the turn/i);
+  assert.equal(read(path.join(root, 'codex-plugin')), guidance);
+});
+
 test('Codex hook commands keep resolving the plugin root inside Node and stay shell-agnostic', () => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'hooks', 'codex-hooks.json'), 'utf8'));
   const handlers = Object.values(config.hooks).flat().flatMap((group) => group.hooks);

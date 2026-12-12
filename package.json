@@ -1,8 +1,8 @@
 {
   "name": "stop-that-shit",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "private": true,
-  "description": "Keep agent work bounded and reduce defensive wording in Codex, Claude Code, OpenCode, Hermes Agent CLI, Pi, and Oh My Pi",
+  "description": "Task boundaries, Guard history and writing guidance for coding agents. DeepSeek Harness uses a separate Web Standard Guard package.",
   "keywords": [
     "pi-package"
   ],
@@ -25,8 +25,13 @@
     ".hermes-plugin/",
     "skills/",
     "scripts/sts.cjs",
+    "scripts/host-doctor.cjs",
+    "scripts/case-report.cjs",
+    "scripts/writing-cases.cjs",
+    "scripts/response-acceptance.cjs",
     "scripts/case-bundle-lib.cjs",
     "scripts/generated/case-bundle-v1-validator.cjs",
+    "evals/stss/cases/",
     "INSTALL.md",
     "LICENSE",
     "PRIVACY.md",
@@ -58,7 +63,7 @@
     "eval:paired": "node scripts/run-paired-eval.cjs",
     "eval:routing": "node scripts/run-paired-eval.cjs --routing --runs 1",
     "eval:host-smoke": "node scripts/run-paired-eval.cjs --host-smoke --runs 1",
-    "release:check": "npm run schema:check && npm run codex:check && node scripts/release-check.cjs",
+    "release:check": "npm run schema:check && npm run codex:check && npm run hermes:check && node scripts/release-check.cjs",
     "release:build": "node scripts/build-release.cjs",
     "dsh:build": "node scripts/build-dsh-bundle.cjs",
     "test:omp": "node --test test/omp-adapter.test.cjs test/omp-extension.test.cjs test/omp-package.test.cjs",

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { parseContractPrompt } = require('../src/contracts.cjs');
+const { readState } = require('../src/state.cjs');
 
 export function resolveDataDir(options) {
   if (typeof options.dataDir === 'string' && options.dataDir) return options.dataDir;
@@ -18,8 +19,13 @@ export function mentionsDirective(text) {
   return /\$stop-that-shit\b/i.test(String(text || ''));
 }
 
-export function allowsHostPromotion(text, contract) {
-  return !mentionsDirective(text) && !parseContractPrompt(text, contract).correction;
+// Skip needless SDK calls. Only the controller's locked prompt update can
+// decide whether this message still qualifies after the lookup.
+export function shouldCheckEditPermission(sessionID, text, dataDir) {
+  if (!text?.trim() || mentionsDirective(text)) return false;
+  const state = readState(sessionID, dataDir);
+  return !state.storageError && !state.directiveError && state.contract.mode === 'review'
+    && !parseContractPrompt(text, state.contract).correction;
 }
 
 export function directiveErrorText(error) {

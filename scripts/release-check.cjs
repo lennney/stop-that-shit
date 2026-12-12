@@ -108,6 +108,11 @@ if (!fs.existsSync(path.join(root, openCodeEntrypoint))) fail('OpenCode package 
 const stsEntrypoint = './scripts/sts.cjs';
 const stsPackageFiles = [
   'scripts/sts.cjs',
+  'scripts/host-doctor.cjs',
+  'scripts/case-report.cjs',
+  'scripts/writing-cases.cjs',
+  'scripts/response-acceptance.cjs',
+  'evals/stss/cases/',
   'scripts/case-bundle-lib.cjs',
   'scripts/generated/case-bundle-v1-validator.cjs'
 ];
@@ -150,11 +155,14 @@ if (!fs.existsSync(path.join(root, 'omp', 'stop-that-shit.ts'))) fail('OMP Exten
 const hermesManifest = './.hermes-plugin/plugin.yaml';
 const hermesEntrypoint = './.hermes-plugin/__init__.py';
 const hermesRuntime = './.hermes-plugin/runtime/stop-that-shit.cjs';
-const hermesWindowsJobGuard = './.hermes-plugin/runtime/windows-job-guard.cs';
-for (const hermesPath of [hermesManifest, hermesEntrypoint, hermesRuntime, hermesWindowsJobGuard]) {
+for (const hermesPath of [hermesManifest, hermesEntrypoint, hermesRuntime, './.hermes-plugin/README.md']) {
   if (!fs.existsSync(path.join(root, hermesPath))) {
     fail(`Hermes release path is missing: ${hermesPath}`);
   }
+}
+for (const name of ['dependency-runner.cjs', 'windows-job-guard.cs']) {
+  if (!fs.existsSync(path.join(root, 'codex-plugin', 'src', name))) fail('Missing Codex runner asset: ' + name);
+  if (fs.existsSync(path.join(root, '.hermes-plugin', 'runtime', name))) fail('Unexpected Hermes runtime asset: ' + name);
 }
 if (fs.existsSync(path.join(root, 'hooks', 'stop-that-shit-hermes.cjs'))) {
   fail('legacy Hermes Shell Hook entrypoint must be removed');
@@ -179,14 +187,7 @@ const currentVersionSurfaces = new Set([
   'README_CN.md',
   'SECURITY.md'
 ]);
-// A published, standalone DSH preview is not the main package version. Allow only
-// its exact canonical Markdown destinations, and only in the three product READMEs.
-const dshPreviewSurfaces = new Set(['README.md', 'README_EN.md', 'README_KO.md']);
-const dshPreviewLinks = [
-  'https://github.com/lennney/stop-that-shit/releases/tag/0.2.7-dsh.1',
-  'https://github.com/lennney/stop-that-shit/releases/download/0.2.7-dsh.1/stop-that-shit-dsh-0.2.7-dsh.1.tgz'
-];
-const releaseReference = /(?:--ref\s+|--branch\s+|stop-that-shit@|\/(?:releases\/tag|releases\/download|blob|tree|archive\/refs\/tags)\/)(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s/.)?#]|$)/g;
+const releaseReference = /(?:--ref\s+|--branch\s+|stop-that-shit@|stop-that-shit-(?:dsh-)?|\/(?:releases\/tag|releases\/download|blob|tree|archive\/refs\/tags)\/)(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s/.)?#`'"]|$)/g;
 const privatePath = /(?:[A-Za-z]:[\\/](?:Users|object)[\\/]|\/Users\/|\/home\/)/;
 const mojibake = /(?:\uFFFD|\u9225|\u6E1F|\u951F)/;
 
@@ -196,11 +197,8 @@ for (const file of selectedFiles) {
   const content = fs.readFileSync(file, 'utf8');
   if (staleVersion.test(content)) fail(`stale public version marker in ${relative}`);
   if (currentVersionSurfaces.has(relative)) {
-    const versionedContent = dshPreviewSurfaces.has(relative)
-      ? dshPreviewLinks.reduce((text, url) => text.replaceAll('](' + url + ')', ']()'), content)
-      : content;
-    for (const match of versionedContent.matchAll(releaseReference)) {
-      const referencedVersion = match[1].replace(/\.(?:zip|tar\.gz)$/, '');
+    for (const match of content.matchAll(releaseReference)) {
+      const referencedVersion = match[1].replace(/\.(?:zip|tgz|tar\.gz)$/, '');
       if (referencedVersion !== expectedVersion) {
         fail(`versioned install reference in ${relative} uses ${referencedVersion}, expected ${expectedVersion}`);
       }

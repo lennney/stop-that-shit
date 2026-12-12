@@ -1,5 +1,42 @@
 # Evidence
 
+## Task switching and Guard history
+
+Version: 0.3.0 Task switching and Guard history
+Release target: https://github.com/lennney/stop-that-shit/releases/tag/0.3.0
+
+The defensible 0.3.0 claim is: on the installed paths below, a main-session
+user can start a separate task, inspect recent changes and ask why Guard
+last intervened. A successful switch expires the old one-time grants.
+If delegation prevents a switch, the old permissions remain in force.
+
+The same candidate is checked in Codex, Claude Code, OpenCode V1 and V2,
+Hermes CLI, Pi, Oh My Pi and DeepSeek Harness 0.3.0-rc.1 Web Standard
+on Windows and Linux x86_64. These nine paths cover seven integrations.
+The two OpenCode paths share an npm archive. The two DeepSeek Harness
+paths share a standalone Guard archive.
+
+Local model endpoints record what reached the model. The checks also inspect
+the file system after a denied write, require a subsequent read to succeed,
+compare the bytes of an authorized write and compare history with the CLI.
+A denial response alone does not establish what the host did. These checks
+do not measure model quality, elapsed work or avoided retries.
+
+### Compatibility checks
+
+- The Codex and Claude Code command-hook tests keep the input pipe open.
+  They check process exit, split UTF-8 and both outcomes of a write request.
+- The Orca mail cases pair a conditional reply instruction with an independent
+  user restriction. The Codex chat checks run under Linux. The original
+  macOS environment remains untested.
+- An isolated Hermes 0.23.5 Gateway run used synthetic Telegram updates,
+  the native plugin loader, admission callbacks and file tools. It covered
+  direct messages, shared groups, topics, rejected senders, quoted history
+  and queue event serialization and restoration. Live Telegram delivery
+  and recovery after a Gateway restart remain unverified.
+
+The observations below apply to their original versions.
+
 ## Personal field observation
 
 As of 2026-08-14, after using Stop That Shit locally, the maintainer has not

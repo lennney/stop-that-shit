@@ -161,22 +161,56 @@ test('a failed reservation write denies launch and a later successful write can 
   const { dataDir, sessionId } = fixture(t, 'write-failure', {
     mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
   });
+  const file = statePath(sessionId, dataDir);
+  const saved = fs.readFileSync(file);
   const before = id => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId,
     kind: 'action.before', action: { id, name: 'Agent', mutability: 'delegate' }
   }, { dataDir });
   const original = fs.renameSync;
   fs.renameSync = function (source, destination, ...args) {
-    if (destination === statePath(sessionId, dataDir)) throw Object.assign(new Error('write failure'), { code: 'EIO' });
+    if (destination === file) throw Object.assign(new Error('write failure'), { code: 'EIO' });
     return original.call(this, source, destination, ...args);
   };
   try {
-    assert.equal(before('A').decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    const failed = before('A');
+    assert.equal(failed.kind, 'deny');
+    assert.equal(failed.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.match(failed.message, /SESSION_STATE_UNAVAILABLE \(EIO\)/);
+    const audit = readRuntime({ sessionId, eventId: failed.eventId }, { dataDir }).events[0];
+    assert.equal(audit.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.equal(audit.decision.storageErrorCode, 'EIO');
   } finally {
     fs.renameSync = original;
   }
+  assert.deepEqual(fs.readFileSync(file), saved);
   assert.equal(inspectDelegation(readState(sessionId, dataDir).delegation).reservedUpperBound, 0);
   assert.equal(before('B').kind, 'none');
+  assert.deepEqual(readState(sessionId, dataDir).delegation.acceptedActions, { B: 1 });
   assert.equal(before('C').decision.reasonCode, 'AGENT_BUDGET_EXHAUSTED');
+});
+
+test('a failed child reservation reports a denial in the right scope and host format', t => {
+  const { handleControlEvent } = require('../src/controller.cjs');
+  const { dataDir, sessionId } = fixture(t, 'child-reservation', {
+    mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
+  });
+  const agentId = 'scoped-worker';
+  const file = statePath(sessionId, dataDir, { agentId });
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('write failure'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  try {
+    const failure = handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId,
+      agent: { agentId }, kind: 'action.before', action: { id: 'nested', name: 'Agent', mutability: 'delegate' }
+    }, { dataDir, denialResponseOutcome: 'execution_denial_returned' });
+    assert.equal(failure.kind, 'deny');
+    const audit = readRuntime({ sessionId, agentId, eventId: failure.eventId }, { dataDir }).events[0];
+    assert.equal(audit?.decision.reasonCode, 'SESSION_STATE_UNAVAILABLE');
+    assert.equal(audit.decision.responseOutcome, 'execution_denial_returned');
+    assert.equal(readRuntime({ sessionId, agentId: 'other' }, { dataDir }).events.length, 0);
+  } finally { fs.renameSync = rename; }
 });
 
 test('a retained live lock owner blocks retries without undoing its committed launch', (t) => {
@@ -208,7 +242,7 @@ test('a retained live lock owner blocks retries without undoing its committed la
 });
 
 for (const damagedScope of ['parent', 'child']) {
-  for (const damage of ['json', 'legacy-lock']) {
+  for (const damage of ['json', 'future-schema', 'legacy-lock']) {
     test(`the public hook denies child delegation with damaged ${damagedScope} ${damage}`, t => {
       const { childStatePath } = require('../src/state.cjs');
       const { dataDir, sessionId } = fixture(t, `child-${damagedScope}-${damage}`, {
@@ -221,7 +255,11 @@ for (const damagedScope of ['parent', 'child']) {
       const childPath = childStatePath(sessionId, 'child-agent', dataDir);
       const file = damagedScope === 'parent' ? parentPath : childPath;
       if (damage === 'json') fs.writeFileSync(file, '{broken');
-      else {
+      else if (damage === 'future-schema') {
+        const future = JSON.parse(fs.readFileSync(file));
+        future.schemaVersion = Number.MAX_SAFE_INTEGER;
+        fs.writeFileSync(file, JSON.stringify(future));
+      } else {
         fs.writeFileSync(`${file}.lock`, 'damaged-owner');
         const old = new Date(Date.now() - 20000);
         fs.utimesSync(`${file}.lock`, old, old);
@@ -241,7 +279,7 @@ for (const damagedScope of ['parent', 'child']) {
       const event = readRuntime({ sessionId }, { dataDir }).events.find(event =>
         event.decision.reasonCode === 'SESSION_STATE_UNAVAILABLE');
       assert.ok(event);
-      assert.equal(event.decision.storageErrorCode, damage === 'json' ? 'STATE_DAMAGED' : 'STS_LOCK_DAMAGED');
+      assert.equal(event.decision.storageErrorCode, damage === 'legacy-lock' ? 'STS_LOCK_DAMAGED' : 'STATE_DAMAGED');
     });
   }
 }
@@ -266,20 +304,15 @@ test('healthy scoped state permits a child delegation within the parent limit', 
 });
 
 test('unexpected scoped updater errors still propagate instead of being treated as storage failures', t => {
-  const scope = require('../src/approval-scope.cjs');
   const { handleControlEvent } = require('../src/controller.cjs');
   const { dataDir, sessionId } = fixture(t, 'scoped-programmer-error', {
     mode: 'change', level: 'guard', agentBudget: 1, source: 'directive'
   });
-  const original = scope.update;
   const failure = new Error('unexpected callback bug');
-  scope.update = () => { throw failure; };
-  try {
-    assert.throws(() => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2,
-      kind: 'action.before', sessionId, agent: { agentId: 'child-agent' },
-      action: { id: 'A', name: 'Agent', mutability: 'delegate' }
-    }, { dataDir }), error => error === failure);
-  } finally {
-    scope.update = original;
-  }
+  const agent = { agentId: 'child-agent' };
+  assert.throws(() => handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2,
+    kind: 'action.before', sessionId, agent,
+    action: { id: 'A', name: 'Agent', mutability: 'delegate', get affectedPaths() { throw failure; } }
+  }, { dataDir }), error => error === failure);
+  assert.equal(fs.existsSync(statePath(sessionId, dataDir, agent)), false);
 });

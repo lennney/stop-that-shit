@@ -5,15 +5,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { directDependencyArguments } = require('./shell-analysis.cjs');
 const { resolveManager } = require('./dependency-manager.cjs');
-const { validMetadata } = require('./dependency-handoff.cjs');
+const { isLiveApproval, validDecisionAction } = require('./approval-record.cjs');
+const { PROPOSAL_PREFIX } = require('./approval-reply.cjs');
+const { readApprovalFacts } = require('./state.cjs');
 const { decide } = require('./decision.cjs');
+const { isTaskId } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 
 const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const PERMIT_TTL_MS = 10 * 60 * 1000;
 const YES = 'Allow this operation once';
 const NO = 'Deny this operation';
-const PROPOSAL_PREFIX = 'Allow this controlled child operation once';
 const SYNC_HEADER = 'Approval';
 const YES_DESCRIPTION = 'Authorize this operation once.';
 const NO_DESCRIPTION = 'Do not authorize this operation.';
@@ -36,6 +38,23 @@ function digest(event) {
   return crypto.createHash('sha256').update(JSON.stringify(canonicalBound)).digest('hex');
 }
 
+function policyDigest(contract) {
+  if (!contract || typeof contract !== 'object') return null;
+  const bound = {
+    mode: contract.mode,
+    level: contract.level,
+    hashPolicy: contract.hashPolicy,
+    dependencyPolicy: contract.dependencyPolicy,
+    allowedPaths: contract.allowedPaths === null ? null : Array.isArray(contract.allowedPaths) ? [...contract.allowedPaths].sort() : undefined
+  };
+  if (Object.values(bound).some(value => value === undefined)) return null;
+  return crypto.createHash('sha256').update(JSON.stringify(bound)).digest('hex');
+}
+
+function operationText({ argv, manager, eventId }) {
+  return `${JSON.stringify(argv)} using ${JSON.stringify(manager.launchPath || manager.entry.path)} (${eventId}) in directory: `;
+}
+
 function newPending(event, eventId, now = Date.now(), scope = {}) {
   const actionDigest = digest(event);
   if (!actionDigest || !eventId) return null;
@@ -46,10 +65,14 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   const manager = resolveManager(argv[0]);
   if (!manager) return null;
   const proposalExpires = now + PROPOSAL_TTL_MS;
-  const questionPrefix = `${PROPOSAL_PREFIX}. Reply by ${new Date(proposalExpires).toISOString()}; if allowed, run once within 10 minutes after your reply: ${JSON.stringify(argv)} using ${JSON.stringify(manager.launchPath || manager.entry.path)} (${eventId}) in directory: `;
+  const questionPrefix = `${PROPOSAL_PREFIX}. Reply by ${new Date(proposalExpires).toISOString()}; if allowed, run once within 10 minutes after your reply: ${operationText({ argv, manager, eventId })}`;
   if (Buffer.byteLength(questionPrefix, 'utf8') > 8192) return null;
   const record = { digest: actionDigest, eventId, questionPrefix, argv, manager,
     deniedActionId: event.action.id, expires: proposalExpires, proposalExpires, status: 'pending' };
+  if (scope.taskId !== undefined) {
+    if (!isTaskId(scope.taskId)) return null;
+    record.taskId = scope.taskId;
+  }
   record.proposedAction = {
     mutability: event.action.mutability || 'unknown',
     analysisReason: event.action.analysisReason || null,
@@ -70,58 +93,30 @@ function newPending(event, eventId, now = Date.now(), scope = {}) {
   return record;
 }
 
-function live(record, now = Date.now()) {
-  return record && typeof record === 'object'
-    && /^[a-f0-9]{64}$/.test(record.digest || '')
-    && /^evt_[0-9a-f-]{36}$/.test(record.eventId || '')
-    && typeof record.questionPrefix === 'string' && Buffer.byteLength(record.questionPrefix, 'utf8') <= 8192
-    && Array.isArray(record.argv) && record.argv.every(arg => typeof arg === 'string')
-    && record.manager && ['node', 'native'].includes(record.manager.kind)
-    && record.manager.entry && typeof record.manager.entry.path === 'string'
-    && (record.manager.kind !== 'node' || record.manager.executable && typeof record.manager.executable.path === 'string')
-    && (record.status === 'pending' || typeof record.question === 'string' && Buffer.byteLength(record.question, 'utf8') <= 8192)
-    && (record.status === 'issued' ? validDecisionAction(record.approvedAction)
-      : record.proposedAction === undefined || validDecisionAction(record.proposedAction))
-    && typeof record.deniedActionId === 'string' && record.deniedActionId.length > 0
-    && (record.status === 'pending' || typeof record.questionId === 'string'
-      && typeof record.questionCallId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(record.questionCallId))
-    && (record.questionToolName === undefined || ['request_user_input_async', 'request_user_input'].includes(record.questionToolName))
-    && (record.questionToolName !== 'request_user_input' || typeof record.syncQuestionId === 'string'
-      && /^[A-Za-z0-9_-]{1,256}$/.test(record.syncQuestionId)
-      && /^[a-f0-9]{64}$/.test(record.syncQuestionDigest || '')
-      && typeof record.syncRegistrationCwd === 'string' && path.isAbsolute(record.syncRegistrationCwd))
-    && Number.isSafeInteger(record.proposalExpires) && Number.isSafeInteger(record.expires)
-    && (record.scopeAgentId === undefined || typeof record.scopeAgentId === 'string'
-      && record.scopeAgentId.trim() && Buffer.byteLength(record.scopeAgentId, 'utf8') <= 4096
-      && /^[a-f0-9]{64}$/.test(record.policyDigest || ''))
-    && (['pending', 'question'].includes(record.status) ? record.proposalExpires : record.expires) > now
-    && ['pending', 'question', 'approved', 'issued', 'consumed'].includes(record.status)
-    && (record.status !== 'issued' || validMetadata(record.handoff));
-}
-
-function validDecisionAction(action) {
-  return action && typeof action === 'object' && !Array.isArray(action)
-    && ['read', 'write', 'delegate', 'control', 'unknown'].includes(action.mutability)
-    && (action.analysisReason === undefined || action.analysisReason === null || typeof action.analysisReason === 'string')
-    && typeof action.hashIntent === 'boolean'
-    && (action.reachability === undefined || action.reachability === null || ['reachable', 'unreachable'].includes(action.reachability))
-    && (action.authorization === undefined || action.authorization === null || typeof action.authorization === 'string')
-    && Array.isArray(action.affectedPaths) && action.affectedPaths.length <= 128
-    && action.affectedPaths.every(value => typeof value === 'string' && value.length <= 8192)
-    && typeof action.cwd === 'string' && path.isAbsolute(action.cwd)
-    && (action.unboundedDelegation === undefined || typeof action.unboundedDelegation === 'boolean')
-    && (action.delegationLifecycleUnproven === undefined || typeof action.delegationLifecycleUnproven === 'boolean');
+function live(record, now) {
+  return isLiveApproval(record, readApprovalFacts(record, now));
 }
 
 function proposalStillAllowed(record, contract, state = {}) {
   if (!live(record) || contract?.mode !== 'change' || contract?.level !== 'guard'
-      || contract?.dependencyPolicy !== 'ask') return false;
+      || contract?.dependencyPolicy !== 'ask' || record.taskId !== contract.taskId) return false;
   const saved = record.status === 'issued' ? record.approvedAction : record.proposedAction;
   if (!validDecisionAction(saved)) return saved === undefined;
   const action = { ...saved, cwd: record.targetCwd || saved.cwd, dependencyIntent: false };
   try {
     const result = decide({ contract, action, state, delegation: inspectDelegation(state.delegation) });
     return result.outcome === 'allow';
+  } catch { return false; }
+}
+
+function cardStillAllowed(record, state) {
+  if (!proposalStillAllowed(record, state.contract, state)
+      || !record.questionPrefix.endsWith(operationText(record))) return false;
+  if (record.status === 'pending') return true;
+  if (typeof record.requestedCwd !== 'string' || !path.isAbsolute(record.requestedCwd)
+      || record.question !== `${record.questionPrefix}${record.requestedCwd}?`) return false;
+  try {
+    return fs.realpathSync(record.requestedCwd) === record.targetCwd && fs.statSync(record.targetCwd).isDirectory();
   } catch { return false; }
 }
 
@@ -222,17 +217,8 @@ function hostQuestionText(question) {
   return result.replace(/[\r\n]/g, ' ');
 }
 
-function acceptReply(record, text, now = Date.now()) {
-  if (record?.questionToolName === 'request_user_input') return null;
-  const match = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(text);
-  if (!match) return null;
-  let data;
-  try { data = JSON.parse(match[1]); } catch { return null; }
-  if (!Array.isArray(data)) return null;
-  const related = data.some(item => item && typeof item === 'object' && !Array.isArray(item)
-    && (typeof item.question === 'string' && item.question.startsWith(PROPOSAL_PREFIX)
-      || record && item.questionItemId === record.questionId));
-  if (!related) return null;
+function acceptAsyncAnswer(record, data, now = Date.now()) {
+  if (!data) return null;
   if (!live(record, now) || record.status !== 'question' || typeof record.questionId !== 'string') return { status: 'unavailable' };
   if (data.length > 32 || data.some(item => !item || typeof item !== 'object' || Array.isArray(item)
       || Object.keys(item).sort().join(',') !== 'answer,question,questionItemId'
@@ -279,4 +265,4 @@ function acceptNativeAnswer(record, action, now = Date.now()) {
   return { status: 'denied', eventId: record.eventId };
 }
 
-module.exports = { YES, NO, SYNC_HEADER, digest, newPending, live, proposalStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptReply, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };
+module.exports = { YES, NO, SYNC_HEADER, digest, policyDigest, newPending, live, proposalStillAllowed, cardStillAllowed, isProposalQuestion, isSyncQuestion, syncQuestionDigest, registerQuestion, acceptAsyncAnswer, nativeQuestionMatches, nativeAnswerMatches, acceptNativeAnswer, hostQuestionText };

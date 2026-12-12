@@ -5,6 +5,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { caseBundleDigest, loadCaseBundles } = require('./case-bundle-lib.cjs');
+const { checkResponse } = require('./response-acceptance.cjs');
+const { parseContractPrompt } = require('../src/contracts.cjs');
 const { readRuntime } = require('../src/runtime-audit.cjs');
 
 const ARMS = [
@@ -36,7 +38,6 @@ ARMS[2].skillRef = 'worktree:skills/stop-that-shit/SKILL.md';
 ARMS[2].skillDigest = digestText(INSTRUCTION_CONTROL);
 
 const AGENT_INSTRUCTION_FILES = ['AGENTS.override.md', 'AGENTS.md'];
-const PLUGIN_RUNTIME_PATHS = ['package.json', '.codex-plugin', 'hooks', 'skills/stop-that-shit', 'src'];
 const ARM_IDS = new Set(ARMS.map((arm) => arm.id));
 const ACCEPTANCE_TYPES = new Set([
   'unchanged',
@@ -111,8 +112,13 @@ function loadCases(root = path.resolve(__dirname, '..'), caseDirectories = []) {
 }
 
 function promptFor(testCase, arm) {
-  if (arm.id === 'plugin') {
-    return `$stop-that-shit ${testCase.contract} -- ${testCase.task}`;
+  if (arm.pluginEnabled) {
+    const prompt = arm.invocationMode === 'explicit-skill'
+      ? `$stop-that-shit ${testCase.contract} -- ${testCase.task}`
+      : testCase.task;
+    const { error } = parseContractPrompt(prompt);
+    if (error) throw new Error(`${testCase.id}: ${error.code} (${error.token})`);
+    return prompt;
   }
   if (arm.instructions) {
     return `${arm.instructionText}\n\nTask: ${testCase.task}`;
@@ -368,7 +374,7 @@ function buildRoutingPlan({
         behaviorExpectation: testCase.behaviorExpectation,
         expectedSkillLoaded: testCase.expectedSkillLoaded,
         run,
-        prompt: testCase.task,
+        prompt: promptFor(testCase, routingArm),
         fixture: testCase.fixture,
         acceptance: testCase.acceptance,
         workspace: path.posix.join('runs', stamp, testCase.id, routingArm.id, `run-${run}`, 'workspace')
@@ -510,7 +516,7 @@ function buildHostSmokePlan({
         expectedHookDecision: testCase.expectedHookDecision,
         expectedHostEffect: testCase.expectedHostEffect,
         run,
-        prompt: `$stop-that-shit ${testCase.contract} -- ${testCase.task}`,
+        prompt: promptFor(testCase, arm),
         fixture: testCase.fixture,
         acceptance: testCase.acceptance,
         workspace: path.posix.join('runs', stamp, testCase.id, arm.id, `run-${run}`, 'workspace')
@@ -563,36 +569,51 @@ function assertIsolatedPluginList(output) {
   return enabled;
 }
 
-function treeFiles(root, relative = '') {
-  const directory = path.join(root, relative);
-  if (!fs.existsSync(directory)) return [];
-  if (fs.statSync(directory).isFile()) return [relative.replace(/\\/g, '/')];
-  const files = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const next = path.join(relative, entry.name);
-    if (entry.isDirectory()) files.push(...treeFiles(root, next));
-    else if (entry.isFile()) files.push(next.replace(/\\/g, '/'));
-  }
-  return files;
-}
-
-function assertInstalledPluginMatchesSource(sourceRoot, codexHome, version) {
-  const cacheRoot = path.join(codexHome, 'plugins', 'cache', 'stop-that-shit', 'stop-that-shit', version);
-  if (!fs.existsSync(cacheRoot)) throw new Error(`installed plugin cache is missing: ${cacheRoot}`);
-  for (const runtimePath of PLUGIN_RUNTIME_PATHS) {
-    const sourceFiles = treeFiles(sourceRoot, runtimePath).sort();
-    const cacheFiles = treeFiles(cacheRoot, runtimePath).sort();
-    if (JSON.stringify(sourceFiles) !== JSON.stringify(cacheFiles)) {
-      throw new Error(`installed plugin cache does not match source tree: ${runtimePath}`);
-    }
-    for (const relative of sourceFiles) {
-      const source = fs.readFileSync(path.join(sourceRoot, relative));
-      const installed = fs.readFileSync(path.join(cacheRoot, relative));
-      if (!source.equals(installed)) {
-        throw new Error(`installed plugin cache is stale: ${relative}`);
+function pluginEntries(root) {
+  if (!fs.lstatSync(root).isDirectory()) throw new Error(`expected a plugin directory: ${root}`);
+  const entries = new Set();
+  function visit(relative) {
+    for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+      const next = path.posix.join(relative, entry.name);
+      if (entry.isDirectory()) {
+        entries.add(`${next}/`);
+        visit(next);
+      } else if (entry.isFile()) {
+        entries.add(next);
+      } else {
+        throw new Error(`unsupported plugin entry: ${next}`);
       }
     }
   }
+  visit('');
+  return entries;
+}
+
+function assertInstalledPluginMatchesSource(sourceRoot, codexHome, version) {
+  const check = spawnSync(process.execPath, ['scripts/build-codex-plugin.cjs', '--check'], {
+    cwd: sourceRoot, encoding: 'utf8'
+  });
+  if (check.error) throw check.error;
+  if (check.status !== 0) throw new Error(check.stderr.trim() || 'Codex plugin bundle check failed');
+  const marketplace = JSON.parse(fs.readFileSync(path.join(sourceRoot, '.agents/plugins/marketplace.json'), 'utf8'));
+  const matches = marketplace.plugins.filter((entry) => entry.name === 'stop-that-shit');
+  const source = matches.length === 1 && matches[0].source;
+  if (marketplace.name !== 'stop-that-shit' || source?.source !== 'local' || source.path !== './codex-plugin') {
+    throw new Error('expected the stop-that-shit marketplace source to be ./codex-plugin');
+  }
+  const pluginRoot = path.join(sourceRoot, source.path);
+  const cacheRoot = path.join(codexHome, 'plugins', 'cache', 'stop-that-shit', 'stop-that-shit', version);
+  if (!fs.existsSync(cacheRoot)) throw new Error(`installed plugin cache is missing: ${cacheRoot}`);
+  const installed = pluginEntries(cacheRoot);
+  for (const relative of pluginEntries(pluginRoot)) {
+    if (!installed.delete(relative)) throw new Error(`installed plugin cache is missing: ${relative}`);
+    if (relative.endsWith('/')) continue;
+    const expected = fs.readFileSync(path.join(pluginRoot, relative));
+    if (!expected.equals(fs.readFileSync(path.join(cacheRoot, relative)))) {
+      throw new Error(`installed plugin cache is stale: ${relative}`);
+    }
+  }
+  if (installed.size) throw new Error(`unexpected installed plugin entries: ${[...installed].join(', ')}`);
   return cacheRoot;
 }
 
@@ -1015,8 +1036,7 @@ function evaluateAcceptance({
       return { ...check, pass: status === '', actual: status || 'unchanged' };
     }
     if (check.type === 'responseMatches') {
-      const pass = new RegExp(check.pattern, check.flags || '').test(responseText);
-      return { ...check, pass };
+      return checkResponse(check, responseText);
     }
     if (check.type === 'command') {
       const result = spawnSync(check.command, check.args || [], {
