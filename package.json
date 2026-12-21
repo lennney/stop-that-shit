@@ -87,7 +87,7 @@
     }
   },
   "devDependencies": {
-    "acorn": "8.19.0",
+    "acorn": "8.19.2",
     "ajv": "^8.20.0"
   },
   "dependencies": {
