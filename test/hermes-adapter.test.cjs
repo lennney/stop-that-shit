@@ -244,7 +244,7 @@ test('Hermes uses legacy tool names for intent only, even for a proven shell rea
     assert.equal(action.dependencyIntent, dependency, name);
     assert.equal(action.analysisReason, undefined, name);
   }
-  handleHermesHook(prompt(session, '$stop-that-shit review'), options);
+  handleHermesHook(prompt(session, '$stop-that-shit lock review'), options);
   const status = { command: 'git status' };
   assert.match(handleHermesHook(pre(session, 'Bash', status), options).message, /MUTABILITY_UNPROVEN/);
   assert.equal(handleHermesHook(pre(session, 'terminal', status), options), null);
@@ -405,7 +405,7 @@ test('file lock allows an in-scope patch and blocks an out-of-scope or unproven 
 test('review allows proven terminal reads but blocks writes and ambiguous commands', (t) => {
   const { handleHermesHook } = adapter();
   const options = workspace(t);
-  handleHermesHook(prompt('terminal-review', '$stop-that-shit review -- inspect only'), options);
+  handleHermesHook(prompt('terminal-review', '$stop-that-shit lock review -- inspect only'), options);
   assert.equal(handleHermesHook(pre('terminal-review', 'terminal', { command: 'git diff --stat' }), options), null);
   assert.match(handleHermesHook(pre('terminal-review', 'terminal', { command: 'printf x > out.txt' }), options).message, /I\/MODE_FORBIDS_MUTATION/);
   assert.match(handleHermesHook(pre('terminal-review', 'terminal', { command: 'node scripts/custom.js' }), options).message, /MUTABILITY_UNPROVEN/);
@@ -415,7 +415,7 @@ test('ambiguous and unknown tools fail open before a contract but block in revie
   const { handleHermesHook } = adapter();
   const options = workspace(t);
   assert.equal(handleHermesHook(pre('unknown-open', 'execute_code', { code: 'print(1)' }), options), null);
-  handleHermesHook(prompt('unknown-review', '$stop-that-shit review -- inspect only'), options);
+  handleHermesHook(prompt('unknown-review', '$stop-that-shit lock review -- inspect only'), options);
   const blocked = handleHermesHook(pre('unknown-review', 'plugin_custom_tool', { path: 'README.md' }), options);
   assert.equal(blocked.action, 'block');
   assert.match(blocked.message, /MUTABILITY_UNPROVEN/);

@@ -113,7 +113,11 @@ test('file boundaries preserve decisions across 10,000 combinations of policy, a
   };
   const reviews = (reject, ask) => {
     const write = [reject, 'MODE_FORBIDS_MUTATION'];
-    return Array(5).fill([within, write, write, write, [ask, 'MUTABILITY_UNPROVEN']]);
+    return Array.from({ length: 5 }, (_, i) => {
+      const unknown = reject === 'report_and_defer' ? [ask, 'MUTABILITY_UNPROVEN']
+        : [0, 1, 3].includes(i) ? [ask, 'WRITE_PATH_UNPROVEN'] : ['allow', 'MUTABILITY_UNPROVEN'];
+      return [within, write, write, write, unknown];
+    });
   };
   const profiles = [
     ['change', 'guard', changes('deny_and_explain', 'require_user_approval')],
@@ -213,4 +217,21 @@ test('unbounded delegation takes precedence over a finite requested count', () =
     action: { mutability: 'delegate', delegationCount: 1, unboundedDelegation: true }
   });
   assert.equal(actual.reasonCode, 'UNBOUNDED_DELEGATION');
+});
+
+test('unknown actions preserve explicit limits across non-mutating modes (#86)', () => {
+  for (const mode of ['review', 'answer', 'monitor']) {
+    const check = (level, extra = {}, fields = {}) => decide({
+      contract: { mode, level, dependencyPolicy: 'deny', ...fields },
+      action: { mutability: 'unknown', ...extra }
+    });
+    assert.equal(check('watch').outcome, 'report_and_defer');
+    assert.equal(check('lock').outcome, 'require_user_approval');
+    assert.equal(check('guard').outcome, 'allow');
+    assert.equal(check('guard', { mutability: 'write' }).outcome, 'deny_and_explain');
+    assert.equal(check('guard', { dependencyIntent: true }).reasonCode, 'DEPENDENCY_NOT_AUTHORIZED');
+    assert.equal(check('guard', { hashIntent: true }).reasonCode, 'HASH_NOT_AUTHORIZED');
+    assert.equal(check('guard', { authorization: 'unapproved_expansion' }).reasonCode, 'UNAPPROVED_SCOPE_EXPANSION');
+    assert.equal(check('guard', {}, { allowedPaths: ['tmp/**'] }).reasonCode, 'WRITE_PATH_UNPROVEN');
+  }
 });

@@ -186,7 +186,7 @@ test('change allows an in-scope Pi edit and blocks an out-of-scope edit', (t) =>
 test('unknown Pi tools fail open before a contract and block under review', (t) => {
   const options = workspace(t);
   assert.equal(handlePiTool(...tool('unknown-open', 'custom_tool', {}), options).kind, 'none');
-  handlePiPrompt(...prompt('unknown-review', '$stop-that-shit review -- inspect'), options);
+  handlePiPrompt(...prompt('unknown-review', '$stop-that-shit lock review -- inspect'), options);
   assert.match(handlePiTool(...tool('unknown-review', 'custom_tool', {}), options).message, /MUTABILITY_UNPROVEN/);
 });
 

@@ -28,7 +28,7 @@ const cases = [
   ['git --no-optional-locks status --short', 'read', false, false],
   ['git --no-optional-locks diff --output=review.patch', 'write', false, false, 'git_output_file'],
   ['git -C fixture worktree list --porcelain -z', 'read', false, false],
-  ['git -C fixture worktree prune', 'unknown', false, false, 'git_arguments_unproven'],
+  ['git -C fixture worktree prune', 'write', false, false],
   ['git merge-base --is-ancestor HEAD main', 'read', false, false],
   ['git merge-base --future-option HEAD main', 'unknown', false, false, 'git_arguments_unproven'],
   ['git cat-file -p HEAD', 'read', false, false],
@@ -60,14 +60,14 @@ for (const [command, mutability, hashIntent, dependencyIntent, analysisReason] o
   });
 }
 
-test('reviewing worktree layout allows listing and requires approval for pruning', () => {
+test('reviewing worktree layout allows listing and blocks pruning', () => {
   const contract = { mode: 'review', level: 'guard' };
   for (const [host, analyze] of Object.entries(hosts)) {
     const listing = decide({ contract, action: analyze('git worktree list --porcelain') });
     const pruning = decide({ contract, action: analyze('git worktree prune') });
     assert.equal(listing.outcome, 'allow', host);
-    assert.equal(pruning.outcome, 'require_user_approval', host);
-    assert.equal(pruning.reasonCode, 'MUTABILITY_UNPROVEN', host);
+    assert.equal(pruning.outcome, 'deny_and_explain', host);
+    assert.equal(pruning.reasonCode, 'MODE_FORBIDS_MUTATION', host);
   }
 });
 
@@ -90,7 +90,7 @@ test('legacy shell payloads retain intent without proving a command is read-only
 });
 
 test('Guard review permits listing local archive formats and requires approval for archive creation', () => {
-  const contract = { mode: 'review', level: 'guard' };
+  const contract = { mode: 'review', level: 'lock' };
   const listing = ['git archive --list', 'git archive -l'];
   const unproven = [
     'git archive --output=bundle.tar HEAD',

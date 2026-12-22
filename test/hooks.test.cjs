@@ -95,7 +95,7 @@ test('a later standalone directive reports that it was not armed and preserves t
     assert.match(output.hookSpecificOutput.additionalContext, /mode=review/);
     assert.deepEqual(readState(session, options.dataDir).contract, contract);
   }
-  assert.match(handleHook(pre(session, 'exec_command', { command: 'python parse_attachments.py' }), options).hookSpecificOutput.permissionDecisionReason, /MUTABILITY_UNPROVEN/);
+  assert.equal(handleHook(pre(session, 'exec_command', { command: 'python parse_attachments.py' }), options), null);
   assert.equal(handleHook(pre(session, 'exec_command', { command: 'Get-Content data.csv' }), options), null);
   const following = handleHook(prompt(session, 'Continue inspecting the supplied files.'), options);
   assert.doesNotMatch(following?.hookSpecificOutput?.additionalContext || '', /DIRECTIVE_NOT_ARMED/);
@@ -140,7 +140,7 @@ test('Codex heartbeat observation scope preserves change but a real read-only co
   // Identical pasted XML cannot restore change from a genuinely read-only state.
   handleHook(prompt(session, heartbeat), options);
   assert.equal(readState(session, options.dataDir).contract.mode, 'monitor');
-  assert.match(handleHook(pre(session, 'exec_command', helper), options).hookSpecificOutput.permissionDecisionReason, /MUTABILITY_UNPROVEN/);
+  assert.equal(handleHook(pre(session, 'exec_command', helper), options), null);
   assert.match(handleHook(pre(session, 'mcp__codex_app__automation_update', { mode: 'update' }), options).hookSpecificOutput.permissionDecisionReason, /MODE_FORBIDS_MUTATION/);
   handleHook(prompt(session, '$stop-that-shit change -- 恢复已授权修复'), options);
   assert.equal(handleHook(pre(session, 'exec_command', helper), options), null);
@@ -152,7 +152,7 @@ test('shell denial and explain show a specific reason without recording command 
   const options = workspace(t);
   const session = 'shell-analysis-reason';
   const command = 'rg --hostname-bin=PRIVATE_HELPER PRIVATE_PATTERN PRIVATE_FILE';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   const denied = handleHook(pre(session, 'exec_command', { command }), options);
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /I\/MUTABILITY_UNPROVEN/);
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /This ripgrep option can execute another program/);
@@ -411,9 +411,9 @@ test('review contract allows a clearly read-only shell command', (t) => {
   assert.equal(output, null);
 });
 
-test('review contract blocks a shell command with unproven mutability', (t) => {
+test('lock review blocks a shell command with unproven mutability', (t) => {
   const options = workspace(t);
-  handleHook(prompt('unknown-session', '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt('unknown-session', '$stop-that-shit lock review -- inspect only'), options);
   const output = handleHook(pre('unknown-session', 'Bash', { command: 'node scripts/custom-task.js' }), options);
   assert.equal(output.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(output.hookSpecificOutput.permissionDecisionReason, /MUTABILITY_UNPROVEN/);
@@ -433,10 +433,10 @@ test('Codex review rejects branch mutation and restore while keeping branch quer
   assert.equal(handleHook(pre(session, 'Bash', { command: 'git branch scratch' }), options), null);
 });
 
-test('Codex review checks every command instead of allowing a partial read match', (t) => {
+test('Codex lock review checks every command instead of allowing a partial read match', (t) => {
   const options = workspace(t);
   const session = 'compound-review';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'git status --short; git config --local sts.probe value',
     'git status --short\rgit config --local sts.probe value',
@@ -455,10 +455,10 @@ test('Codex review checks every command instead of allowing a partial read match
   assert.equal(handleHook(pre(session, 'Bash', { command: 'git status --short; git config --local sts.probe value' }), options), null);
 });
 
-test('Codex review keeps static query chains and quoted command examples readable', (t) => {
+test('Codex lock review keeps static query chains and quoted command examples readable', (t) => {
   const options = workspace(t);
   const session = 'literal-review';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'git status --short; git diff --stat',
     'git status --short\rgit diff --stat',
@@ -475,10 +475,10 @@ test('Codex review keeps static query chains and quoted command examples readabl
   }
 });
 
-test('Codex review rejects shell-dependent quote boundaries and preserves literal searches', (t) => {
+test('Codex lock review rejects shell-dependent quote boundaries and preserves literal searches', (t) => {
   const options = workspace(t);
   const session = 'shell-quotes';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const [quote, alternatives] of [["'", ['\u2018', '\u2019', '\u201a', '\u201b']], ['"', ['\u201c', '\u201d', '\u201e']]]) {
     for (const closing of alternatives) {
       const command = `Get-Content ${quote}missing${closing}; Set-Content -LiteralPath marker.txt -Value fixture; #${quote}`;
@@ -495,10 +495,10 @@ test('Codex review rejects shell-dependent quote boundaries and preserves litera
   }
 });
 
-test('Codex review checks Git option boundaries and disabled branch listing', (t) => {
+test('Codex lock review checks Git option boundaries and disabled branch listing', (t) => {
   const options = workspace(t);
   const session = 'git-option-boundaries';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'git branch --list --no-list created',
     'git branch --list --no-l created',
@@ -521,20 +521,20 @@ test('Codex review checks Git option boundaries and disabled branch listing', (t
   }
 });
 
-test('Codex review does not treat unquoted shell escapes as literal arguments', (t) => {
+test('Codex lock review does not treat unquoted shell escapes as literal arguments', (t) => {
   const options = workspace(t);
   const session = 'shell-escapes';
   const command = String.raw`git --no-pager diff --no-index before.txt after.txt --out\put=marker.txt`;
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   assert.equal(handleHook(pre(session, 'Bash', { command }), options)?.hookSpecificOutput?.permissionDecision, 'deny');
   handleHook(prompt(session, '$stop-that-shit change -- write the requested diff'), options);
   assert.equal(handleHook(pre(session, 'Bash', { command }), options), null);
 });
 
-test('Codex review leaves legacy native argument quoting unproven while cmdlet searches work', (t) => {
+test('Codex lock review leaves legacy native argument quoting unproven while cmdlet searches work', (t) => {
   const options = workspace(t);
   const session = 'legacy-native-quotes';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     `git --no-pager diff --no-index before.txt after.txt '--src-prefix= " --output=marker.txt "--dst-prefix= '`,
     'git --no-pager diff --no-index before.txt after.txt "--src-prefix= "" --output=marker.txt ""--dst-prefix= "'
@@ -549,10 +549,10 @@ test('Codex review leaves legacy native argument quoting unproven while cmdlet s
   }
 });
 
-test('Codex review leaves dynamic and incomplete shell structure unproven', (t) => {
+test('Codex lock review leaves dynamic and incomplete shell structure unproven', (t) => {
   const options = workspace(t);
   const session = 'dynamic-review';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'git status; $tool',
     'git status; & custom-build',
@@ -570,10 +570,10 @@ test('Codex review leaves dynamic and incomplete shell structure unproven', (t) 
   }
 });
 
-test('Codex review blocks ripgrep executable options while literal searches remain readable', (t) => {
+test('Codex lock review blocks ripgrep executable options while literal searches remain readable', (t) => {
   const options = workspace(t);
   const session = 'ripgrep-executables';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'rg --hostname-bin=helper fixture input.txt',
     'rg --hostname-bin helper fixture input.txt',
@@ -607,10 +607,10 @@ test('Codex review blocks ripgrep executable options while literal searches rema
   assert.equal(handleHook(pre(session, 'Bash', { command: 'rg --hostname-bin=helper fixture input.txt' }), options), null);
 });
 
-test('Codex review distinguishes Git option values from the end of options', (t) => {
+test('Codex lock review distinguishes Git option values from the end of options', (t) => {
   const options = workspace(t);
   const session = 'git-option-values';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     'git --no-pager diff --no-index --word-diff-regex -- --output=marker.txt before.txt after.txt',
     'git diff --src-prefix -- --output=marker.txt',
@@ -631,10 +631,10 @@ test('Codex review distinguishes Git option values from the end of options', (t)
   }
 });
 
-test('Codex review checks native commands with and without empty arguments', (t) => {
+test('Codex lock review checks native commands with and without empty arguments', (t) => {
   const options = workspace(t);
   const session = 'empty-native-arguments';
-  handleHook(prompt(session, '$stop-that-shit review -- inspect only'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review -- inspect only'), options);
   for (const command of [
     "rg -e '' -- --hostname-bin=helper input.txt",
     'rg -e "" -- --pre=helper input.txt',
@@ -908,7 +908,7 @@ test('Codex desktop collaboration names obey no-delegation limits while reads re
   const resume = handleHook(pre(session, 'collaborationfollowup_task', { target: '/root/scout', message: 'Continue' }), options);
   assert.match(resume?.hookSpecificOutput?.permissionDecisionReason, /DELEGATION_LIFECYCLE_UNPROVEN/);
   assert.equal(handleHook(pre(session, 'collaborationsend_message', { target: '/root/scout', message: 'Context only' }), options), null);
-  handleHook(prompt(session, '$stop-that-shit review agents=0 -- inspect'), options);
+  handleHook(prompt(session, '$stop-that-shit lock review agents=0 -- inspect'), options);
   assert.equal(handleHook(pre(session, 'collaborationlist_agents', {}), options), null);
   assert.equal(handleHook(pre(session, 'collaborationwait_agent', { timeout_ms: 10000 }), options), null);
   assert.equal(handleHook(pre(session, 'mcp__example__collaborationlist_agents', {}), options)?.hookSpecificOutput?.permissionDecision, 'deny');

@@ -211,7 +211,7 @@ test('all seven shell adapters preserve paired argument facts and available diag
   const options = { dataDir: dataDir(t), now: () => new Date('2026-01-01T00:00:00Z') };
   const ompAdapters = ['bash', 'powershell'].map(name => {
     const context = { sessionId: `analysis-omp-${name}`, cwd: '/repo' };
-    omp.handleOmpPrompt({ text: '$stop-that-shit guard review hash=deny deps=deny' }, context, options);
+    omp.handleOmpPrompt({ text: '$stop-that-shit lock review hash=deny deps=deny' }, context, options);
     return [name, context];
   });
   assert.deepEqual([...adapters.map(([name]) => name), ...ompAdapters.map(([name]) => `OMP ${name}`)], [

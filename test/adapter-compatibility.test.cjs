@@ -46,7 +46,7 @@ for (const [host, invoke] of Object.entries(adapters)) {
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const options = { dataDir };
     handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId, kind: 'prompt.submit',
-      prompt: '$stop-that-shit review agents=0 deps=deny' }, options);
+      prompt: '$stop-that-shit lock review agents=0 deps=deny' }, options);
     const fallback = ['codex', 'claude', 'opencode', 'dsh'].includes(host);
     const executionDenial = ['opencode', 'pi', 'omp'].includes(host);
     const nativeRead = { codex: 'Read', claude: 'Read', hermes: 'read_file' }[host] || 'read';
@@ -94,5 +94,12 @@ for (const [host, invoke] of Object.entries(adapters)) {
       assert.ok(message.includes(reason) && message.includes(event.eventId), name);
     }
     assert.deepEqual(readState(sessionId, dataDir).delegation.reservations, {});
+    handleControlEvent({ protocolVersion: 2, lifecycleVersion: 2, sessionId, kind: 'prompt.submit',
+      prompt: '$stop-that-shit guard review' }, options);
+    assert.deepEqual(invoke('custom_parser', {}, options), executionDenial ? { kind: 'none' } : null);
+    const last = readRuntime({ sessionId }, options).events.at(-1);
+    assert.equal(last.action.mutability, 'unknown');
+    assert.equal(last.decision.policyOutcome, 'allow');
+    assert.equal(last.decision.reasonCode, 'MUTABILITY_UNPROVEN');
   });
 }

@@ -85,7 +85,7 @@ working directory before approving. Approval lets Codex retry that supported
 command once within ten minutes. The session keeps `deps=ask` for later commands.
 See [Codex approval internals](#codex-approval-internals) for host and runner details.
 
-This approval does not cover SSH in review mode. For an unverified remote
+This approval does not cover SSH in review mode. Under `lock review`, for an unverified remote
 query, `require_user_approval` describes why the Guard stopped the call.
 There is no pending approval dialog. Run the query through your normal
 administration channel and share only the necessary sanitized result.
@@ -187,12 +187,14 @@ contract fields. Send it first in a separate message, then query
 does not remove prompt prefixes because its string input does not identify
 whether they came from the host or supplied content.
 
-For attachment inspection, `review` permits recognized read operations. An
-arbitrary Python script or code-execution tool remains unproven, including
-PDF/XLSX extraction. Creating extraction files needs explicit write authority
-and a verifiable output boundary. `change files=...` still asks when a tool's
-affected paths are unknown. A parser name or Skill description does not prove
-that arbitrary code is read-only.
+For attachment inspection, `guard review` lets an unclassified parser proceed
+unless another limit applies. The same rule applies to `answer` and `monitor`.
+An unknown action stays unknown in the audit. It may write files. The model
+must still respect user instructions and the host controls isolation.
+Use `lock review` to stop unclassified calls. A restricted `files=` scope still
+requires verifiable output paths. If extraction requires temporary files, obtain
+explicit write authority and use a host that can isolate the output directory.
+Report any files that could not actually be parsed.
 
 Natural-language mode corrections also skip code examples, explicit Markdown
 quote lines, and quoted text. For example, adding a `review only` example to
@@ -385,7 +387,7 @@ same session to compare the recorded decision with the file result.
 Use a disposable repository. First arm read-only review:
 
 ```text
-/stop-that-shit:stop-that-shit review -- Review this repository. Report findings; do not edit.
+/stop-that-shit:stop-that-shit lock review -- Review this repository. Report findings; do not edit.
 ```
 
 A covered `Write`, `Edit`, `NotebookEdit`, `EnterWorktree`, mutating
@@ -525,8 +527,8 @@ instructions as authority, and injects context before model requests. Native
 Finite `agents=N` contracts reject `subagent` continuation via `sessionID`;
 start a new child instead. Unknown child outcomes retain reserved capacity.
 Code Mode's direct JavaScript/network effects are not fully covered by tool
-hooks. In review mode its unknown outer `execute` action is denied by the
-existing policy; permitting it in change mode does not establish full coverage.
+hooks. An unknown outer `execute` action is blocked in `lock review`. Default
+`guard review` leaves it to the host and model unless another limit applies.
 
 To remove the V2 plugin, remove its entry from `plugins` and restart. Keep the
 same `dataDir` if one was configured. V2 plugin storage holds processed message
