@@ -85,6 +85,24 @@ working directory before approving. Approval lets Codex retry that supported
 command once within ten minutes. The session keeps `deps=ask` for later commands.
 See [Codex approval internals](#codex-approval-internals) for host and runner details.
 
+This approval does not cover SSH in review mode. For an unverified remote
+query, `require_user_approval` describes why the Guard stopped the call.
+There is no pending approval dialog. Run the query through your normal
+administration channel and share only the necessary sanitized result.
+
+### Diagnose Codex hook timeouts
+
+For one diagnostic session, set `$env:STS_HOOK_TIMING = '1'` in PowerShell
+before starting Codex. Remove it afterwards with `Remove-Item Env:STS_HOOK_TIMING`.
+Capture hook stderr locally if your host exposes it. Each timing line contains
+`STS_HOOK_TIMING`, Unix milliseconds, Node PID and stage. Group by PID and
+compare with host start/completion times, preferably with one call at a time.
+`entry` precedes module loading, `reading` starts input, `received` ends it,
+`handled` follows policy evaluation and `exit` marks normal process exit.
+Missing entry data alone cannot distinguish host scheduling, shell startup,
+an environment filter or suppressed stderr. Forced termination may omit exit.
+Share only timing lines, never raw hook input.
+
 ### Inspect Codex child contracts
 
 From a full STS checkout or extracted release package, run:
