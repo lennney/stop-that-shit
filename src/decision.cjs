@@ -103,7 +103,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     );
   }
 
-  if (nonMutatingMode && action.mutability === 'unknown') {
+  if (nonMutatingMode && level !== 'guard' && action.mutability === 'unknown') {
     return decision(
       controlledOutcome(level, 'require_user_approval'),
       'I',
@@ -226,6 +226,12 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
       'The action is neither requested nor established as a necessary consequence.',
       'Report or defer it, or obtain explicit approval for the expansion.'
     );
+  }
+
+  // Uncertainty alone is not a violation. Explicit limits above still apply.
+  if (nonMutatingMode && level === 'guard' && action.mutability === 'unknown') {
+    return decision('allow', 'I', REASONS.MUTABILITY_UNPROVEN,
+      'STS cannot verify a read. The model and host remain responsible for the active restrictions.', null);
   }
 
   return decision('allow', null, REASONS.WITHIN_CONTRACT, 'The action is within the active task contract.', null);

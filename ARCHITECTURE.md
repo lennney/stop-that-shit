@@ -190,8 +190,10 @@ covers `write_file`, `patch`, `delegate_task`, `read_file`, `search_files`,
 `web_search`, `web_extract`, `vision_analyze`, `clarify`, and `todo`. `terminal`
 reuses the existing shell classifier. `execute_code`, browser/computer-use,
 memory, cron, Skill management, message sending, and all other unlisted
-built-in/plugin/MCP tools remain `unknown`; an armed contract blocks unknown
-mutability rather than guessing.
+built-in/plugin/MCP tools remain `unknown`. In review, answer and monitor,
+`lock` stops unknown actions and `watch` reports them. Default `guard` allows
+them only after the other policy checks pass. An allow decision with
+`MUTABILITY_UNPROVEN` records uncertainty and grants no additional authority.
 
 A Hermes `delegate_task` call reserves active agent slots by the number of child
 agents it can start: one for a non-empty `goal`, or `tasks.length` for a batch.

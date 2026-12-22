@@ -330,6 +330,8 @@ $stop-that-shit timeline
 | 没说需要校验和 | 拦住能识别的哈希操作 |
 | `watch` | 只观察，不拦截 |
 
+在 `review`、`answer` 和 `monitor` 下，默认的 `guard` 会拦截已识别的写入。遇到无法判断的脚本或工具，单凭这一点不会拦截。模型仍须遵守只读要求，未知脚本可能写入文件。希望连这类调用也拦住时，用 `$stop-that-shit lock review`。需要隔离写入时，请使用宿主沙箱。
+
 <details>
 <summary>怎么指定文件、依赖和子 Agent？</summary>
 

@@ -397,6 +397,12 @@ Installing only the Skill gives you no runtime enforcement.
 | No authorization for checksums | Blocks recognized hash operations |
 | `watch` | Observes without blocking |
 
+In `review`, `answer` and `monitor`, default `guard` blocks recognized writes.
+Uncertainty alone does not block a script or tool. The model must still respect
+the read-only instruction, and unknown scripts can write files. Use
+`$stop-that-shit lock review` to block uncertain calls too. Use the host sandbox
+for write isolation.
+
 <details>
 <summary>How do I set limits on files, dependencies or subagents?</summary>
 

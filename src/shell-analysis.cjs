@@ -32,7 +32,7 @@ function classifyGitBranchArguments(args) {
     // Negation and abbreviations can cancel --list or select a mutation.
     return 'unknown';
   }
-  return positional && !listing ? 'unknown' : 'read';
+  return positional && !listing ? 'write' : 'read';
 }
 
 const READ_POWERSHELL_COMMANDS = new Set([
@@ -298,6 +298,7 @@ function classifyCommandArguments(name, args) {
       const mutability = classifyGitBranchArguments(args);
       return shellClassification(mutability, mutability === 'unknown' ? 'git_arguments_unproven' : undefined);
     }
+    if (subcommand === 'worktree' && args.length === 1 && args[0] === 'prune') return shellClassification('write');
     if (subcommand === 'worktree' && args[0] === 'list'
         && args.slice(1).every(arg => ['--porcelain', '-z', '-v', '--verbose'].includes(arg))) {
       return shellClassification('read');
