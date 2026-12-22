@@ -115,6 +115,64 @@ test('Codex namespaced directives match short directives and preserve field boun
   }
 });
 
+test('Codex plugin and Skill links at the start of a prompt arm the directive', () => {
+  const previous = parseContractPrompt('$stop-that-shit review -- inspect').contract;
+  const pluginLink = '[@Stop That Shit](plugin://stop-that-shit@stop-that-shit)';
+  const skillLink = String.raw`[$stop-that-shit:stop-that-shit](C:\cache\stop-that-shit\stop-that-shit\0.3.0\skills\stop-that-shit\SKILL.md)`;
+  for (const prefix of ['', '\n', '\r\n\r\n   ']) {
+    for (const head of [
+      'answer', 'review', 'monitor', 'open',
+      'lock change agents=0 files=src/Config.cjs|test/** deps=deny hash=allow', 'off'
+    ]) {
+      const short = `${prefix}$stop-that-shit ${head} -- task`;
+      assert.deepEqual(parseContractPrompt(`${prefix}${pluginLink} ${head} -- task`, previous), parseContractPrompt(short, previous), head);
+      assert.deepEqual(parseContractPrompt(`${prefix}${skillLink} ${head} -- task`, previous), parseContractPrompt(short, previous), head);
+    }
+  }
+  const direct = parseContractPrompt(`${pluginLink} answer`, previous);
+  assert.equal(direct.directive, true);
+  assert.equal(direct.contract.mode, 'answer');
+  assert.equal(direct.contract.level, 'guard');
+  assert.equal(direct.warning, null);
+  const posix = parseContractPrompt('[$stop-that-shit:stop-that-shit](/cache/skills/stop-that-shit/SKILL.md) answer', previous);
+  assert.equal(posix.directive, true);
+  assert.equal(posix.contract.mode, 'answer');
+});
+
+test('Codex link prefixes outside the first line or with non-Codex targets do not arm directives', () => {
+  const previous = { ...defaultContract(), mode: 'review', level: 'guard' };
+  const pluginLink = '[@Stop That Shit](plugin://stop-that-shit@stop-that-shit)';
+  const skillLink = String.raw`[$stop-that-shit:stop-that-shit](C:\cache\stop-that-shit\stop-that-shit\0.3.0\skills\stop-that-shit\SKILL.md)`;
+  for (const prompt of [
+    `Example:\n${pluginLink} answer`,
+    `"${skillLink} answer"`,
+    `> ${pluginLink} answer`,
+    `    ${pluginLink} answer`,
+    '```text\n' + `${skillLink} answer\n` + '```',
+    '[@Stop That Shit](https://example.com/stop-that-shit) answer',
+    '[$stop-that-shit:stop-that-shit](https://example.com/SKILL.md) answer',
+    '[$stop-that-shit:stop-that-shit](https://example.com/skills/stop-that-shit/SKILL.md) answer'
+  ]) {
+    const result = parseContractPrompt(prompt, previous);
+    assert.deepEqual(result.contract, previous, prompt);
+    assert.equal(result.directive, false, prompt);
+  }
+});
+
+test('unarmed Codex link directives produce a warning instead of silently disappearing', () => {
+  const previous = { ...defaultContract(), mode: 'review', level: 'guard' };
+  for (const prompt of [
+    'Example:\n[@Stop That Shit](plugin://stop-that-shit@stop-that-shit) answer',
+    'Example:\n' + String.raw`[$stop-that-shit:stop-that-shit](C:\cache\stop-that-shit\SKILL.md) answer`,
+    '[@Stop That Shit](https://example.com/stop-that-shit) answer'
+  ]) {
+    const result = parseContractPrompt(prompt, previous);
+    assert.deepEqual(result.contract, previous, prompt);
+    assert.equal(result.directive, false, prompt);
+    assert.equal(result.warning?.code, 'DIRECTIVE_NOT_ARMED', prompt);
+  }
+});
+
 test('hash policy defaults to deny and accepts an explicit override', () => {
   assert.equal(defaultContract().hashPolicy, 'deny');
   const result = parseContractPrompt('$stop-that-shit change hash=allow -- add the required release checksum');
