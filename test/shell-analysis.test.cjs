@@ -129,3 +129,13 @@ test('shell path metadata cannot authorize archive output under a file-scoped Gu
     assert.equal(result.reasonCode, 'WRITE_PATH_UNPROVEN');
   }
 });
+
+test('shell spans keep quoted data, empty arguments and command separators distinct', () => {
+  assert.deepEqual(analyzeShell(' \r\n git' + ' '.repeat(30000) + 'status \r\n'), analyzeShell('git status'));
+  assert.equal(analyzeShell('git\u00a0status').analysisReason, 'shell_syntax_unproven');
+  assert.equal(analyzeShell("rg 'x && npm install'").dependencyIntent, false);
+  assert.equal(analyzeShell("rg 'x' && npm install").dependencyIntent, true);
+  assert.equal(analyzeShell("git '' status").analysisReason, 'native_empty_arguments');
+  assert.equal(analyzeShell('rg "abc\\"').analysisReason, 'shell_syntax_unproven');
+  assert.equal(analyzeShell('rg "abc""def"').analysisReason, 'native_quotes_unproven');
+});

@@ -146,12 +146,12 @@ Event: evt_...
 
 <p>
 <!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong><br>
+  <strong>STS 0.3.1</strong><br>
   Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
 <!-- sts:stable-summary:end -->
 </p>
 
-아래는 STS `0.3.0` 기준입니다. [최신 정식 버전](https://github.com/lennney/stop-that-shit/releases/latest)이 아직 `0.3.0`보다 낮다면 해당 버전에 포함된 설치 안내를 따라 주세요.
+아래는 STS `0.3.1` 기준입니다. [최신 정식 버전](https://github.com/lennney/stop-that-shit/releases/latest)이 아직 `0.3.1`보다 낮다면 해당 버전에 포함된 설치 안내를 따라 주세요.
 
 STS 코어에는 Node.js 18 이상, Pi 0.84.4에는 Node.js 22.19 이상이 필요합니다.
 [DeepSeek Harness](#deepseek-harness)는 별도의 버전 요건이 있습니다.
@@ -164,11 +164,11 @@ Anthropic 공식 플러그인이 아닌 커뮤니티 오픈 소스입니다.
 팀에서 외부 플러그인을 허용하는지 확인하세요. Hook은 실행 시점에 호출되는 스크립트이고,
 Skill은 에이전트가 참고하는 작업 지침입니다.
 
-**1. 설치 파일 받기.** [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)의
+**1. 설치 파일 받기.** [stop-that-shit-0.3.1.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-0.3.1.zip)의
 압축을 풀고 `.claude-plugin`이 있는 폴더로 이동하세요. Git으로 받으려면 아래 명령을 실행하세요.
 
 ```bash
-git clone --branch 0.3.0 https://github.com/lennney/stop-that-shit.git
+git clone --branch 0.3.1 https://github.com/lennney/stop-that-shit.git
 cd stop-that-shit
 ```
 
@@ -197,7 +197,7 @@ claude plugin install stop-that-shit@stop-that-shit
 ### Codex
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.1
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -209,7 +209,7 @@ Codex를 다시 시작하고 새 CLI TUI에서 `/hooks`를 엽니다.
 
 | 호스트 | 설치 안내 |
 | --- | --- |
-| OpenCode V1 | [설치 안내](INSTALL.md#opencode-install-from-github) — 1.18.18 이상에서 STS `0.3.0`으로 고정하려면 로컬 패키지를 사용하세요. Guard 설치 후 두 Skill의 등록 여부도 확인하세요. |
+| OpenCode V1 | [설치 안내](INSTALL.md#opencode-install-from-github) — 1.18.18 이상에서 STS `0.3.1`으로 고정하려면 로컬 패키지를 사용하세요. Guard 설치 후 두 Skill의 등록 여부도 확인하세요. |
 | OpenCode V2 | [V2 설치 안내](INSTALL.md#opencode-v2) — 검증 대상은 2.0.18입니다. |
 | Hermes Agent CLI | [플러그인 설치·활성화](INSTALL.md#hermes-agent-cli) — GitHub 설치 명령은 버전을 고정하지 않습니다. 설치 버전을 확인하고 활성화 후 CLI 또는 Gateway를 다시 시작하세요. |
 | Oh My Pi | [OMP 설치 안내](INSTALL.md#oh-my-pi) — 독립 Extension의 검증 대상은 18.4.4입니다. |
@@ -224,11 +224,11 @@ DSH 전용 패키지에는 Guard만 들어 있습니다. `stop-that-shit`과 `st
 Windows x64와 Linux x86_64에서 DSH `0.3.0-rc.1`의 `web` 프로필과 Standard 프리셋 조합만 지원합니다.
 
 Node.js `^24.22.3 || >=26.13.1`이 필요합니다. 같은 터미널에서 `dsh --version`과 `pnpm --version`을 확인하세요.
-[stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)를
+[stop-that-shit-dsh-0.3.1.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-dsh-0.3.1.tgz)를
 내려받은 폴더에서 다음 명령을 실행하세요.
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.1.tgz
 ```
 
 DSH를 다시 시작하고 새 세션을 여세요. 동작 확인과 제거 방법은 [DSH 설치 안내](INSTALL.md#deepseek-harness)를 참고하세요.

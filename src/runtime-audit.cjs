@@ -14,10 +14,6 @@ const { contractTransition, hostFamily, readTransition } = require('./contract-t
 
 const defaults = defaultContract();
 
-function eventPath(sessionId, options) {
-  return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
-}
-
 function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
@@ -34,11 +30,6 @@ function recordTransition(event, transition, options = {}) {
   if (!checked) throw new TypeError('Invalid contract transition');
   record.changes = checked.changes;
   appendJsonl(path.join(runtimeRoot(options), 'mode-changes', sessionKey(event.sessionId) + '.jsonl'), record);
-}
-
-function agentEventPath(sessionId, agentKey, options) {
-  return path.join(runtimeRoot(options), 'children',
-    sessionKey(sessionId), `${agentKey}.jsonl`);
 }
 
 function approvalLink(approval) {
@@ -59,6 +50,7 @@ function recordDecision(facts, options = {}) {
   const decision = facts.decision || {};
   const approval = approvalLink(facts.approval);
   const activity = inspectDelegation(delegation);
+  const agentId = runtimeAgent(facts);
   const event = {
     schemaVersion: 1,
     eventId: `evt_${crypto.randomUUID()}`,
@@ -79,7 +71,7 @@ function recordDecision(facts, options = {}) {
       dependencyIntent: Boolean(action.dependencyIntent),
       unboundedDelegation: Boolean(action.unboundedDelegation)
     },
-    ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
+    ...(agentId ? { agent: { agentKey: sessionKey(agentId) } } : {}),
     contract: {
       mode: String(contract.mode || defaults.mode),
       level: String(contract.level || defaults.level),
@@ -103,9 +95,10 @@ function recordDecision(facts, options = {}) {
   };
 
   try {
-    appendJsonl(runtimeAgent(facts)
-      ? agentEventPath(facts.sessionId, sessionKey(runtimeAgent(facts)), options)
-      : eventPath(facts.sessionId, options), event);
+    const root = runtimeRoot(options);
+    appendJsonl(event.agent
+      ? path.join(root, 'children', event.sessionKey, event.agent.agentKey + '.jsonl')
+      : path.join(root, event.sessionKey + '.jsonl'), event);
     return event;
   } catch {
     return null;

@@ -180,6 +180,20 @@ function workspace(t) {
   return dataDir;
 }
 
+test('OMP ordinary results deliver watch feedback without resolving the parent again', t => {
+  const root = host(t, workspace(t), 'watch-result', '/sessions/watch-result.jsonl', 'watch review');
+  root.emit('session_start');
+  const write = { toolName: 'write', toolCallId: 'w', input: { path: 'a', content: 'x' } };
+  assert.equal(root.emit('tool_call', write), undefined);
+  const file = t.mock.method(root.ctx.sessionManager, 'getSessionFile');
+  const result = { ...write, type: 'tool_result', content: [{ type: 'text', text: 'ok' }] };
+  const feedback = root.emit('tool_result', result);
+  assert.deepEqual(feedback.content[0], result.content[0]);
+  assert.match(feedback.content[1].text, /MODE_FORBIDS_MUTATION/);
+  assert.equal(root.emit('tool_result', result), undefined);
+  assert.equal(file.mock.callCount(), 0);
+});
+
 test('OMP explicit launch contract gates tools in headless mode', t => {
   const root = host(t, workspace(t), 'root', '/sessions/root.jsonl', 'review -- inspect');
   root.emit('session_start');

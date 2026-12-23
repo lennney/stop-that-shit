@@ -155,7 +155,7 @@ tool runs. A `catch` on its own won't trigger a veto.
 
 <p>
 <!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong><br>
+  <strong>STS 0.3.1</strong><br>
   Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
 <!-- sts:stable-summary:end -->
 </p>
@@ -163,7 +163,7 @@ tool runs. A `catch` on its own won't trigger a veto.
 Pick your host. [Install the Skill alone](INSTALL.md#optional-skill-only)
 for guidance. Include the Guard if you want it to stop a tool call.
 
-These instructions cover STS `0.3.0`. If the [latest release](https://github.com/lennney/stop-that-shit/releases/latest)
+These instructions cover STS `0.3.1`. If the [latest release](https://github.com/lennney/stop-that-shit/releases/latest)
 is older, follow the README in that release.
 
 The STS core needs Node.js 18 or newer. Pi 0.84.4 needs Node.js 22.19 or newer.
@@ -172,7 +172,7 @@ DeepSeek Harness has its own requirements below. See the [full installation guid
 <details>
 <summary>Claude Code</summary>
 
-Extract [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)
+Extract [stop-that-shit-0.3.1.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-0.3.1.zip)
 and run these commands in the directory that contains `.claude-plugin`.
 
 ```bash
@@ -193,7 +193,7 @@ Restart Claude Code or run `/reload-plugins`. Try a read-only review.
 <summary>Codex</summary>
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.1
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -208,7 +208,7 @@ to Codex for the installation steps.
 <summary>OpenCode V1 / V2</summary>
 
 OpenCode V1 (1.18.18 and later in the 1.x series) can install the default
-branch globally. To pin STS `0.3.0`, use the [local package](INSTALL.md#opencode-install-from-github).
+branch globally. To pin STS `0.3.1`, use the [local package](INSTALL.md#opencode-install-from-github).
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
@@ -256,7 +256,7 @@ Tested with `@earendil-works/pi-coding-agent` `0.84.4`.
 The pinned package includes the extension and both Skills.
 
 ```bash
-pi install git:github.com/lennney/stop-that-shit@0.3.0
+pi install git:github.com/lennney/stop-that-shit@0.3.1
 ```
 
 Restart Pi or run `/reload` in the TUI, then try a review.
@@ -273,7 +273,7 @@ You can also [install from a local directory](INSTALL.md#pi-coding-agent).
 <summary>Oh My Pi</summary>
 
 Tested with `@oh-my-pi/pi-coding-agent` `18.4.4`.
-Replace both paths with your local STS `0.3.0` paths. The `--skills` flag loads both Skills.
+Replace both paths with your local STS `0.3.1` paths. The `--skills` flag loads both Skills.
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
@@ -297,11 +297,11 @@ Standard preset in the `web` profile.
 
 Check `node --version`, `dsh --version` and `pnpm --version` in the same terminal.
 Node.js must satisfy `^24.22.3 || >=26.13.1`.
-Download [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)
+Download [stop-that-shit-dsh-0.3.1.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-dsh-0.3.1.tgz)
 and run the command from the download directory.
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.1.tgz
 ```
 
 Restart DSH and open a fresh main Web chat.

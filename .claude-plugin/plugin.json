@@ -1,7 +1,7 @@
 {
   "name": "stop-that-shit",
   "displayName": "Stop That Shit",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Keep Claude Code tasks bounded and reduce defensive wording with local-first guardrails and two Skills.",
   "author": {
     "name": "Stop That Shit contributors",

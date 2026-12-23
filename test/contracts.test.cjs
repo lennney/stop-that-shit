@@ -448,3 +448,10 @@ test('only a pristine default child inherits all parent permissions', () => {
   assert.equal(narrowContract(parent, { ...defaultContract(), allowedPaths: ['src/a.cjs'] }).allowedPaths[0], 'src/a.cjs');
   assert.equal(narrowContract(parent, { ...defaultContract(), agentBudget: 0 }).agentBudget, 0);
 });
+
+test('file intersections retain child-first spelling and distinguish files from subtrees', () => {
+  const parent = { allowedPaths: ['src', 'lib/**', 'a/b', 'lib/x', 'src2/**'] };
+  const child = { allowedPaths: ['src/**', 'lib/./x', 'lib/x', 'lib/x', 'a/**', 'src20/y'] };
+  assert.deepEqual(narrowContract(parent, child).allowedPaths, ['lib/./x', 'lib/x', 'src', 'a/b']);
+  assert.deepEqual(narrowContract({ allowedPaths: ['src'] }, { allowedPaths: ['src/**'] }).allowedPaths, ['src']);
+});

@@ -4,7 +4,7 @@
 
 const __modules = {
 "package.json": function(module, exports, __require) {
-module.exports = {"version":"0.3.0"};
+module.exports = {"version":"0.3.1"};
 },
 "src/adapters/hermes-hooks.cjs": function(module, exports, __require) {
 'use strict';
@@ -588,6 +588,7 @@ module.exports = { contractTransition, hostFamily, readTransition };
 "src/contracts.cjs": function(module, exports, __require) {
 'use strict';
 
+const { posix } = require('node:path');
 const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
 const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
 const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
@@ -656,31 +657,16 @@ function parseDirective(prompt) {
   for (const rawToken of tokens) {
     if (parsed.error) break;
     const token = rawToken.toLowerCase();
-    if (MODES.has(token)) {
-      setField('mode', token, rawToken);
+    if (MODES.has(token) || LEVELS.has(token)) {
+      setField(MODES.has(token) ? 'mode' : 'level', token, rawToken);
       continue;
     }
-    if (LEVELS.has(token)) {
-      setField('level', token, rawToken);
-      continue;
-    }
-    const agents = /^agents=(.*)$/i.exec(rawToken);
+    const agents = /^agents(?:=(.*))?$/i.exec(rawToken);
     if (agents) {
       const value = parseAgentLimit(agents[1]);
-      if (value === null) {
-        parsed.error = invalidAgentLimit(rawToken);
-        break;
-      }
-      setField('agentBudget', value, rawToken);
+      if (value === null) parsed.error = invalidAgentLimit(rawToken);
+      else setField('agentBudget', value, rawToken);
       continue;
-    }
-    if (/^agents$/i.test(rawToken)) {
-      parsed.error = {
-        code: 'INVALID_AGENT_LIMIT',
-        token: rawToken,
-        message: `${rawToken} must be a non-negative safe integer.`
-      };
-      break;
     }
     if (/^(?:total-agents|concurrent-agents)(?:=|$)/i.test(rawToken)) {
       parsed.error = {
@@ -690,19 +676,14 @@ function parseDirective(prompt) {
       };
       break;
     }
-    const hash = /^hash=(deny|ask|allow)$/.exec(token);
-    if (hash && HASH_POLICIES.has(hash[1])) {
-      setField('hashPolicy', hash[1], rawToken);
+    const policy = /^(hash|deps)=(deny|ask|allow)$/.exec(token);
+    if (policy) {
+      setField(policy[1] === 'hash' ? 'hashPolicy' : 'dependencyPolicy', policy[2], rawToken);
       continue;
     }
     const files = /^files=(.*)$/i.exec(rawToken);
     if (files) {
       setField('allowedPaths', files[1].split('|').map((value) => value.replace(/\\/g, '/')).filter(Boolean), rawToken);
-      continue;
-    }
-    const dependencies = /^deps=(deny|ask|allow)$/.exec(token);
-    if (dependencies && SCOPE_POLICIES.has(dependencies[1])) {
-      setField('dependencyPolicy', dependencies[1], rawToken);
       continue;
     }
     parsed.error = {
@@ -732,6 +713,7 @@ function invalidAgentLimit(token) {
 }
 
 function correctionProse(prompt) {
+  if (!/[\r\n>`~"'“‘「『]|^(?: {4}|\t)/.test(prompt)) return prompt.trim();
   let fence = null;
   // Keep a separator: removing an example must not join words into a new
   // instruction, or expose a quoted "fix" as the start of the user's prompt.
@@ -755,9 +737,7 @@ function correctionProse(prompt) {
     .trim();
 }
 
-function naturalCorrection(prompt, previous) {
-  const text = correctionProse(prompt);
-
+function naturalCorrection(text, previous) {
   // A mail reply constraint is local to the reply. Keep independent user
   // restrictions, including a standalone stop line next to the preamble.
   const taskText = text.replace(
@@ -792,11 +772,10 @@ function naturalCorrection(prompt, previous) {
   return null;
 }
 
-function unarmedDirectiveWarning(prompt) {
+function unarmedDirectiveWarning(prompt, prose) {
   // Report an unquoted standalone directive without treating it as authority.
   // Host-generated prefixes and user introductions cannot be distinguished
   // from this text alone, so neither is removed to make a directive eligible.
-  const prose = correctionProse(prompt);
   const mention = /^ {0,3}(?:\$stop-that-shit(?=$|[\s,:])|\[(?:@Stop That Shit|\$stop-that-shit(?::stop-that-shit)?)\]\([^)\r\n]*\))/im;
   if (!mention.test(prose) && !/\$stop-that-shit(?:\s|:)[^\r\n]*\bdeps=(?:allow|ask|deny)\b/i.test(prompt)) return null;
   return {
@@ -849,37 +828,59 @@ function narrowerScalar(parent, child, authority) {
   const childRank = authority.get(child);
   if (parentRank === undefined) return child;
   if (childRank === undefined) return parent;
-  if (childRank === parentRank) return parent;
-  return childRank <= parentRank ? child : parent;
+  return childRank < parentRank ? child : parent;
+}
+
+function isSimplePath(value) {
+  return typeof value === 'string' && value.length > 0 && !/\\|\/\/|\/$|(?:^|\/)\.{1,2}(?:\/|$)/.test(value);
+}
+
+function normalizeBoundaryPattern(value) {
+  if (isSimplePath(value)) return value;
+  return posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+// Index one policy per comparison. A file named "src" cannot authorize "src/**".
+function pathMatcher(rules) {
+  const files = new Set(), trees = new Set();
+  for (const rule of rules) {
+    if (rule === '**') return () => true;
+    if (rule.endsWith('/**')) trees.add(rule.slice(0, -3));
+    else files.add(rule);
+  }
+  return (path, pattern = false) => {
+    if (pattern && (!path || path === '**')) return false;
+    if (pattern && path.endsWith('/**') && path !== '/**') path = path.slice(0, -3);
+    else if (files.has(path)) return true;
+    if (!trees.size) return false;
+    for (;;) {
+      if (trees.has(path)) return true;
+      const slash = path.lastIndexOf('/');
+      if (slash < 0) return false;
+      path = path.slice(0, slash);
+    }
+  };
+}
+
+function boundaryContains(container, candidate) {
+  return pathMatcher([normalizeBoundaryPattern(container)])(normalizeBoundaryPattern(candidate), true);
 }
 
 function narrowerPaths(parent, child) {
   if (parent === null) return child;
   if (child === null) return parent;
-  return [...new Set([...child.filter(candidate => parent.some(container => boundaryContains(container, candidate))),
-    ...parent.filter(candidate => child.some(container => boundaryContains(container, candidate)))])];
-}
-
-function normalizeBoundaryPattern(value) {
-  return require('node:path').posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
-}
-
-function boundaryContains(container, candidate) {
-  container = normalizeBoundaryPattern(container);
-  candidate = normalizeBoundaryPattern(candidate);
-  if (container === '**') return true;
-  if (!container || !candidate || candidate === '**') return false;
-  const containerPrefix = container.endsWith('/**') ? container.slice(0, -3) : null;
-  const candidatePrefix = candidate.endsWith('/**') ? candidate.slice(0, -3) : null;
-  if (containerPrefix === null) return candidatePrefix === null && container === candidate;
-  if (!candidatePrefix) return candidate === containerPrefix || candidate.startsWith(`${containerPrefix}/`);
-  return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
+  const parents = parent.map(normalizeBoundaryPattern), children = child.map(normalizeBoundaryPattern);
+  const inParent = pathMatcher(parents), inChild = pathMatcher(children);
+  // Keep original spellings and child-first order, even for equivalent paths.
+  return [...new Set([...child.filter((_, i) => inParent(children[i], true)),
+    ...parent.filter((_, i) => inChild(parents[i], true))])];
 }
 
 function widensFileBoundary(previous, next) {
   if (previous === null) return false;
   if (!Array.isArray(next)) return true;
-  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+  const inside = pathMatcher(previous.map(normalizeBoundaryPattern));
+  return next.some(pattern => !inside(normalizeBoundaryPattern(pattern), true));
 }
 
 function narrowContract(parentContract, childContract) {
@@ -916,68 +917,32 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   const previous = normalizeContract(previousContract);
   const text = String(prompt || '');
   const directive = parseDirective(text);
-  const correction = naturalCorrection(text, previous);
-  const next = directive?.newTask ? defaultContract() : { ...previous };
+  const prose = correctionProse(text);
+  const correction = naturalCorrection(prose, previous);
+  if (directive?.error) {
+    return {
+      contract: previous, changed: false, directive: true,
+      correction: Boolean(correction), warning: null, error: directive.error
+    };
+  }
+
+  const next = directive?.newTask ? defaultContract() : previous;
   let changed = Boolean(directive?.newTask);
-
-  if (directive) {
-    if (directive.error) {
-      return {
-        contract: previous,
-        changed: false,
-        directive: true,
-        correction: Boolean(correction),
-        warning: null,
-        error: directive.error
-      };
+  const update = directive || correction;
+  if (update) {
+    for (const field of ['mode', 'level', 'agentBudget', 'hashPolicy', 'allowedPaths', 'dependencyPolicy']) {
+      if (Object.hasOwn(update, field) && update[field] !== next[field]) {
+        next[field] = update[field];
+        changed = true;
+      }
     }
-    if (directive.mode && directive.mode !== next.mode) {
-      next.mode = directive.mode;
-      changed = true;
-    }
-    if (directive.level && directive.level !== next.level) {
-      next.level = directive.level;
-      changed = true;
-    }
-    if (Number.isInteger(directive.agentBudget) && directive.agentBudget !== next.agentBudget) {
-      next.agentBudget = directive.agentBudget;
-      changed = true;
-    }
-    if (directive.hashPolicy && directive.hashPolicy !== next.hashPolicy) {
-      next.hashPolicy = directive.hashPolicy;
-      changed = true;
-    }
-    if (Array.isArray(directive.allowedPaths)) {
-      next.allowedPaths = directive.allowedPaths;
-      changed = true;
-    }
-    if (directive.dependencyPolicy && directive.dependencyPolicy !== next.dependencyPolicy) {
-      next.dependencyPolicy = directive.dependencyPolicy;
-      changed = true;
-    }
-    if (directive.mode && !directive.level && next.level === 'watch') {
+    if (update.mode && !update.level && next.level === 'watch') {
       next.level = 'guard';
       changed = true;
     }
-    if (directive.level === 'off') {
-      next.level = 'off';
-    }
-    next.source = 'directive';
-  } else if (correction) {
-    if (correction.mode !== next.mode) {
-      next.mode = correction.mode;
-      changed = true;
-    }
-    if (next.level === 'watch') {
-      next.level = 'guard';
-      changed = true;
-    }
-    next.source = correction.source;
+    next.source = directive ? 'directive' : correction.source;
   }
-
-  if (next.mode === 'unconfirmed' && next.level !== 'off') {
-    next.level = 'watch';
-  }
+  if (next.mode === 'unconfirmed' && next.level !== 'off') next.level = 'watch';
 
   return {
     contract: next,
@@ -985,7 +950,7 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
     ...(directive?.newTask ? { newTask: true } : {}),
     directive: Boolean(directive),
     correction: Boolean(correction),
-    warning: directive ? directive.warning : unarmedDirectiveWarning(text),
+    warning: directive ? directive.warning : unarmedDirectiveWarning(text, prose),
     error: null
   };
 }
@@ -1000,6 +965,8 @@ module.exports = {
   controlState,
   isTaskId,
   boundaryContains,
+  pathMatcher,
+  isSimplePath,
   widensFileBoundary,
   narrowContract,
   intersectPolicy,
@@ -1906,7 +1873,7 @@ module.exports = { handleControlEvent };
 'use strict';
 
 const nodePath = require('node:path');
-const { DEFAULT_AGENT_LIMIT } = __require("src/contracts.cjs");
+const { DEFAULT_AGENT_LIMIT, pathMatcher, isSimplePath } = __require("src/contracts.cjs");
 const { inspectDelegation } = __require("src/delegation-state.cjs");
 const { REASONS, SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = __require("src/control-protocol.cjs");
 
@@ -1928,7 +1895,9 @@ function isWindowsAbsolute(value) {
 }
 
 function normalizeComparablePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/\\/g, '/');
+  let normalized = String(value || '').trim();
+  if (isSimplePath(normalized) && normalized[0] !== '/' && !isWindowsAbsolute(normalized)) return normalized;
+  normalized = normalized.replace(/\\/g, '/');
   if (!normalized) return '';
   const base = String(cwd || '').trim();
   if (base && isWindowsAbsolute(normalized) && isWindowsAbsolute(base)) {
@@ -1939,19 +1908,37 @@ function normalizeComparablePath(value, cwd) {
   return nodePath.posix.normalize(normalized).replace(/^\.\//, '');
 }
 
-function pathAllowed(path, allowedPaths, cwd) {
-  const normalizedPath = normalizeComparablePath(path, cwd);
-  return allowedPaths.some((value) => {
-    const allowed = normalizeComparablePath(value, cwd);
-    const caseInsensitive = isWindowsAbsolute(cwd) || (isWindowsAbsolute(path) && isWindowsAbsolute(value));
-    const comparablePath = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
-    const comparableAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
-    if (comparableAllowed === '**') return true;
-    if (comparableAllowed.endsWith('/**')) {
-      const base = comparableAllowed.slice(0, -3);
-      return comparablePath === base || comparablePath.startsWith(`${base}/`);
-    }
-    return comparablePath === comparableAllowed;
+function outsidePaths(paths, rules, cwd) {
+  if (!paths.length) return [];
+  const windows = isWindowsAbsolute(cwd);
+  const normalize = value => {
+    const path = normalizeComparablePath(value, cwd);
+    return windows ? path.toLowerCase() : path;
+  };
+  // A single target can stop on the first match without building an index.
+  if (paths.length === 1) {
+    const path = normalize(paths[0]);
+    const absolute = !windows && isWindowsAbsolute(paths[0]);
+    const allowed = rules.some(rule => {
+      const fold = absolute && isWindowsAbsolute(rule);
+      const file = fold ? path.toLowerCase() : path;
+      const pattern = fold ? normalize(rule).toLowerCase() : normalize(rule);
+      if (pattern === '**' || pattern === file) return true;
+      if (!pattern.endsWith('/**')) return false;
+      const base = pattern.slice(0, -3);
+      return file === base || file.startsWith(base + '/');
+    });
+    return allowed ? [] : paths;
+  }
+  const allowed = pathMatcher(rules.map(normalize));
+  // Without a Windows cwd, fold case only when both original paths are absolute Windows paths.
+  let absolute;
+  return paths.filter(value => {
+    const path = normalize(value);
+    if (allowed(path)) return false;
+    if (windows || !isWindowsAbsolute(value)) return true;
+    absolute ??= pathMatcher(rules.filter(isWindowsAbsolute).map(rule => normalize(rule).toLowerCase()));
+    return !absolute(path.toLowerCase());
   });
 }
 
@@ -2050,7 +2037,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
         'Use apply_patch or an Edit tool with visible paths, or obtain approval for an explicit broader boundary.'
       );
     }
-    const outside = affectedPaths.filter((path) => !pathAllowed(path, contract.allowedPaths, action.cwd));
+    const outside = outsidePaths(affectedPaths, contract.allowedPaths, action.cwd);
     if (outside.length) {
       return decision(
         controlledOutcome(level),
@@ -2744,10 +2731,6 @@ const { contractTransition, hostFamily, readTransition } = __require("src/contra
 
 const defaults = defaultContract();
 
-function eventPath(sessionId, options) {
-  return path.join(runtimeRoot(options), `${sessionKey(sessionId)}.jsonl`);
-}
-
 function runtimeAgent(event) {
   return event && event.agent && typeof event.agent.agentId === 'string' ? event.agent.agentId : null;
 }
@@ -2764,11 +2747,6 @@ function recordTransition(event, transition, options = {}) {
   if (!checked) throw new TypeError('Invalid contract transition');
   record.changes = checked.changes;
   appendJsonl(path.join(runtimeRoot(options), 'mode-changes', sessionKey(event.sessionId) + '.jsonl'), record);
-}
-
-function agentEventPath(sessionId, agentKey, options) {
-  return path.join(runtimeRoot(options), 'children',
-    sessionKey(sessionId), `${agentKey}.jsonl`);
 }
 
 function approvalLink(approval) {
@@ -2789,6 +2767,7 @@ function recordDecision(facts, options = {}) {
   const decision = facts.decision || {};
   const approval = approvalLink(facts.approval);
   const activity = inspectDelegation(delegation);
+  const agentId = runtimeAgent(facts);
   const event = {
     schemaVersion: 1,
     eventId: `evt_${crypto.randomUUID()}`,
@@ -2809,7 +2788,7 @@ function recordDecision(facts, options = {}) {
       dependencyIntent: Boolean(action.dependencyIntent),
       unboundedDelegation: Boolean(action.unboundedDelegation)
     },
-    ...(runtimeAgent(facts) ? { agent: { agentKey: sessionKey(runtimeAgent(facts)) } } : {}),
+    ...(agentId ? { agent: { agentKey: sessionKey(agentId) } } : {}),
     contract: {
       mode: String(contract.mode || defaults.mode),
       level: String(contract.level || defaults.level),
@@ -2833,9 +2812,10 @@ function recordDecision(facts, options = {}) {
   };
 
   try {
-    appendJsonl(runtimeAgent(facts)
-      ? agentEventPath(facts.sessionId, sessionKey(runtimeAgent(facts)), options)
-      : eventPath(facts.sessionId, options), event);
+    const root = runtimeRoot(options);
+    appendJsonl(event.agent
+      ? path.join(root, 'children', event.sessionKey, event.agent.agentKey + '.jsonl')
+      : path.join(root, event.sessionKey + '.jsonl'), event);
     return event;
   } catch {
     return null;
@@ -3313,7 +3293,7 @@ const WRITE_SHELL_COMMANDS = new Set([
 // escapes stay unknown instead of being interpreted as Bash or PowerShell.
 function staticShellCommands(text) {
   const commands = [];
-  let args = [], word = '', inWord = false, quote = null, separator = null;
+  let args = [], word = '', inWord = false, separator = null;
   let nativeQuotes = false, hasPipe = false;
   const finishWord = () => {
     if (inWord) args.push(word);
@@ -3323,47 +3303,31 @@ function staticShellCommands(text) {
     commands.push({ args, nativeQuotes });
     args = []; nativeQuotes = false;
   };
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i], next = text[i + 1];
-    // PowerShell recognizes these quotes; Bash treats them as ordinary text.
-    // They are literal only inside a quote of the opposite kind.
-    const smartQuote = /[\u2018-\u201b]/.test(char) ? "'"
-      : /[\u201c-\u201e]/.test(char) ? '"' : null;
-    if (smartQuote && (!quote || quote === smartQuote)) return null;
-    if (quote) {
-      // Legacy PowerShell native argv can split embedded double quotes back
-      // into options. Cmdlets receive the literal argument directly.
-      if (quote === "'" && char === '"' || quote === '"' && char === '"' && next === '"') nativeQuotes = true;
-      if (char === quote) { quote = null; continue; }
-      if (quote === '"' && (char === '$' || char === '`'
-          || char === '\\' && /["$`\\\r\n]/.test(next || ''))) return null;
-      word += char;
+  // Consume complete spans. Smart quotes are literal only inside the opposite
+  // kind of quote. Unmatched quotes and other ambiguous syntax fall through.
+  const tokens = /([^\s'"$`{}()<>@%*?\[\]#\\;|&\u2018-\u201e]+)|'([^'\u2018-\u201b]*)'|"([^"\u201c-\u201e]*)"|[ \t]+|&&|\|\||[\s\S]/g;
+  let match;
+  while ((match = tokens.exec(text))) {
+    const [token, literal, single, double] = match;
+    if (literal || single !== undefined || double !== undefined) {
+      // Check escapes including a backslash immediately before the closing quote.
+      if (double !== undefined && /[$`]|\\["\\\r\n]/.test(token)) return null;
+      // Legacy PowerShell can split embedded native quotes into options.
+      if (single?.includes('"') || double !== undefined && text[tokens.lastIndex] === '"') nativeQuotes = true;
+      word += literal ?? single ?? double;
+      inWord = true;
       continue;
     }
-    if (char === "'" || char === '"') { quote = char; inWord = true; continue; }
-    if (/[ \t]/.test(char)) { finishWord(); continue; }
-    if (char === '>') return { redirected: true };
-    if (/[$`{}()<@%*?\[\]#]/.test(char)) return null;
-    // Bash removes even an escape before an ordinary letter (e.g. --out\put).
-    // Without a shell identity, do not interpret an unquoted backslash.
-    if (char === '\\') return null;
-    if (char === '\r' || char === '\n' || char === ';' || char === '|' || char === '&') {
-      finishWord();
-      // PowerShell also accepts a standalone CR as a command separator.
-      const operator = char === '\r' ? '\n'
-        : (char === '&' || char === '|') && next === char ? char + text[++i] : char;
-      if (operator === '&') return null;
-      if (operator === '|') hasPipe = true;
-      if (args.length) finishCommand();
-      else if (operator === '\n') continue;
-      else return null;
-      separator = operator;
-      continue;
-    }
-    if (/\s/.test(char)) return null;
-    word += char; inWord = true;
+    if (token[0] === ' ' || token[0] === '\t') { finishWord(); continue; }
+    if (token === '>') return { redirected: true };
+    if (!['\r', '\n', ';', '|', '||', '&&'].includes(token)) return null;
+    finishWord();
+    if (token === '|') hasPipe = true;
+    if (args.length) finishCommand();
+    else if (token === '\r' || token === '\n') continue;
+    else return null;
+    separator = token;
   }
-  if (quote) return null;
   finishWord();
   if (args.length) finishCommand();
   else if (['&&', '||', '|'].includes(separator)) return null;
@@ -3404,11 +3368,8 @@ function shellClassification(mutability, analysisReason) {
 }
 
 function combineClassifications(classifications) {
-  const kinds = classifications.map(result => result.mutability);
-  const mutability = kinds.includes('write') ? 'write'
-    : kinds.every(kind => kind === 'read') ? 'read' : 'unknown';
-  const decisive = classifications.find(result => result.mutability === mutability);
-  return shellClassification(mutability, decisive?.analysisReason);
+  return classifications.find(result => result.mutability === 'write')
+    || classifications.find(result => result.mutability === 'unknown') || classifications[0];
 }
 
 function classifyStaticCommand({ args: [program, ...args], nativeQuotes }) {
@@ -3416,13 +3377,12 @@ function classifyStaticCommand({ args: [program, ...args], nativeQuotes }) {
   if (WRITE_SHELL_COMMANDS.has(name)) return shellClassification('write');
   const cmdlet = READ_POWERSHELL_COMMANDS.has(name);
   if (nativeQuotes && !cmdlet) return shellClassification('unknown', 'native_quotes_unproven');
-  const classifications = [classifyCommandArguments(name, [...args])];
-  // Legacy PowerShell drops empty native argv entries. A read must remain a
-  // read in both interpretations; cmdlets receive their arguments directly.
-  if (!cmdlet && args.includes('')) classifications.push(classifyCommandArguments(name, args.filter(arg => arg !== '')));
-  const result = combineClassifications(classifications);
-  if (classifications.some(entry => entry.mutability !== result.mutability)) result.analysisReason = 'native_empty_arguments';
-  return result;
+  // Legacy PowerShell drops empty native argv entries. Check both interpretations.
+  const result = classifyCommandArguments(name, args);
+  if (cmdlet || !args.includes('')) return result;
+  const alternate = classifyCommandArguments(name, args.filter(Boolean));
+  if (alternate.mutability === result.mutability) return result;
+  return shellClassification(combineClassifications([result, alternate]).mutability, 'native_empty_arguments');
 }
 
 // A one-shot dependency approval may only bind one statically parsed direct invocation.
@@ -3456,7 +3416,7 @@ function isDirectDependencyCommand(command) {
 }
 
 function analyzeShell(command) {
-  const text = String(command || '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const text = String(command || '');
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
@@ -3472,19 +3432,19 @@ function analyzeShell(command) {
     && !/[&|<>^%!\r\n()$`]/.test([...producer.args.slice(1), ...consumer.args].join(' '))
     && !consumer.nativeQuotes && /^(?:node|node\.exe)$/i.test(consumer.args[0] || '')
     && /^[^-].*\.(?:cjs|mjs|js)$/i.test(consumer.args[1] || '');
-  const commands = analysis.commands.map((command, index) => ({
-    ...classifyStaticCommand(command), text: command.args.join(' '),
-    // Static PowerShell content cmdlets receive their literal arguments as data.
-    // Dynamic syntax is rejected by staticShellCommands before this point.
-    literalContent: literalStdin && index === 0 || analysis.commands.length === 1 && !analysis.hasPipe && ['set-content', 'add-content'].includes(String(command.args[0] || '').toLowerCase())
-  }));
-  // Proven reads treat their arguments as data. Keep the existing intent checks
-  // for writes and unproven programs, independently for each command in a chain.
-  return {
-    ...combineClassifications(commands),
-    hashIntent: commands.some(command => command.mutability !== 'read' && !command.literalContent && HASH_COMMAND.test(command.text)),
-    dependencyIntent: commands.some(command => command.mutability !== 'read' && !command.literalContent && DEPENDENCY_COMMAND.test(command.text))
-  };
+  let hashIntent = false, dependencyIntent = false;
+  const results = analysis.commands.map((command, index) => {
+    const result = classifyStaticCommand(command);
+    // Reads and static content cmdlets receive literal arguments as data.
+    if (result.mutability !== 'read' && !(literalStdin && index === 0)
+        && !(analysis.commands.length === 1 && !analysis.hasPipe && /^(?:set|add)-content$/i.test(command.args[0]))) {
+      const text = command.args.join(' ');
+      hashIntent ||= HASH_COMMAND.test(text);
+      dependencyIntent ||= DEPENDENCY_COMMAND.test(text);
+    }
+    return result;
+  });
+  return { ...combineClassifications(results), hashIntent, dependencyIntent };
 }
 
 // Required values consume the following argument, even when it is --. Optional
@@ -3547,12 +3507,14 @@ function classifyGitQueryArguments(args) {
 function classifyCommandArguments(name, args) {
   if (name === 'git') {
     // Only these global options preserve the supported command interpretation.
-    while (args.length) {
-      if (['--no-pager', '--literal-pathspecs', '--no-optional-locks'].includes(args[0])) args.shift();
-      else if (args[0] === '-C' && args.length > 1) args.splice(0, 2);
+    let i = 0;
+    while (i < args.length) {
+      if (['--no-pager', '--literal-pathspecs', '--no-optional-locks'].includes(args[i])) i++;
+      else if (args[i] === '-C' && i + 1 < args.length) i += 2;
       else break;
     }
-    const subcommand = args.shift();
+    const subcommand = args[i];
+    args = args.slice(i + 1);
     if (['add', 'commit', 'push', 'merge', 'rebase', 'checkout', 'switch', 'reset', 'restore', 'clean', 'tag'].includes(subcommand)) return shellClassification('write');
     if (subcommand === 'branch') {
       const mutability = classifyGitBranchArguments(args);

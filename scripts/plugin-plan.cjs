@@ -41,7 +41,7 @@ function codex(root, pkg) {
     ...['LICENSE', 'hooks/codex-hooks.json', ...skills].map(file => copy(root, file)),
     // The launcher passes the runner path as data. Neither it nor the adjacent
     // Windows job helper can be discovered by walking require() expressions.
-    ...runtimeFiles(root, ['hooks/stop-that-shit.cjs', 'src/dependency-runner.cjs']),
+    ...codexRuntime(root, version),
     copy(root, 'src/windows-job-guard.cs')
   ];
 }
@@ -73,13 +73,31 @@ function renderModule(module, version) {
   return source.replace(/^#![^\n]*/, '');
 }
 
-function hermesRuntime(modules, entry, version) {
+function codexRuntime(root, version) {
+  const entries = ['hooks/stop-that-shit.cjs', 'src/dependency-runner.cjs'];
+  const modules = collectRuntime(root, entries);
+  // Keep both executables byte-identical. Their direct imports share a single
+  // bundle in src/ so __dirname still resolves the runner and Windows helper.
+  const imports = new Set(entries.flatMap(file => modules.get(file).imports.map(item => item.id)));
+  for (const entry of entries) modules.delete(entry);
+  return [
+    ...entries.map(file => copy(root, file)),
+    ...[...imports].map(file => {
+      if (!/^src\/[^/]+\.cjs$/.test(file)) throw new Error('Unexpected Codex entry dependency: ' + file);
+      return { file, origins: [file], bytes: Buffer.from(`module.exports = require('./runtime.cjs')(${JSON.stringify(file)});\n`) };
+    }),
+    { file: 'src/runtime.cjs', origins: [...modules.keys()].sort(),
+      bytes: Buffer.from(renderRuntime(modules, version, 'codex') + 'module.exports = __require;\n') }
+  ];
+}
+
+function renderRuntime(modules, version, host) {
   const rendered = [...modules.keys()].sort().map(id => {
     const module = modules.get(id);
     return `${JSON.stringify(module.id)}: function(module, exports, __require) {\n${renderModule(module, version)}\n}`;
   }).join(',\n');
-  return `// GENERATED FILE — DO NOT EDIT. Build with: npm run hermes:build
-// Generated from the src/ module graph by scripts/build-hermes-plugin.cjs.
+  return `// GENERATED FILE — DO NOT EDIT. Build with: npm run ${host}:build
+// Generated from the src/ module graph by scripts/build-${host}-plugin.cjs.
 'use strict';
 
 const __modules = {
@@ -95,7 +113,24 @@ function __require(id) {
   return module.exports;
 }
 
-function __readStdin(maxWaitMs = 1500) {
+`;
+}
+
+function claude(root, { version }) {
+  const hook = 'src/adapters/claude-hooks.cjs';
+  const input = 'src/hook-input.cjs';
+  const modules = collectRuntime(root, [hook, input]);
+  const runtime = renderRuntime(modules, version, 'claude') +
+    `module.exports = {
+  version: __require('package.json').version,
+  handleClaudeHook: __require('${hook}').handleClaudeHook,
+  readHookEvent: __require('${input}').readHookEvent
+};\n`;
+  return [{ file: 'runtime.cjs', origins: [...modules.keys()].sort(), bytes: Buffer.from(runtime) }];
+}
+
+function hermesRuntime(modules, entry, version) {
+  return renderRuntime(modules, version, 'hermes') + `function __readStdin(maxWaitMs = 1500) {
   return new Promise((resolve) => {
     let settled = false; let body = '';
     const finish = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(body); };
@@ -141,7 +176,7 @@ function hermes(root, { version }) {
 function planPlugin(root, host) {
   const pkg = JSON.parse(copy(root, 'package.json').bytes);
   if (!pkg.version || !pkg.name) throw new Error('A package name and version are required');
-  const builders = { codex, hermes, dsh };
+  const builders = { codex, claude, hermes, dsh };
   if (!Object.hasOwn(builders, host)) throw new Error('Unknown plugin target: ' + host);
   const plan = builders[host](root, pkg);
   validatePaths(plan);
