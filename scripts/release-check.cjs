@@ -175,6 +175,10 @@ if (fs.existsSync(path.join(root, hermesPluginRoot, 'hooks'))) {
 }
 
 const selectedFiles = releaseManifest.include.flatMap((entry) => walk(path.join(root, entry)));
+// Marketplace users run the shipped entrypoints without a local build.
+for (const file of ['codex-plugin/src/runtime.cjs', 'hooks/claude-runtime/runtime.cjs']) {
+  if (!selectedFiles.includes(path.join(root, file))) fail('Release omits prebuilt runtime: ' + file);
+}
 const textExtensions = new Set(['', '.cjs', '.csv', '.js', '.json', '.md', '.mjs', '.py', '.svg', '.ts', '.txt', '.yaml', '.yml']);
 // Historical versions in CHANGELOG.md and EVIDENCE.md are intentional.
 const staleVersion = /(?:v0\.1(?:\.\d+)?|0\.1\.2)/i;

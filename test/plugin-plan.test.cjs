@@ -31,7 +31,7 @@ test('Hermes embeds the version once and omits the Codex executable', () => {
 
 test('all plugin plans are sorted, have unique destinations and explain the installed bytes', () => {
   const { planPlugin } = require('../scripts/plugin-plan.cjs');
-  for (const host of ['codex', 'hermes', 'dsh']) {
+  for (const host of ['codex', 'claude', 'hermes', 'dsh']) {
     const plan = planPlugin(root, host);
     const files = plan.map(item => item.file);
     assert.deepEqual(files, [...new Set(files)].sort());
@@ -45,6 +45,20 @@ test('all plugin plans are sorted, have unique destinations and explain the inst
     assert.equal(files.some(f => f.endsWith('windows-job-guard.cs')), host === 'codex');
     assert.equal(files.includes('src/dependency-runner.cjs'), host === 'codex');
     assert(!files.some(f => /auto-review|demo|node_modules/.test(f)));
+    if (host === 'codex') {
+      const runtime = plan.find(item => item.file === 'src/runtime.cjs');
+      for (const id of ['src/controller.cjs', 'src/contracts.cjs', 'src/decision.cjs']) {
+        assert.ok(runtime.origins.includes(id));
+        assert.ok(!files.includes(id), 'separate startup dependency: ' + id);
+      }
+      assert.doesNotMatch(runtime.bytes.toString(), /src\/adapters\/(?:hermes|claude)-/);
+    }
+    if (host === 'claude') {
+      assert.deepEqual(files, ['runtime.cjs']);
+      assert.ok(plan[0].origins.includes('src/adapters/claude-hooks.cjs'));
+      assert.ok(plan[0].origins.includes('src/hook-input.cjs'));
+      assert.equal(read('hooks/claude-runtime/runtime.cjs').replace(/\r\n/g, '\n'), plan[0].bytes.toString());
+    }
     if (host === 'hermes') {
       assert(files.includes('__init__.py') && files.includes('plugin.yaml') && files.includes('README.md'));
       assert(plan.find(f => f.file === 'runtime/stop-that-shit.cjs').origins.includes('src/runtime-audit.cjs'));

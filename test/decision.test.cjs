@@ -235,3 +235,11 @@ test('unknown actions preserve explicit limits across non-mutating modes (#86)',
     assert.equal(check('guard', {}, { allowedPaths: ['tmp/**'] }).reasonCode, 'WRITE_PATH_UNPROVEN');
   }
 });
+
+test('batch checks retain outside paths in order and only fold paired absolute Windows paths', () => {
+  const contract = { mode: 'change', level: 'guard', allowedPaths: ['C:/Repo/**', 'lib/**', 'src'] };
+  const action = { mutability: 'write', affectedPaths: ['c:\\repo\\A', 'Lib/A', 'lib/b', 'src/a', 'src', 'Lib/A'] };
+  assert.equal(decide({ contract, action }).explanation,
+    'The action writes outside the declared file boundary: Lib/A, src/a, Lib/A.');
+  assert.equal(decide({ contract, action: { ...action, cwd: 'D:/work', affectedPaths: ['LIB/a', 'SRC'] } }).outcome, 'allow');
+});

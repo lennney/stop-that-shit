@@ -22,6 +22,21 @@ test('release text checks cover packaged formats and Windows path separators', a
   const baseline = check();
   assert.equal(baseline.status, 0, baseline.stderr);
 
+  await t.test('a checkout with generated files still needs to ship them', () => {
+    const file = path.join(fixture, 'release-files.json');
+    const original = fs.readFileSync(file);
+    try {
+      const include = manifest.include.filter(entry => !['hooks', 'codex-plugin'].includes(entry));
+      fs.writeFileSync(file, JSON.stringify({ ...manifest, include }));
+      const result = check();
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Release omits prebuilt runtime: codex-plugin\/src\/runtime\.cjs/);
+      assert.match(result.stderr, /Release omits prebuilt runtime: hooks\/claude-runtime\/runtime\.cjs/);
+    } finally {
+      fs.writeFileSync(file, original);
+    }
+  });
+
   const preview = 'https://github.com/lennney/stop-that-shit/releases';
   const previewTag = '0.2.7-dsh.1';
   const previewAsset = 'stop-that-shit-dsh-0.2.7-dsh.1.tgz';

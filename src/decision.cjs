@@ -1,7 +1,7 @@
 'use strict';
 
 const nodePath = require('node:path');
-const { DEFAULT_AGENT_LIMIT } = require('./contracts.cjs');
+const { DEFAULT_AGENT_LIMIT, pathMatcher, isSimplePath } = require('./contracts.cjs');
 const { inspectDelegation } = require('./delegation-state.cjs');
 const { REASONS, SHELL_ANALYSIS_REASONS, isShellAnalysisReason } = require('./control-protocol.cjs');
 
@@ -23,7 +23,9 @@ function isWindowsAbsolute(value) {
 }
 
 function normalizeComparablePath(value, cwd) {
-  let normalized = String(value || '').trim().replace(/\\/g, '/');
+  let normalized = String(value || '').trim();
+  if (isSimplePath(normalized) && normalized[0] !== '/' && !isWindowsAbsolute(normalized)) return normalized;
+  normalized = normalized.replace(/\\/g, '/');
   if (!normalized) return '';
   const base = String(cwd || '').trim();
   if (base && isWindowsAbsolute(normalized) && isWindowsAbsolute(base)) {
@@ -34,19 +36,37 @@ function normalizeComparablePath(value, cwd) {
   return nodePath.posix.normalize(normalized).replace(/^\.\//, '');
 }
 
-function pathAllowed(path, allowedPaths, cwd) {
-  const normalizedPath = normalizeComparablePath(path, cwd);
-  return allowedPaths.some((value) => {
-    const allowed = normalizeComparablePath(value, cwd);
-    const caseInsensitive = isWindowsAbsolute(cwd) || (isWindowsAbsolute(path) && isWindowsAbsolute(value));
-    const comparablePath = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
-    const comparableAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
-    if (comparableAllowed === '**') return true;
-    if (comparableAllowed.endsWith('/**')) {
-      const base = comparableAllowed.slice(0, -3);
-      return comparablePath === base || comparablePath.startsWith(`${base}/`);
-    }
-    return comparablePath === comparableAllowed;
+function outsidePaths(paths, rules, cwd) {
+  if (!paths.length) return [];
+  const windows = isWindowsAbsolute(cwd);
+  const normalize = value => {
+    const path = normalizeComparablePath(value, cwd);
+    return windows ? path.toLowerCase() : path;
+  };
+  // A single target can stop on the first match without building an index.
+  if (paths.length === 1) {
+    const path = normalize(paths[0]);
+    const absolute = !windows && isWindowsAbsolute(paths[0]);
+    const allowed = rules.some(rule => {
+      const fold = absolute && isWindowsAbsolute(rule);
+      const file = fold ? path.toLowerCase() : path;
+      const pattern = fold ? normalize(rule).toLowerCase() : normalize(rule);
+      if (pattern === '**' || pattern === file) return true;
+      if (!pattern.endsWith('/**')) return false;
+      const base = pattern.slice(0, -3);
+      return file === base || file.startsWith(base + '/');
+    });
+    return allowed ? [] : paths;
+  }
+  const allowed = pathMatcher(rules.map(normalize));
+  // Without a Windows cwd, fold case only when both original paths are absolute Windows paths.
+  let absolute;
+  return paths.filter(value => {
+    const path = normalize(value);
+    if (allowed(path)) return false;
+    if (windows || !isWindowsAbsolute(value)) return true;
+    absolute ??= pathMatcher(rules.filter(isWindowsAbsolute).map(rule => normalize(rule).toLowerCase()));
+    return !absolute(path.toLowerCase());
   });
 }
 
@@ -145,7 +165,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
         'Use apply_patch or an Edit tool with visible paths, or obtain approval for an explicit broader boundary.'
       );
     }
-    const outside = affectedPaths.filter((path) => !pathAllowed(path, contract.allowedPaths, action.cwd));
+    const outside = outsidePaths(affectedPaths, contract.allowedPaths, action.cwd);
     if (outside.length) {
       return decision(
         controlledOutcome(level),

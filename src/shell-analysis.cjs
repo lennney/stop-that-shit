@@ -53,7 +53,7 @@ const WRITE_SHELL_COMMANDS = new Set([
 // escapes stay unknown instead of being interpreted as Bash or PowerShell.
 function staticShellCommands(text) {
   const commands = [];
-  let args = [], word = '', inWord = false, quote = null, separator = null;
+  let args = [], word = '', inWord = false, separator = null;
   let nativeQuotes = false, hasPipe = false;
   const finishWord = () => {
     if (inWord) args.push(word);
@@ -63,47 +63,31 @@ function staticShellCommands(text) {
     commands.push({ args, nativeQuotes });
     args = []; nativeQuotes = false;
   };
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i], next = text[i + 1];
-    // PowerShell recognizes these quotes; Bash treats them as ordinary text.
-    // They are literal only inside a quote of the opposite kind.
-    const smartQuote = /[\u2018-\u201b]/.test(char) ? "'"
-      : /[\u201c-\u201e]/.test(char) ? '"' : null;
-    if (smartQuote && (!quote || quote === smartQuote)) return null;
-    if (quote) {
-      // Legacy PowerShell native argv can split embedded double quotes back
-      // into options. Cmdlets receive the literal argument directly.
-      if (quote === "'" && char === '"' || quote === '"' && char === '"' && next === '"') nativeQuotes = true;
-      if (char === quote) { quote = null; continue; }
-      if (quote === '"' && (char === '$' || char === '`'
-          || char === '\\' && /["$`\\\r\n]/.test(next || ''))) return null;
-      word += char;
+  // Consume complete spans. Smart quotes are literal only inside the opposite
+  // kind of quote. Unmatched quotes and other ambiguous syntax fall through.
+  const tokens = /([^\s'"$`{}()<>@%*?\[\]#\\;|&\u2018-\u201e]+)|'([^'\u2018-\u201b]*)'|"([^"\u201c-\u201e]*)"|[ \t]+|&&|\|\||[\s\S]/g;
+  let match;
+  while ((match = tokens.exec(text))) {
+    const [token, literal, single, double] = match;
+    if (literal || single !== undefined || double !== undefined) {
+      // Check escapes including a backslash immediately before the closing quote.
+      if (double !== undefined && /[$`]|\\["\\\r\n]/.test(token)) return null;
+      // Legacy PowerShell can split embedded native quotes into options.
+      if (single?.includes('"') || double !== undefined && text[tokens.lastIndex] === '"') nativeQuotes = true;
+      word += literal ?? single ?? double;
+      inWord = true;
       continue;
     }
-    if (char === "'" || char === '"') { quote = char; inWord = true; continue; }
-    if (/[ \t]/.test(char)) { finishWord(); continue; }
-    if (char === '>') return { redirected: true };
-    if (/[$`{}()<@%*?\[\]#]/.test(char)) return null;
-    // Bash removes even an escape before an ordinary letter (e.g. --out\put).
-    // Without a shell identity, do not interpret an unquoted backslash.
-    if (char === '\\') return null;
-    if (char === '\r' || char === '\n' || char === ';' || char === '|' || char === '&') {
-      finishWord();
-      // PowerShell also accepts a standalone CR as a command separator.
-      const operator = char === '\r' ? '\n'
-        : (char === '&' || char === '|') && next === char ? char + text[++i] : char;
-      if (operator === '&') return null;
-      if (operator === '|') hasPipe = true;
-      if (args.length) finishCommand();
-      else if (operator === '\n') continue;
-      else return null;
-      separator = operator;
-      continue;
-    }
-    if (/\s/.test(char)) return null;
-    word += char; inWord = true;
+    if (token[0] === ' ' || token[0] === '\t') { finishWord(); continue; }
+    if (token === '>') return { redirected: true };
+    if (!['\r', '\n', ';', '|', '||', '&&'].includes(token)) return null;
+    finishWord();
+    if (token === '|') hasPipe = true;
+    if (args.length) finishCommand();
+    else if (token === '\r' || token === '\n') continue;
+    else return null;
+    separator = token;
   }
-  if (quote) return null;
   finishWord();
   if (args.length) finishCommand();
   else if (['&&', '||', '|'].includes(separator)) return null;
@@ -144,11 +128,8 @@ function shellClassification(mutability, analysisReason) {
 }
 
 function combineClassifications(classifications) {
-  const kinds = classifications.map(result => result.mutability);
-  const mutability = kinds.includes('write') ? 'write'
-    : kinds.every(kind => kind === 'read') ? 'read' : 'unknown';
-  const decisive = classifications.find(result => result.mutability === mutability);
-  return shellClassification(mutability, decisive?.analysisReason);
+  return classifications.find(result => result.mutability === 'write')
+    || classifications.find(result => result.mutability === 'unknown') || classifications[0];
 }
 
 function classifyStaticCommand({ args: [program, ...args], nativeQuotes }) {
@@ -156,13 +137,12 @@ function classifyStaticCommand({ args: [program, ...args], nativeQuotes }) {
   if (WRITE_SHELL_COMMANDS.has(name)) return shellClassification('write');
   const cmdlet = READ_POWERSHELL_COMMANDS.has(name);
   if (nativeQuotes && !cmdlet) return shellClassification('unknown', 'native_quotes_unproven');
-  const classifications = [classifyCommandArguments(name, [...args])];
-  // Legacy PowerShell drops empty native argv entries. A read must remain a
-  // read in both interpretations; cmdlets receive their arguments directly.
-  if (!cmdlet && args.includes('')) classifications.push(classifyCommandArguments(name, args.filter(arg => arg !== '')));
-  const result = combineClassifications(classifications);
-  if (classifications.some(entry => entry.mutability !== result.mutability)) result.analysisReason = 'native_empty_arguments';
-  return result;
+  // Legacy PowerShell drops empty native argv entries. Check both interpretations.
+  const result = classifyCommandArguments(name, args);
+  if (cmdlet || !args.includes('')) return result;
+  const alternate = classifyCommandArguments(name, args.filter(Boolean));
+  if (alternate.mutability === result.mutability) return result;
+  return shellClassification(combineClassifications([result, alternate]).mutability, 'native_empty_arguments');
 }
 
 // A one-shot dependency approval may only bind one statically parsed direct invocation.
@@ -196,7 +176,7 @@ function isDirectDependencyCommand(command) {
 }
 
 function analyzeShell(command) {
-  const text = String(command || '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const text = String(command || '');
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
@@ -212,19 +192,19 @@ function analyzeShell(command) {
     && !/[&|<>^%!\r\n()$`]/.test([...producer.args.slice(1), ...consumer.args].join(' '))
     && !consumer.nativeQuotes && /^(?:node|node\.exe)$/i.test(consumer.args[0] || '')
     && /^[^-].*\.(?:cjs|mjs|js)$/i.test(consumer.args[1] || '');
-  const commands = analysis.commands.map((command, index) => ({
-    ...classifyStaticCommand(command), text: command.args.join(' '),
-    // Static PowerShell content cmdlets receive their literal arguments as data.
-    // Dynamic syntax is rejected by staticShellCommands before this point.
-    literalContent: literalStdin && index === 0 || analysis.commands.length === 1 && !analysis.hasPipe && ['set-content', 'add-content'].includes(String(command.args[0] || '').toLowerCase())
-  }));
-  // Proven reads treat their arguments as data. Keep the existing intent checks
-  // for writes and unproven programs, independently for each command in a chain.
-  return {
-    ...combineClassifications(commands),
-    hashIntent: commands.some(command => command.mutability !== 'read' && !command.literalContent && HASH_COMMAND.test(command.text)),
-    dependencyIntent: commands.some(command => command.mutability !== 'read' && !command.literalContent && DEPENDENCY_COMMAND.test(command.text))
-  };
+  let hashIntent = false, dependencyIntent = false;
+  const results = analysis.commands.map((command, index) => {
+    const result = classifyStaticCommand(command);
+    // Reads and static content cmdlets receive literal arguments as data.
+    if (result.mutability !== 'read' && !(literalStdin && index === 0)
+        && !(analysis.commands.length === 1 && !analysis.hasPipe && /^(?:set|add)-content$/i.test(command.args[0]))) {
+      const text = command.args.join(' ');
+      hashIntent ||= HASH_COMMAND.test(text);
+      dependencyIntent ||= DEPENDENCY_COMMAND.test(text);
+    }
+    return result;
+  });
+  return { ...combineClassifications(results), hashIntent, dependencyIntent };
 }
 
 // Required values consume the following argument, even when it is --. Optional
@@ -287,12 +267,14 @@ function classifyGitQueryArguments(args) {
 function classifyCommandArguments(name, args) {
   if (name === 'git') {
     // Only these global options preserve the supported command interpretation.
-    while (args.length) {
-      if (['--no-pager', '--literal-pathspecs', '--no-optional-locks'].includes(args[0])) args.shift();
-      else if (args[0] === '-C' && args.length > 1) args.splice(0, 2);
+    let i = 0;
+    while (i < args.length) {
+      if (['--no-pager', '--literal-pathspecs', '--no-optional-locks'].includes(args[i])) i++;
+      else if (args[i] === '-C' && i + 1 < args.length) i += 2;
       else break;
     }
-    const subcommand = args.shift();
+    const subcommand = args[i];
+    args = args.slice(i + 1);
     if (['add', 'commit', 'push', 'merge', 'rebase', 'checkout', 'switch', 'reset', 'restore', 'clean', 'tag'].includes(subcommand)) return shellClassification('write');
     if (subcommand === 'branch') {
       const mutability = classifyGitBranchArguments(args);

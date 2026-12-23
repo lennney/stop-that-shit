@@ -1,6 +1,6 @@
 # Install Stop That Shit as an Agent
 
-This guide targets **STS 0.3.0**. Check [GitHub Releases](https://github.com/lennney/stop-that-shit/releases)
+This guide targets **STS 0.3.1**. Check [GitHub Releases](https://github.com/lennney/stop-that-shit/releases)
 before using its tag or assets. If unavailable, use the instructions shipped
 with the selected published version for normal installs. For an explicit
 candidate test, use the reviewed local revision in an isolated profile.
@@ -31,7 +31,7 @@ The Codex and Claude Code plugins include both Skills. For guidance or STSS
 without Hooks, follow the [Skill-only instructions](#skill-only-fallback).
 
 Check each host's plugin and Skill lists first. From a full checkout or
-extracted [`stop-that-shit-0.3.0.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip),
+extracted [`stop-that-shit-0.3.1.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-0.3.1.zip),
 `npm run sts -- doctor --host all` can locate commands and common install
 paths. Add `--workspace <project-directory>` to look for project Skills.
 It may print private paths. `guard.activation: not_checked` is expected.
@@ -78,7 +78,7 @@ the smoke test, and any remaining restart or trust steps.
    For a published tag, run these commands one at a time.
 
    ```powershell
-   codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
+   codex plugin marketplace add lennney/stop-that-shit --ref 0.3.1
    codex plugin add stop-that-shit@stop-that-shit
    ```
 
@@ -165,7 +165,7 @@ claim that the optional `subagent` child processes inherit the root contract.
 ## Oh My Pi
 
 Use OMP `18.4.4` for the checked baseline. Start OMP with the Extension and
-Skills paths from the STS `0.3.0` checkout or extracted release package.
+Skills paths from the STS `0.3.1` checkout or extracted release package.
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
@@ -184,7 +184,7 @@ Use the [standalone Guard instructions](INSTALL.md#deepseek-harness).
 Verify DSH `0.3.0-rc.1` on Windows x64 or Linux x86_64, the `web` profile
 with the Standard preset, Node.js `^24.22.3 || >=26.13.1` and pnpm in the
 same terminal. Keep version checks enabled. Install only the matching
-`stop-that-shit-dsh-0.3.0.tgz`, either from the release when available or
+`stop-that-shit-dsh-0.3.1.tgz`, either from the release when available or
 from `dist/` after a [source build](INSTALL.md#deepseek-harness-source-build).
 Restart DSH and [verify Guard](INSTALL.md#deepseek-harness-checks) in a fresh
 session. The archive contains neither the Skills nor the `sts` CLI.
@@ -240,7 +240,7 @@ For task guidance in Claude Code, follow the [Skill-only steps](INSTALL.md#optio
 For Codex, give its Skill Installer this instruction.
 
 ```text
-$skill-installer Install stop-that-shit from https://github.com/lennney/stop-that-shit/tree/0.3.0/skills/stop-that-shit
+$skill-installer Install stop-that-shit from https://github.com/lennney/stop-that-shit/tree/0.3.1/skills/stop-that-shit
 ```
 
 To add either Skill with the Skills CLI, run `npx skills add` from the full

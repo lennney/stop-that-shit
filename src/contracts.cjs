@@ -1,5 +1,6 @@
 'use strict';
 
+const { posix } = require('node:path');
 const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
 const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
 const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
@@ -68,31 +69,16 @@ function parseDirective(prompt) {
   for (const rawToken of tokens) {
     if (parsed.error) break;
     const token = rawToken.toLowerCase();
-    if (MODES.has(token)) {
-      setField('mode', token, rawToken);
+    if (MODES.has(token) || LEVELS.has(token)) {
+      setField(MODES.has(token) ? 'mode' : 'level', token, rawToken);
       continue;
     }
-    if (LEVELS.has(token)) {
-      setField('level', token, rawToken);
-      continue;
-    }
-    const agents = /^agents=(.*)$/i.exec(rawToken);
+    const agents = /^agents(?:=(.*))?$/i.exec(rawToken);
     if (agents) {
       const value = parseAgentLimit(agents[1]);
-      if (value === null) {
-        parsed.error = invalidAgentLimit(rawToken);
-        break;
-      }
-      setField('agentBudget', value, rawToken);
+      if (value === null) parsed.error = invalidAgentLimit(rawToken);
+      else setField('agentBudget', value, rawToken);
       continue;
-    }
-    if (/^agents$/i.test(rawToken)) {
-      parsed.error = {
-        code: 'INVALID_AGENT_LIMIT',
-        token: rawToken,
-        message: `${rawToken} must be a non-negative safe integer.`
-      };
-      break;
     }
     if (/^(?:total-agents|concurrent-agents)(?:=|$)/i.test(rawToken)) {
       parsed.error = {
@@ -102,19 +88,14 @@ function parseDirective(prompt) {
       };
       break;
     }
-    const hash = /^hash=(deny|ask|allow)$/.exec(token);
-    if (hash && HASH_POLICIES.has(hash[1])) {
-      setField('hashPolicy', hash[1], rawToken);
+    const policy = /^(hash|deps)=(deny|ask|allow)$/.exec(token);
+    if (policy) {
+      setField(policy[1] === 'hash' ? 'hashPolicy' : 'dependencyPolicy', policy[2], rawToken);
       continue;
     }
     const files = /^files=(.*)$/i.exec(rawToken);
     if (files) {
       setField('allowedPaths', files[1].split('|').map((value) => value.replace(/\\/g, '/')).filter(Boolean), rawToken);
-      continue;
-    }
-    const dependencies = /^deps=(deny|ask|allow)$/.exec(token);
-    if (dependencies && SCOPE_POLICIES.has(dependencies[1])) {
-      setField('dependencyPolicy', dependencies[1], rawToken);
       continue;
     }
     parsed.error = {
@@ -144,6 +125,7 @@ function invalidAgentLimit(token) {
 }
 
 function correctionProse(prompt) {
+  if (!/[\r\n>`~"'“‘「『]|^(?: {4}|\t)/.test(prompt)) return prompt.trim();
   let fence = null;
   // Keep a separator: removing an example must not join words into a new
   // instruction, or expose a quoted "fix" as the start of the user's prompt.
@@ -167,9 +149,7 @@ function correctionProse(prompt) {
     .trim();
 }
 
-function naturalCorrection(prompt, previous) {
-  const text = correctionProse(prompt);
-
+function naturalCorrection(text, previous) {
   // A mail reply constraint is local to the reply. Keep independent user
   // restrictions, including a standalone stop line next to the preamble.
   const taskText = text.replace(
@@ -204,11 +184,10 @@ function naturalCorrection(prompt, previous) {
   return null;
 }
 
-function unarmedDirectiveWarning(prompt) {
+function unarmedDirectiveWarning(prompt, prose) {
   // Report an unquoted standalone directive without treating it as authority.
   // Host-generated prefixes and user introductions cannot be distinguished
   // from this text alone, so neither is removed to make a directive eligible.
-  const prose = correctionProse(prompt);
   const mention = /^ {0,3}(?:\$stop-that-shit(?=$|[\s,:])|\[(?:@Stop That Shit|\$stop-that-shit(?::stop-that-shit)?)\]\([^)\r\n]*\))/im;
   if (!mention.test(prose) && !/\$stop-that-shit(?:\s|:)[^\r\n]*\bdeps=(?:allow|ask|deny)\b/i.test(prompt)) return null;
   return {
@@ -261,37 +240,59 @@ function narrowerScalar(parent, child, authority) {
   const childRank = authority.get(child);
   if (parentRank === undefined) return child;
   if (childRank === undefined) return parent;
-  if (childRank === parentRank) return parent;
-  return childRank <= parentRank ? child : parent;
+  return childRank < parentRank ? child : parent;
+}
+
+function isSimplePath(value) {
+  return typeof value === 'string' && value.length > 0 && !/\\|\/\/|\/$|(?:^|\/)\.{1,2}(?:\/|$)/.test(value);
+}
+
+function normalizeBoundaryPattern(value) {
+  if (isSimplePath(value)) return value;
+  return posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+// Index one policy per comparison. A file named "src" cannot authorize "src/**".
+function pathMatcher(rules) {
+  const files = new Set(), trees = new Set();
+  for (const rule of rules) {
+    if (rule === '**') return () => true;
+    if (rule.endsWith('/**')) trees.add(rule.slice(0, -3));
+    else files.add(rule);
+  }
+  return (path, pattern = false) => {
+    if (pattern && (!path || path === '**')) return false;
+    if (pattern && path.endsWith('/**') && path !== '/**') path = path.slice(0, -3);
+    else if (files.has(path)) return true;
+    if (!trees.size) return false;
+    for (;;) {
+      if (trees.has(path)) return true;
+      const slash = path.lastIndexOf('/');
+      if (slash < 0) return false;
+      path = path.slice(0, slash);
+    }
+  };
+}
+
+function boundaryContains(container, candidate) {
+  return pathMatcher([normalizeBoundaryPattern(container)])(normalizeBoundaryPattern(candidate), true);
 }
 
 function narrowerPaths(parent, child) {
   if (parent === null) return child;
   if (child === null) return parent;
-  return [...new Set([...child.filter(candidate => parent.some(container => boundaryContains(container, candidate))),
-    ...parent.filter(candidate => child.some(container => boundaryContains(container, candidate)))])];
-}
-
-function normalizeBoundaryPattern(value) {
-  return require('node:path').posix.normalize(String(value || '').replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
-}
-
-function boundaryContains(container, candidate) {
-  container = normalizeBoundaryPattern(container);
-  candidate = normalizeBoundaryPattern(candidate);
-  if (container === '**') return true;
-  if (!container || !candidate || candidate === '**') return false;
-  const containerPrefix = container.endsWith('/**') ? container.slice(0, -3) : null;
-  const candidatePrefix = candidate.endsWith('/**') ? candidate.slice(0, -3) : null;
-  if (containerPrefix === null) return candidatePrefix === null && container === candidate;
-  if (!candidatePrefix) return candidate === containerPrefix || candidate.startsWith(`${containerPrefix}/`);
-  return candidatePrefix === containerPrefix || candidatePrefix.startsWith(`${containerPrefix}/`);
+  const parents = parent.map(normalizeBoundaryPattern), children = child.map(normalizeBoundaryPattern);
+  const inParent = pathMatcher(parents), inChild = pathMatcher(children);
+  // Keep original spellings and child-first order, even for equivalent paths.
+  return [...new Set([...child.filter((_, i) => inParent(children[i], true)),
+    ...parent.filter((_, i) => inChild(parents[i], true))])];
 }
 
 function widensFileBoundary(previous, next) {
   if (previous === null) return false;
   if (!Array.isArray(next)) return true;
-  return next.some(pattern => !previous.some(container => boundaryContains(container, pattern)));
+  const inside = pathMatcher(previous.map(normalizeBoundaryPattern));
+  return next.some(pattern => !inside(normalizeBoundaryPattern(pattern), true));
 }
 
 function narrowContract(parentContract, childContract) {
@@ -328,68 +329,32 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
   const previous = normalizeContract(previousContract);
   const text = String(prompt || '');
   const directive = parseDirective(text);
-  const correction = naturalCorrection(text, previous);
-  const next = directive?.newTask ? defaultContract() : { ...previous };
+  const prose = correctionProse(text);
+  const correction = naturalCorrection(prose, previous);
+  if (directive?.error) {
+    return {
+      contract: previous, changed: false, directive: true,
+      correction: Boolean(correction), warning: null, error: directive.error
+    };
+  }
+
+  const next = directive?.newTask ? defaultContract() : previous;
   let changed = Boolean(directive?.newTask);
-
-  if (directive) {
-    if (directive.error) {
-      return {
-        contract: previous,
-        changed: false,
-        directive: true,
-        correction: Boolean(correction),
-        warning: null,
-        error: directive.error
-      };
+  const update = directive || correction;
+  if (update) {
+    for (const field of ['mode', 'level', 'agentBudget', 'hashPolicy', 'allowedPaths', 'dependencyPolicy']) {
+      if (Object.hasOwn(update, field) && update[field] !== next[field]) {
+        next[field] = update[field];
+        changed = true;
+      }
     }
-    if (directive.mode && directive.mode !== next.mode) {
-      next.mode = directive.mode;
-      changed = true;
-    }
-    if (directive.level && directive.level !== next.level) {
-      next.level = directive.level;
-      changed = true;
-    }
-    if (Number.isInteger(directive.agentBudget) && directive.agentBudget !== next.agentBudget) {
-      next.agentBudget = directive.agentBudget;
-      changed = true;
-    }
-    if (directive.hashPolicy && directive.hashPolicy !== next.hashPolicy) {
-      next.hashPolicy = directive.hashPolicy;
-      changed = true;
-    }
-    if (Array.isArray(directive.allowedPaths)) {
-      next.allowedPaths = directive.allowedPaths;
-      changed = true;
-    }
-    if (directive.dependencyPolicy && directive.dependencyPolicy !== next.dependencyPolicy) {
-      next.dependencyPolicy = directive.dependencyPolicy;
-      changed = true;
-    }
-    if (directive.mode && !directive.level && next.level === 'watch') {
+    if (update.mode && !update.level && next.level === 'watch') {
       next.level = 'guard';
       changed = true;
     }
-    if (directive.level === 'off') {
-      next.level = 'off';
-    }
-    next.source = 'directive';
-  } else if (correction) {
-    if (correction.mode !== next.mode) {
-      next.mode = correction.mode;
-      changed = true;
-    }
-    if (next.level === 'watch') {
-      next.level = 'guard';
-      changed = true;
-    }
-    next.source = correction.source;
+    next.source = directive ? 'directive' : correction.source;
   }
-
-  if (next.mode === 'unconfirmed' && next.level !== 'off') {
-    next.level = 'watch';
-  }
+  if (next.mode === 'unconfirmed' && next.level !== 'off') next.level = 'watch';
 
   return {
     contract: next,
@@ -397,7 +362,7 @@ function parseContractPrompt(prompt, previousContract = defaultContract()) {
     ...(directive?.newTask ? { newTask: true } : {}),
     directive: Boolean(directive),
     correction: Boolean(correction),
-    warning: directive ? directive.warning : unarmedDirectiveWarning(text),
+    warning: directive ? directive.warning : unarmedDirectiveWarning(text, prose),
     error: null
   };
 }
@@ -412,6 +377,8 @@ module.exports = {
   controlState,
   isTaskId,
   boundaryContains,
+  pathMatcher,
+  isSimplePath,
   widensFileBoundary,
   narrowContract,
   intersectPolicy,

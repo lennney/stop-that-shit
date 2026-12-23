@@ -127,21 +127,21 @@ await writeFile("report.csv.sha256", createHash("sha256").update(csv).digest("he
 
 <p>
 <!-- sts:stable-summary:start -->
-  <strong>STS 0.3.0</strong><br>
+  <strong>STS 0.3.1</strong><br>
   Codex · Claude Code · OpenCode · Hermes Agent CLI · Pi · Oh My Pi · DeepSeek Harness (Web Standard)
 <!-- sts:stable-summary:end -->
 </p>
 
 用 Claude Code、Codex 还是别的 Agent？展开你用的那个。只想让它学规矩，可以[只装 Skill](INSTALL.md#optional-skill-only)。要在动手前拦一下，就装 Guard。
 
-下面按 STS `0.3.0` 写。如果[最新正式版](https://github.com/lennney/stop-that-shit/releases/latest)还没到这个版本，请用已发布版本随包的安装说明。
+下面按 STS `0.3.1` 写。如果[最新正式版](https://github.com/lennney/stop-that-shit/releases/latest)还没到这个版本，请用已发布版本随包的安装说明。
 
 STS 核心需要 Node.js 18+。Pi 0.84.4 需要 Node.js 22.19+，DeepSeek Harness 的要求见下方。详见[完整安装说明](INSTALL.md)。
 
 <details>
 <summary>Claude Code</summary>
 
-下载并解压 [stop-that-shit-0.3.0.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)。进入包含 `.claude-plugin` 的目录，执行下面三条命令。
+下载并解压 [stop-that-shit-0.3.1.zip](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-0.3.1.zip)。进入包含 `.claude-plugin` 的目录，执行下面三条命令。
 
 ```bash
 claude plugin validate .
@@ -161,7 +161,7 @@ claude plugin install stop-that-shit@stop-that-shit
 <summary>Codex</summary>
 
 ```bash
-codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.1
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -172,7 +172,7 @@ codex plugin add stop-that-shit@stop-that-shit
 <details>
 <summary>OpenCode V1 / V2</summary>
 
-V1 从 1.18.18 起可以全局安装仓库默认分支。要固定在 STS `0.3.0`，请用[本地包](INSTALL.md#opencode-install-from-github)。
+V1 从 1.18.18 起可以全局安装仓库默认分支。要固定在 STS `0.3.1`，请用[本地包](INSTALL.md#opencode-install-from-github)。
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
@@ -214,7 +214,7 @@ hermes gateway restart
 在 `@earendil-works/pi-coding-agent` `0.84.4` 验过。下面这条命令会安装扩展和两个 Skill。
 
 ```bash
-pi install git:github.com/lennney/stop-that-shit@0.3.0
+pi install git:github.com/lennney/stop-that-shit@0.3.1
 ```
 
 重启 Pi 或在终端界面执行 `/reload`，然后试试这条指令。
@@ -230,7 +230,7 @@ pi install git:github.com/lennney/stop-that-shit@0.3.0
 <details>
 <summary>Oh My Pi</summary>
 
-已在 `@oh-my-pi/pi-coding-agent` `18.4.4` 验过。把下面两处路径换成你解压 STS `0.3.0` 的位置。`--skills` 会一起加载两个 Skill。
+已在 `@oh-my-pi/pi-coding-agent` `18.4.4` 验过。把下面两处路径换成你解压 STS `0.3.1` 的位置。`--skills` 会一起加载两个 Skill。
 
 ```bash
 omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute/path/to/stop-that-shit/skills --sts-contract "review agents=0 -- inspect"
@@ -248,10 +248,10 @@ omp -e /absolute/path/to/stop-that-shit/omp/stop-that-shit.ts --skills /absolute
 
 DSH 独立包只装 Guard，不含两个 Skill 和 STS 命令行工具。支持 Windows x64 和 Linux x86_64，使用 DSH `0.3.0-rc.1` 的 `web` 配置和 Standard 预设。
 
-在同一终端检查 `node --version`、`dsh --version` 和 `pnpm --version`。Node.js 版本需满足 `^24.22.3 || >=26.13.1`。下载 [stop-that-shit-dsh-0.3.0.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz)，在下载目录执行以下命令。
+在同一终端检查 `node --version`、`dsh --version` 和 `pnpm --version`。Node.js 版本需满足 `^24.22.3 || >=26.13.1`。下载 [stop-that-shit-dsh-0.3.1.tgz](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-dsh-0.3.1.tgz)，在下载目录执行以下命令。
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.1.tgz
 ```
 
 重启 DSH，打开新的 Web 主会话。验证和卸载见 [DSH 安装说明](INSTALL.md#deepseek-harness)。

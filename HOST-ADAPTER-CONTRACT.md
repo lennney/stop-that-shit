@@ -245,6 +245,11 @@ SessionEnd            -> session.end
 UserPromptExpansion  -> prompt.submit (Stop That Shit Skill only; optional on hosts that expose it)
 ```
 
+Claude matches all tools before execution. Result, failure and denial hooks
+only run for delegation tools and `SendMessage`, the calls that can have an
+outstanding reservation. Keep the matchers aligned with the adapter when
+adding a delegation alias.
+
 Direct slash normalization preserves code indentation and newline boundaries.
 It does not turn a quoted or indented slash example into a contract command.
 

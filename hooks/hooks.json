@@ -26,7 +26,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": "^(Agent|Workflow|SendMessage|spawn_agent|collaborationspawn_agent)$",
         "hooks": [
           {
             "type": "command",
@@ -75,7 +75,7 @@
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "*",
+        "matcher": "^(Agent|Workflow|SendMessage|spawn_agent|collaborationspawn_agent)$",
         "hooks": [
           {
             "type": "command",
@@ -87,7 +87,7 @@
     ],
     "PermissionDenied": [
       {
-        "matcher": "*",
+        "matcher": "^(Agent|Workflow|SendMessage|spawn_agent|collaborationspawn_agent)$",
         "hooks": [
           {
             "type": "command",

@@ -18,9 +18,26 @@ test('Codex marketplace selects a synchronized self-contained bundle', () => {
   assert.deepEqual(Object.keys(hooks.hooks).sort(), ['PostToolUse', 'PreToolUse', 'SessionEnd', 'UserPromptSubmit']);
   const dataDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sts-bundle-'));
   try {
-    const input = JSON.stringify({hook_event_name: 'UserPromptSubmit', session_id: 'bundle-test', prompt: 'hello'});
-    const result = spawnSync(process.execPath, ['hooks/stop-that-shit.cjs'], {cwd: bundle, input, encoding: 'utf8', env: {...process.env, PLUGIN_DATA: dataDir}});
-    assert.equal(result.status, 0, result.stderr);
+    // Run the installed files outside the checkout, without a build or install step.
+    const installed = path.join(dataDir, 'installed plugin');
+    fs.cpSync(bundle, installed, { recursive: true });
+    function send(event) {
+      const input = JSON.stringify({ session_id: 'bundle-test', cwd: dataDir, ...event });
+      const result = spawnSync(process.execPath, [path.join(installed, 'hooks/stop-that-shit.cjs')], {
+        cwd: dataDir, input, encoding: 'utf8', windowsHide: true,
+        env: { ...process.env, NODE_PATH: '', PLUGIN_ROOT: installed, PLUGIN_DATA: dataDir, STS_RUNTIME_DATA: dataDir, STS_HOOK_TIMING: '0' }
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, '');
+      return result.stdout && JSON.parse(result.stdout).hookSpecificOutput;
+    }
+    const prompt = send({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit review' });
+    assert.match(prompt.additionalContext, /mode=review/);
+    const tool = { hook_event_name: 'PreToolUse', tool_input: { file_path: 'a.txt' } };
+    assert.equal(send({ ...tool, tool_name: 'Read', tool_use_id: 'read' }), '');
+    const denied = send({ ...tool, tool_name: 'Write', tool_use_id: 'write' });
+    assert.equal(denied.permissionDecision, 'deny');
+    assert.match(denied.permissionDecisionReason, /MODE_FORBIDS_MUTATION/);
   } finally { fs.rmSync(dataDir, {recursive: true, force: true}); }
 });
 

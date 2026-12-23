@@ -42,6 +42,69 @@ test('Claude hooks register the current lifecycle and permission surface', () =>
   }
 });
 
+test('Claude Windows bundle and source share state, denial reasons and history', t => {
+  const { handleClaudeHook: bundled } = require('../hooks/claude-runtime/runtime.cjs');
+  const { handleClaudeHook: source } = require('../src/adapters/claude-hooks.cjs');
+  const dataDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sts-claude-upgrade-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const session = { session_id: 'upgrade', cwd: dataDir };
+  const prompt = (handle, text) => handle({ ...session, hook_event_name: 'UserPromptSubmit',
+    prompt_id: 'prompt-' + text.replaceAll(' ', '-'),
+    prompt: '/stop-that-shit:stop-that-shit ' + text }, { dataDir }).hookSpecificOutput.additionalContext;
+  const tool = (handle, name) => handle({ ...session, hook_event_name: 'PreToolUse',
+    tool_name: name, tool_use_id: name, tool_input: { file_path: 'a.txt' } }, { dataDir });
+  prompt(source, 'review');
+  assert.equal(tool(bundled, 'Read'), null);
+  const denied = tool(bundled, 'Write').hookSpecificOutput;
+  assert.equal(denied.permissionDecision, 'deny');
+  assert.match(denied.permissionDecisionReason, /MODE_FORBIDS_MUTATION/);
+  const [event] = /evt_[a-f0-9-]{36}/.exec(denied.permissionDecisionReason);
+  assert.ok(prompt(source, 'explain latest').includes(event));
+  prompt(bundled, 'change');
+  assert.equal(tool(source, 'Write'), null);
+});
+
+test('Windows switches to source before processing input if a Claude update is incomplete',
+  { skip: process.platform !== 'win32' }, t => {
+    const { spawnSync } = require('node:child_process');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sts-claude-load-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const entry = 'hooks/stop-that-shit-claude.cjs';
+    const runtime = 'hooks/claude-runtime/runtime.cjs';
+    fs.mkdirSync(path.dirname(path.join(dir, runtime)), { recursive: true });
+    for (const file of [entry, runtime, 'package.json']) {
+      fs.copyFileSync(path.join(root, file), path.join(dir, file));
+    }
+    function send(fields) {
+      const input = JSON.stringify({ session_id: 'update', cwd: dir, ...fields });
+      const r = spawnSync(process.execPath, [entry], { cwd: dir, encoding: 'utf8', input,
+        env: { ...process.env, PLUGIN_DATA: dir, STS_RUNTIME_DATA: dir }, timeout: 5000, windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr, '');
+      return JSON.parse(r.stdout).hookSpecificOutput;
+    }
+    // No source tree yet. The initial prompt must use the generated runtime.
+    assert.match(send({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit review' }).additionalContext, /mode=review/);
+    fs.cpSync(path.join(root, 'src'), path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, runtime), 'const incomplete =');
+    assert.equal(send({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w',
+      tool_input: { file_path: 'a.txt', content: 'x' } }).permissionDecision, 'deny');
+  });
+
+test('Claude skips result processes only for tools the adapter ignores', () => {
+  const { toControlEvent } = require('../src/adapters/claude-hooks.cjs');
+  const { hooks } = readJson('hooks', 'hooks.json');
+  assert.equal(hooks.PreToolUse[0].matcher, '*');
+  for (const event of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
+    const matcher = new RegExp(hooks[event][0].matcher);
+    for (const tool of ['Agent', 'Workflow', 'SendMessage', 'spawn_agent', 'collaborationspawn_agent',
+      'Bash', 'Read', 'Edit', 'Write', 'TaskOutput', 'ListAgents', 'mcp__Agent', 'unknown']) {
+      const action = toControlEvent({ hook_event_name: event, tool_name: tool, tool_use_id: 'call', session_id: 's' });
+      assert.equal(matcher.test(tool), Boolean(action), event + ' ' + tool);
+    }
+  }
+});
+
 test('local Claude marketplace points at the plugin root and leaves version to plugin.json', () => {
   const marketplace = readJson('.claude-plugin', 'marketplace.json');
   assert.equal(marketplace.name, 'stop-that-shit');

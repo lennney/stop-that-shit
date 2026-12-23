@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1 — Reduce hook startup work / 减少 Hook 启动开销
+
+- Ship prebuilt Codex and Windows Claude Code hooks through the existing
+  marketplaces. Keep the same plugin IDs, data directories and install commands.
+  Claude Code skips result callbacks that cannot affect delegation tracking.
+  Every tool still goes through the pre-use check.
+- Recognize directives in Codex plugin and Skill links (#172). Set
+  `STS_HOOK_TIMING=1` to diagnose slow Codex hooks (#177).
+- In read-only modes, `guard` leaves tools with unknown side effects to the
+  model and host when no explicit limit applies. Known writes still stop.
+  Use `lock` to stop unclassified calls (#178).
+
+- Codex 和 Windows 上的 Claude Code 随插件提供预打包的 Hook。安装命令、
+  插件标识和数据目录保持不变。Claude Code 仅跳过与委派跟踪无关的结果回调，
+  所有工具仍在执行前检查。
+- 支持从 Codex 插件和 Skill 链接识别指令（#172）。排查启动耗时可设置
+  `STS_HOOK_TIMING=1`（#177）。
+- 只读模式下，如果工具的副作用无法确定且没有触及其他明确限制，`guard`
+  交由模型和宿主判断。已知写入仍会拦截。要一并拦截无法分类的操作，
+  请使用 `lock`（#178）。
+
 ## 0.3.0 — Switch tasks and inspect Guard history / 切换任务与查看 Guard 记录
 
 - Start a separate task with `new <mode>`. A successful switch uses the new

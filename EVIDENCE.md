@@ -1,5 +1,25 @@
 # Evidence
 
+## Hook startup and compatibility
+
+Version: 0.3.1 Hook startup and compatibility
+Release target: https://github.com/lennney/stop-that-shit/releases/tag/0.3.1
+
+The defensible 0.3.1 claim is: Claude Code can skip result hooks for ordinary
+reads while keeping the pre-use check. Codex loads fewer files per invocation.
+Neither change needs a separate launcher or a host patch.
+
+We compared the optimization with commit `9abdc96` before the version bump.
+Across 201 synthetic Codex and Claude Code events, responses and stored state
+matched after normalizing timestamps and generated IDs. Claude hook starts
+fell from 101 to 67. Codex hook starts stayed at 70.
+
+On Windows, six runs per build used local model responses, three reads and
+three denied writes per run. Median CLI time fell from 8.29 to 7.36 seconds
+on Claude Code 2.1.337. Codex 0.179.0 improved in only three runs and its
+90th percentile step time increased. These checks do not establish a general
+Codex speedup or predict time spent waiting for a remote model.
+
 ## Task switching and Guard history
 
 Version: 0.3.0 Task switching and Guard history

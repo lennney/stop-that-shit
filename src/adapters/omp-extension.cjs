@@ -134,7 +134,7 @@ function registerOmpExtension(pi, options) {
     }
   });
   pi.on('tool_result', (event, ctx) => {
-    handleOmpToolAfter(event, context(ctx), options);
+    if (event.toolName === 'task') handleOmpToolAfter(event, context(ctx), options);
     const text = watch.get(event.toolCallId);
     watch.delete(event.toolCallId);
     if (text) return { content: [...event.content, { type: 'text', text }] };

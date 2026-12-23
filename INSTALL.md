@@ -1,6 +1,6 @@
 # Install Stop That Shit
 
-These instructions target **STS 0.3.0**. Check [GitHub Releases](https://github.com/lennney/stop-that-shit/releases)
+These instructions target **STS 0.3.1**. Check [GitHub Releases](https://github.com/lennney/stop-that-shit/releases)
 before using a tag or download link. Until that version is available, use a
 reviewed local build in an isolated profile for testing. For a regular install,
 follow the guide included with the published version you choose.
@@ -8,8 +8,8 @@ follow the guide included with the published version you choose.
 The Guard checks covered tool calls against your task. The `stop-that-shit`
 Skill guides the agent through the task, and `stss` helps with writing.
 For local steps, start in the checkout or extract
-[`stop-that-shit-0.3.0.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-0.3.0.zip)
-and open the top-level `stop-that-shit-0.3.0/` folder containing this guide
+[`stop-that-shit-0.3.1.zip`](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-0.3.1.zip)
+and open the top-level `stop-that-shit-0.3.1/` folder containing this guide
 and `package.json`. Keep any directory your host loads in place. DeepSeek
 Harness uses its own archive.
 
@@ -70,7 +70,7 @@ The Guard requires Node.js 18 or newer. Use the [local marketplace](#local-guard
 for a checkout. Once the tag is available, pin it in the Codex marketplace.
 
 ```powershell
-codex plugin marketplace add lennney/stop-that-shit --ref 0.3.0
+codex plugin marketplace add lennney/stop-that-shit --ref 0.3.1
 codex plugin add stop-that-shit@stop-that-shit
 ```
 
@@ -431,18 +431,18 @@ sessions unless you pass `--run`.
 
 OpenCode V1 (1.18.18 or newer in the 1.x series) can install the repository's
 default branch globally. This command follows the branch and does not pin STS
-to 0.3.0. For OpenCode 2.x use the [V2 instructions](#opencode-v2).
+to 0.3.1. For OpenCode 2.x use the [V2 instructions](#opencode-v2).
 
 ```bash
 opencode plugin github:lennney/stop-that-shit -g
 ```
 
 For a fixed local version, run `npm pack --ignore-scripts` from the full STS
-0.3.0 directory. Install the resulting npm archive **instead** of the GitHub
+0.3.1 directory. Install the resulting npm archive **instead** of the GitHub
 source. Substitute the absolute path and keep the archive available.
 
 ```bash
-opencode plugin file:/absolute/path/to/stop-that-shit-0.3.0.tgz -g
+opencode plugin file:/absolute/path/to/stop-that-shit-0.3.1.tgz -g
 ```
 
 The `-g` flag adds the source to the global `plugin` list. Check the active
@@ -505,7 +505,7 @@ directory** to `plugins` in your project's `opencode.json` or the
 On Windows, use a path such as `C:/projects/stop-that-shit`. OpenCode 2.0.18
 ignores explicitly configured single-file paths; point at the directory that
 contains `package.json`. A packed local artifact can instead be installed with
-`npm install --ignore-scripts /path/to/stop-that-shit-0.3.0.tgz` in a separate
+`npm install --ignore-scripts /path/to/stop-that-shit-0.3.1.tgz` in a separate
 installation directory. Configure its `node_modules/stop-that-shit` directory.
 
 The V2 CLI command `opencode plugin add github:lennney/stop-that-shit`
@@ -615,7 +615,7 @@ Add `-l` for a project-scoped installation. Once the tag is available, you
 can install the Extension and both Skills from the pinned Git ref.
 
 ```bash
-pi install git:github.com/lennney/stop-that-shit@0.3.0
+pi install git:github.com/lennney/stop-that-shit@0.3.1
 ```
 
 Start a new Pi process, or run `/reload` in the TUI after changing package
@@ -634,7 +634,7 @@ separate child Pi processes inherit the contract. Remove the same source with
 
 ## DeepSeek Harness
 
-STS 0.3.0 supports [DeepSeek Harness `0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)
+STS 0.3.1 supports [DeepSeek Harness `0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)
 with the **Standard** preset in the `web` profile on Windows x64 and Linux
 x86_64. The same standalone Guard archive works on both platforms. It omits
 the Skills and the `sts` CLI.
@@ -649,27 +649,27 @@ dsh --version
 pnpm --version
 ```
 
-Once STS 0.3.0 is available, download
-[`stop-that-shit-dsh-0.3.0.tgz`](https://github.com/lennney/stop-that-shit/releases/download/0.3.0/stop-that-shit-dsh-0.3.0.tgz).
+Once STS 0.3.1 is available, download
+[`stop-that-shit-dsh-0.3.1.tgz`](https://github.com/lennney/stop-that-shit/releases/download/0.3.1/stop-that-shit-dsh-0.3.1.tgz).
 From the download directory, install the archive with version checks enabled.
 If the host reports a version mismatch, check the executable and archive
 before continuing. No compatibility exemption is needed.
 
 ```sh
-dsh plugin --profile web add ./stop-that-shit-dsh-0.3.0.tgz
+dsh plugin --profile web add ./stop-that-shit-dsh-0.3.1.tgz
 ```
 
 Continue to [restart and verify](#deepseek-harness-checks).
 
 ### DeepSeek Harness source build
 
-To build your own archive, run these commands from the full STS 0.3.0 source
+To build your own archive, run these commands from the full STS 0.3.1 source
 directory in place of the download and install step above.
 
 ```sh
 npm ci
 npm run dsh:build
-dsh plugin --profile web add ./dist/stop-that-shit-dsh-0.3.0.tgz
+dsh plugin --profile web add ./dist/stop-that-shit-dsh-0.3.1.tgz
 ```
 
 ### DeepSeek Harness checks
@@ -704,7 +704,7 @@ For Codex, once the tag exists, ask the built-in Skill Installer to install
 the shared Skill folder.
 
 ```text
-$skill-installer Install stop-that-shit from https://github.com/lennney/stop-that-shit/tree/0.3.0/skills/stop-that-shit
+$skill-installer Install stop-that-shit from https://github.com/lennney/stop-that-shit/tree/0.3.1/skills/stop-that-shit
 ```
 
 For OpenCode, run this in the full STS directory if both Skills are missing.
@@ -805,7 +805,7 @@ session state and runtime events.
 ## Oh My Pi
 
 The OMP Extension is checked with `@oh-my-pi/pi-coding-agent` `18.4.4`.
-Use the STS `0.3.0` checkout or extracted release package
+Use the STS `0.3.1` checkout or extracted release package
 that contains `omp/stop-that-shit.ts`:
 
 ```bash
