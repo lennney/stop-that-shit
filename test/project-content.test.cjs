@@ -47,15 +47,15 @@ test('stable content cannot use a development version or a different released co
 
 
 
-test('0.2.6 content keeps DSH preview scope explicit in every language', () => {
-  assert.equal(content.release.version, '0.2.6');
+test('0.3.1 content keeps DSH package scope explicit in every language', () => {
+  assert.equal(content.release.version, '0.3.1');
   assert.equal(content.hosts.length, 6);
   for (const [locale, preview] of [['zh', '预览'], ['en', 'preview'], ['ko', '미리보기']]) {
     const copy = content.locales[locale];
     assert.ok(copy.description.includes(preview));
     assert.ok(copy.metaTitle.includes('DeepSeek Harness'), `${locale}: DSH title`);
     assert.ok(copy.metaDescription.includes('DeepSeek Harness Web Standard'), `${locale}: DSH description`);
-    for (const requirement of ['DSH', '24.9.0', '0.2.2-rc.3', 'web', 'Standard', 'pnpm --version'])
+    for (const requirement of ['DSH', '^24.22.3', '>=26.13.1', '0.3.0-rc.1', 'Standard', 'pnpm --version'])
       assert.ok(copy.requirements.includes(requirement), `${locale}: ${requirement}`);
   }
 });
