@@ -160,6 +160,9 @@ function toControlEvent(input) {
     };
     if (delegationTarget) event.action.delegationTargetId = delegationTarget;
     if (root && toolName === 'list_agents' && actionId) event.action.listProbe = true;
+    if (root && toolName === 'followup_task' && actionId) {
+      event.action.followupTarget = rootTask(input.tool_input?.target);
+    }
     if (['send_input', 'resume_agent', 'followup_task'].includes(toolName)) {
       event.action.delegationLifecycleUnproven = true;
     }

@@ -48,6 +48,8 @@ function normalizeDelegation(value) {
     for (const [reservationId, reservation] of Object.entries(source.reservations)) {
       if (!reservation || typeof reservation !== 'object') continue;
       reservations[reservationId] = {
+        ...(typeof reservation.expectedTask === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(reservation.expectedTask)
+          ? { expectedTask: reservation.expectedTask } : {}),
         ...(typeof reservation.listProbe === 'string' ? { listProbe: reservation.listProbe } : {}),
         ...(typeof reservation.reportedTask === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(reservation.reportedTask)
           ? { reportedTask: reservation.reportedTask } : {}),
@@ -77,6 +79,9 @@ function normalizeDelegation(value) {
   }
   return {
     reservations,
+    ...(Array.isArray(source.readyTasks) ? {
+      readyTasks: source.readyTasks.filter(name => typeof name === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(name)).slice(-128)
+    } : {}),
     agentIdsSeen: Array.isArray(source.agentIdsSeen)
       ? [...new Set(source.agentIdsSeen.filter((agentId) => typeof agentId === 'string' && agentId))]
       : [],

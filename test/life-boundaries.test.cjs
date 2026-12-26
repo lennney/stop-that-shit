@@ -112,3 +112,40 @@ test('a child marker without an ID cannot turn a list reply into root evidence',
   f.post(list, 'probe', {}, result);
   assert.equal(reserved(), 0);
 });
+
+test('finite reuse consumes a fresh slot only after a matched terminal receipt', t => {
+  const f = fixture(t);
+  const spawn = 'collaborationspawn_agent', follow = 'collaborationfollowup_task', list = 'collaborationlist_agents';
+  const task = { task_name: 'worker' };
+  const target = { target: '/root/worker', message: 'Check the current failure.' };
+  const done = { agents: [{ agent_name: '/root/worker', agent_status: { completed: null } }] };
+  const reserved = () => inspectDelegation(f.read().delegation).reservedUpperBound;
+  const denied = (name, id, input) => f.pre(name, id, input)?.permissionDecision === 'deny';
+  f.prompt('$stop-that-shit guard change agents=1', 'bounded');
+  assert.equal(denied(spawn, 's', task), false);
+  f.post(spawn, 's', task, {task_name: '/root/worker'});
+  assert.equal(denied(follow, 'early', target), true);
+  f.pre(list, 'first', {});
+  f.post(list, 'first', {}, done);
+  assert.equal(reserved(), 0);
+  assert.equal(denied(follow, 'other', {target: 'another'}), true);
+  for (const id of ['f1', 'f2']) {
+    const input = id === 'f1' ? target : {...target, target: 'worker'};
+    assert.equal(denied(follow, id, input), false);
+    assert.equal(reserved(), 1);
+    assert.equal(denied(spawn, 'over-' + id, {task_name:'extra'}), true);
+    f.post(follow, id, { target: 'other' }, '');
+    f.pre(list, 'wrong-' + id, {});
+    f.post(list, 'wrong-' + id, {}, { agents: [{agent_name:'/root/other', agent_status:{completed:null}}] });
+    assert.equal(reserved(), 1);
+    f.post(follow, id, input, '');
+    f.post(list, 'first', {}, done);
+    assert.equal(reserved(), 1);
+    assert.equal(denied(follow, 'dup-' + id, input), true);
+    f.pre(list, 'list-' + id, {});
+    f.post(list, 'list-' + id, {}, done);
+    assert.equal(reserved(), 0);
+  }
+  f.prompt('$stop-that-shit guard change agents=0', 'none');
+  assert.equal(denied(follow, 'zero', target), true);
+});

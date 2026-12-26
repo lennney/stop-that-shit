@@ -217,6 +217,9 @@ function applyDelegationFact(state, fact) {
   if (fact.kind === 'list_probe' || fact.kind === 'list_completed') {
     const reservations = { ...reservationsOf(state) };
     const unresolved = { ...state.unresolved };
+    // A finite follow-up needs evidence of an earlier, completed root task.
+    // Keep bounded task identities only, never list output or messages.
+    const ready = new Set(state.readyTasks || []);
     const names = new Set();
     const ambiguous = new Set();
     for (const { reportedTask } of Object.values(reservations)) {
@@ -228,11 +231,12 @@ function applyDelegationFact(state, fact) {
           || r.pendingCount > 1 || unresolved[r.actionId] && unresolved[r.actionId] !== 'unversioned_resume') continue;
       if (fact.kind === 'list_probe') reservations[id] = { ...r, listProbe: actionId };
       else if (actionId && r.listProbe === actionId && fact.completedTasks.includes(r.reportedTask)) {
+        ready.add(r.reportedTask);
         delete reservations[id];
         delete unresolved[r.actionId];
       }
     }
-    return { ...state, reservations, unresolved };
+    return { ...state, reservations, unresolved, readyTasks: [...ready].slice(-128) };
   }
   const reservationId = reservationForAction(state, actionId);
   if (fact.kind === 'accepted') {
@@ -244,7 +248,8 @@ function applyDelegationFact(state, fact) {
     const id = `reservation:${actionId}`;
     let next = reserveDelegation(state, id, actionId, fact.count);
     next = { ...next, reservations: { ...next.reservations,
-      [id]: { ...next.reservations[id], completionScope: fact.completionScope || 'children' } } };
+      [id]: { ...next.reservations[id], ...(fact.expectedTask ? { expectedTask: fact.expectedTask } : {}),
+        completionScope: fact.completionScope || 'children' } } };
     if (fact.uncertainty) next = { ...next, unresolved: { ...next.unresolved, [actionId]: fact.uncertainty } };
     return next;
   }
@@ -269,6 +274,7 @@ function applyDelegationFact(state, fact) {
     // An acknowledged followup addresses one existing task. Keep one slot
     // for it and invalidate any list snapshot taken before this receipt.
     const current = state.reservations[reservationId];
+    if (current.expectedTask && current.expectedTask !== fact.reportedTask) return state;
     if (fact.kind === 'unknown' && /^\/root\/[a-z0-9_]{1,128}$/.test(fact.reportedTask || '')
         && state.unresolved?.[actionId] === 'unversioned_resume' && !current.notStartedAmbiguous
         && current.pendingCount === 0 && !current.agentIds.length && current.completionScope === 'children') {

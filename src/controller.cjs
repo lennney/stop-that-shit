@@ -322,15 +322,24 @@ function handleBeforeAction(event, options) {
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
   const evaluate = (state) => {
-    const delegationLifecycleUnproven = Boolean(event.action.delegationLifecycleUnproven)
+    // Resolve under the delegation lock. A recognized idle target occupies
+    // one new slot immediately, even if its acknowledgement is delayed.
+    const targetName = event.action.followupTarget;
+    const restart = targetName && event.host?.family === 'codex' && !event.agent
+      && event.action.id && state.contract.agentBudget > 0
+      && state.contract.agentBudget < Number.MAX_SAFE_INTEGER
+      && ['guard', 'lock'].includes(state.contract.level)
+      && state.delegation.readyTasks?.includes(targetName)
+      && !Object.values(state.delegation.reservations).some(r => r.reportedTask === targetName);
+    const delegationLifecycleUnproven = !restart && Boolean(event.action.delegationLifecycleUnproven)
       && !(event.action.delegationTargetId && targetIsActive(state.delegation, event.action.delegationTargetId));
-    const actionChangesDelegation = event.action.mutability === 'delegate'
+    const actionChangesDelegation = restart || event.action.mutability === 'delegate'
       || delegationLifecycleUnproven || legacyDelegationProtocol;
     const action = {
-      mutability: event.action.mutability,
+      mutability: restart ? 'delegate' : event.action.mutability,
       analysisReason: event.action.analysisReason,
       legacyDelegationProtocol,
-      delegationCount,
+      delegationCount: restart ? 1 : delegationCount,
       hashIntent: Boolean(event.action.hashIntent),
       reachability: event.action.reachability,
       authorization: event.action.authorization,
@@ -347,8 +356,12 @@ function handleBeforeAction(event, options) {
       state.delegation = applyDelegationFact(state.delegation, { kind: 'list_probe', id: event.action.id });
     }
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
+      if (targetName && state.delegation.readyTasks) {
+        state.delegation.readyTasks = state.delegation.readyTasks.filter(name => name !== targetName);
+      }
       state.delegation = applyDelegationFact(state.delegation, {
-        kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
+        kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: action.delegationCount,
+        expectedTask: targetName,
         completionScope: event.action.completionScope,
         uncertainty: legacyDelegationProtocol ? 'legacy_protocol'
           : action.unboundedDelegation ? 'unbounded_execution'
@@ -359,7 +372,7 @@ function handleBeforeAction(event, options) {
       // original pending execution that still owns the reservation.
       state.delegation = applyDelegationFact(state.delegation, { kind: 'duplicate_rejected', id: event.action.id });
     }
-    return { state, result };
+    return { state, result, counted: action.delegationCount };
   };
 
   // Separate host processes can issue independent agent launches close together.
@@ -400,7 +413,7 @@ function handleBeforeAction(event, options) {
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
     agent: event.agent,
-    action: { ...event.action, delegationCount },
+    action: { ...event.action, delegationCount: evaluated.counted },
     contract: state.contract,
     delegation: state.delegation,
     decision: result,
