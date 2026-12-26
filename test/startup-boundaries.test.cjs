@@ -27,7 +27,7 @@ test('Codex startup is opt-in, main-session only and confined to initial default
   const enabled = { startupGuard: true };
   const current = f => readState('fixture', f.dataDir).contract;
   for (const input of [
-    { source: 'resume' }, { source: 'compact' }, { source: 'clear' }, {},
+    { source: 'other' }, { source: 'clear' }, {}, {source:'resume', agent_id:''},
     { source: 'startup', agent_id: 'child' }, { source: 'startup', agent_type: 'worker' }
   ]) {
     const f = fixture(t, enabled);
@@ -56,4 +56,33 @@ test('a late or repeated startup never overrides an explicit contract', t => {
     f.hook('SessionStart', { source: 'startup' });
     assert.deepEqual(readState('fixture', f.dataDir).contract, before);
   }
+});
+
+test('operator opt-in restores a default root on resume or its first identified prompt', t => {
+  const enabled = { startupGuard: true };
+  const state = f => readState('fixture', f.dataDir).contract;
+  for (const source of ['resume','compact']) {
+    const f = fixture(t, enabled);
+    f.hook('SessionStart', {source});
+    assert.equal(state(f).level, 'guard');
+    assert.match(f.shell('pip install demo'), /DEPENDENCY_NOT_AUTHORIZED/);
+  }
+  for (const choice of ['guard review', 'watch review', 'off', 'lock answer']) {
+    const f = fixture(t, enabled);
+    f.prompt('$stop-that-shit ' + choice);
+    const before = state(f);
+    f.hook('SessionStart', {source:'resume'});
+    f.prompt('Continue the same task.');
+    assert.deepEqual(state(f), before);
+  }
+  const f = fixture(t, enabled);
+  f.hook('UserPromptSubmit', {prompt:'Continue', synthetic:true});
+  f.hook('UserPromptSubmit', {prompt:'Continue', agent_type:'worker'});
+  assert.equal(state(f).level, 'watch');
+  f.prompt('Continue the authorized work.');
+  assert.equal(state(f).level, 'guard');
+  const disabled = fixture(t, {startupGuard:false});
+  disabled.hook('SessionStart', {source:'resume'});
+  disabled.prompt('Continue');
+  assert.equal(state(disabled).level, 'watch');
 });

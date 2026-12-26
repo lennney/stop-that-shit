@@ -38,6 +38,7 @@ test('Codex marketplace selects a synchronized self-contained bundle', () => {
     assert.match(dependency.permissionDecisionReason, /DEPENDENCY_NOT_AUTHORIZED/);
     const prompt = send({ hook_event_name: 'UserPromptSubmit', prompt: '$stop-that-shit review' });
     assert.match(prompt.additionalContext, /mode=review/);
+    assert.match(send({ hook_event_name: 'SessionStart', source: 'resume' }).additionalContext, /mode=review/);
     const tool = { hook_event_name: 'PreToolUse', tool_input: { file_path: 'a.txt' } };
     assert.equal(send({ ...tool, tool_name: 'Read', tool_use_id: 'read' }), '');
     const denied = send({ ...tool, tool_name: 'Write', tool_use_id: 'write' });
