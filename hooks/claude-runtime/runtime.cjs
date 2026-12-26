@@ -1680,20 +1680,29 @@ function handleBeforeAction(event, options) {
   const legacyDelegationProtocol = !supportsLifecycleFacts(event)
     && ['delegate', 'control', 'unknown'].includes(event.action.mutability);
   const changesDelegation = event.action.mutability === 'delegate'
-    || event.action.delegationLifecycleUnproven || legacyDelegationProtocol;
+    || event.action.delegationLifecycleUnproven || legacyDelegationProtocol || event.action.listProbe;
   const delegationCount = event.action.mutability === 'delegate'
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
   const evaluate = (state) => {
-    const delegationLifecycleUnproven = Boolean(event.action.delegationLifecycleUnproven)
+    // Resolve under the delegation lock. A recognized idle target occupies
+    // one new slot immediately, even if its acknowledgement is delayed.
+    const targetName = event.action.followupTarget;
+    const restart = targetName && event.host?.family === 'codex' && !event.agent
+      && event.action.id && state.contract.agentBudget > 0
+      && state.contract.agentBudget < Number.MAX_SAFE_INTEGER
+      && ['guard', 'lock'].includes(state.contract.level)
+      && state.delegation.readyTasks?.includes(targetName)
+      && !Object.values(state.delegation.reservations).some(r => r.reportedTask === targetName);
+    const delegationLifecycleUnproven = !restart && Boolean(event.action.delegationLifecycleUnproven)
       && !(event.action.delegationTargetId && targetIsActive(state.delegation, event.action.delegationTargetId));
-    const actionChangesDelegation = event.action.mutability === 'delegate'
+    const actionChangesDelegation = restart || event.action.mutability === 'delegate'
       || delegationLifecycleUnproven || legacyDelegationProtocol;
     const action = {
-      mutability: event.action.mutability,
+      mutability: restart ? 'delegate' : event.action.mutability,
       analysisReason: event.action.analysisReason,
       legacyDelegationProtocol,
-      delegationCount,
+      delegationCount: restart ? 1 : delegationCount,
       hashIntent: Boolean(event.action.hashIntent),
       reachability: event.action.reachability,
       authorization: event.action.authorization,
@@ -1706,9 +1715,16 @@ function handleBeforeAction(event, options) {
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
     const result = decide({ contract: state.contract, action, delegation: summary, state });
+    if (event.action.listProbe && result.outcome === 'allow') {
+      state.delegation = applyDelegationFact(state.delegation, { kind: 'list_probe', id: event.action.id });
+    }
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
+      if (targetName && state.delegation.readyTasks) {
+        state.delegation.readyTasks = state.delegation.readyTasks.filter(name => name !== targetName);
+      }
       state.delegation = applyDelegationFact(state.delegation, {
-        kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
+        kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: action.delegationCount,
+        expectedTask: targetName,
         completionScope: event.action.completionScope,
         uncertainty: legacyDelegationProtocol ? 'legacy_protocol'
           : action.unboundedDelegation ? 'unbounded_execution'
@@ -1719,7 +1735,7 @@ function handleBeforeAction(event, options) {
       // original pending execution that still owns the reservation.
       state.delegation = applyDelegationFact(state.delegation, { kind: 'duplicate_rejected', id: event.action.id });
     }
-    return { state, result };
+    return { state, result, counted: action.delegationCount };
   };
 
   // Separate host processes can issue independent agent launches close together.
@@ -1760,7 +1776,7 @@ function handleBeforeAction(event, options) {
   const auditEvent = recordDecision({
     sessionId: event.sessionId,
     agent: event.agent,
-    action: { ...event.action, delegationCount },
+    action: { ...event.action, delegationCount: evaluated.counted },
     contract: state.contract,
     delegation: state.delegation,
     decision: result,
@@ -1796,7 +1812,9 @@ function handleAfterAction(event, options) {
     const kind = event.action.lifecycle || (event.action.completed === true ? 'joined'
       : event.action.asyncLaunched === true ? 'running' : 'unknown');
     state.delegation = applyDelegationFact(state.delegation, {
-      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases,
+      kind: event.action.completedTasks ? 'list_completed' : kind, id: event.action.id,
+      completedTasks: event.action.completedTasks, reportedTask: event.action.reportedTask,
+      agentId: event.action.agentId, agentAliases: event.action.agentAliases,
       runKey: event.runKey
     });
     for (const agentId of event.action.endedAgentIds || []) {
@@ -2347,6 +2365,32 @@ function applyObservedRun(state, fact) {
 function applyDelegationFact(state, fact) {
   if (fact.runKey) return applyObservedRun(state, fact);
   const actionId = fact.id;
+  // Bind the exact list invocation to calls already acknowledged at its
+  // start. Late lists cannot clear a newer run, even on a reused task path.
+  if (fact.kind === 'list_probe' || fact.kind === 'list_completed') {
+    const reservations = { ...reservationsOf(state) };
+    const unresolved = { ...state.unresolved };
+    // A finite follow-up needs evidence of an earlier, completed root task.
+    // Keep bounded task identities only, never list output or messages.
+    const ready = new Set(state.readyTasks || []);
+    const names = new Set();
+    const ambiguous = new Set();
+    for (const { reportedTask } of Object.values(reservations)) {
+      if (names.has(reportedTask)) ambiguous.add(reportedTask);
+      names.add(reportedTask);
+    }
+    for (const [id, r] of Object.entries(reservations)) {
+      if (!r.reportedTask || ambiguous.has(r.reportedTask) || r.notStartedAmbiguous || r.agentIds.length || r.completionScope !== 'children'
+          || r.pendingCount > 1 || unresolved[r.actionId] && unresolved[r.actionId] !== 'unversioned_resume') continue;
+      if (fact.kind === 'list_probe') reservations[id] = { ...r, listProbe: actionId };
+      else if (actionId && r.listProbe === actionId && fact.completedTasks.includes(r.reportedTask)) {
+        ready.add(r.reportedTask);
+        delete reservations[id];
+        delete unresolved[r.actionId];
+      }
+    }
+    return { ...state, reservations, unresolved, readyTasks: [...ready].slice(-128) };
+  }
   const reservationId = reservationForAction(state, actionId);
   if (fact.kind === 'accepted') {
     // Watch/off may permit another execution with the same host identity.
@@ -2357,7 +2401,8 @@ function applyDelegationFact(state, fact) {
     const id = `reservation:${actionId}`;
     let next = reserveDelegation(state, id, actionId, fact.count);
     next = { ...next, reservations: { ...next.reservations,
-      [id]: { ...next.reservations[id], completionScope: fact.completionScope || 'children' } } };
+      [id]: { ...next.reservations[id], ...(fact.expectedTask ? { expectedTask: fact.expectedTask } : {}),
+        completionScope: fact.completionScope || 'children' } } };
     if (fact.uncertainty) next = { ...next, unresolved: { ...next.unresolved, [actionId]: fact.uncertainty } };
     return next;
   }
@@ -2379,6 +2424,31 @@ function applyDelegationFact(state, fact) {
   }
   if (fact.kind === 'running' || fact.kind === 'unknown') {
     if (!reservationId) return state;
+    // An acknowledged followup addresses one existing task. Keep one slot
+    // for it and invalidate any list snapshot taken before this receipt.
+    const current = state.reservations[reservationId];
+    if (current.expectedTask && current.expectedTask !== fact.reportedTask) return state;
+    if (fact.kind === 'unknown' && /^\/root\/[a-z0-9_]{1,128}$/.test(fact.reportedTask || '')
+        && state.unresolved?.[actionId] === 'unversioned_resume' && !current.notStartedAmbiguous
+        && current.pendingCount === 0 && !current.agentIds.length && current.completionScope === 'children') {
+      const reservations = { ...state.reservations };
+      const unresolved = { ...state.unresolved };
+      delete unresolved[actionId];
+      const matches = Object.entries(reservations).filter(([, r]) =>
+        r.reportedTask === fact.reportedTask && r.pendingCount === 1 && !r.notStartedAmbiguous
+        && !r.agentIds.length && !unresolved[r.actionId] && r.completionScope === 'children');
+      if (matches.length > 1) return state;
+      if (matches.length === 1) {
+        const [id, slot] = matches[0];
+        // A receipt for the earlier run must not retire this newer turn.
+        delete reservations[id];
+        reservations[reservationId] = { ...slot, actionId, resultUnknown: true };
+        delete reservations[reservationId].listProbe;
+        return { ...state, reservations, unresolved, acceptedActions: { ...state.acceptedActions, [actionId]: 1 } };
+      }
+      reservations[reservationId] = { ...current, pendingCount: 1, reportedTask: fact.reportedTask, resultUnknown: true };
+      return { ...state, reservations, unresolved, acceptedActions: { ...state.acceptedActions, [actionId]: 1 } };
+    }
     let next = state;
     if (fact.agentId && state.reservations[reservationId].completionScope !== 'call') {
       next = bindSubagent(next, fact.agentId, reservationId);
@@ -2392,6 +2462,7 @@ function applyDelegationFact(state, fact) {
     if (!reservation) return next;
     return { ...next, reservations: { ...next.reservations,
       [reservationId]: { ...reservation,
+        ...(fact.reportedTask && !reservation.reportedTask ? { reportedTask: fact.reportedTask } : {}),
         observedRunning: reservation.observedRunning || fact.kind === 'running',
         resultUnknown: fact.kind === 'unknown' } } };
   }
@@ -3659,6 +3730,11 @@ function normalizeDelegation(value) {
     for (const [reservationId, reservation] of Object.entries(source.reservations)) {
       if (!reservation || typeof reservation !== 'object') continue;
       reservations[reservationId] = {
+        ...(typeof reservation.expectedTask === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(reservation.expectedTask)
+          ? { expectedTask: reservation.expectedTask } : {}),
+        ...(typeof reservation.listProbe === 'string' ? { listProbe: reservation.listProbe } : {}),
+        ...(typeof reservation.reportedTask === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(reservation.reportedTask)
+          ? { reportedTask: reservation.reportedTask } : {}),
         reportedAliases: Array.isArray(reservation.reportedAliases) ? reservation.reportedAliases.filter(value => typeof value === 'string' && value) : [],
         completionScope: reservation.completionScope === 'call' ? 'call' : 'children',
         observedRunning: reservation.observedRunning === true || reservation.asyncLaunched === true,
@@ -3685,6 +3761,9 @@ function normalizeDelegation(value) {
   }
   return {
     reservations,
+    ...(Array.isArray(source.readyTasks) ? {
+      readyTasks: source.readyTasks.filter(name => typeof name === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(name)).slice(-128)
+    } : {}),
     agentIdsSeen: Array.isArray(source.agentIdsSeen)
       ? [...new Set(source.agentIdsSeen.filter((agentId) => typeof agentId === 'string' && agentId))]
       : [],
