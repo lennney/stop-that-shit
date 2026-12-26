@@ -14,6 +14,7 @@ const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']
 // The live decision can mention private paths or a command. History uses
 // only these descriptions, derived from the code retained in the log.
 const DECISION_REASONS = Object.freeze({
+  DEFERRED_RELEASE_OPERATION: 'The user deferred this release operation.',
   SESSION_STATE_UNAVAILABLE: 'The Guard could not confirm or save the session state.',
   APPROVED_LAUNCHER_UNAVAILABLE: 'The Guard could not verify the launcher for the approved operation.',
   APPROVAL_QUESTION_INVALID: 'The approval question could not be matched to a pending operation.',

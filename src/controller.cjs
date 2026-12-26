@@ -1,5 +1,7 @@
 'use strict';
 
+const holds = require('./release-holds.cjs');
+
 const { defaultContract, intersectPolicy, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
 const { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask } = require('./task-switch.cjs');
 const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
@@ -222,6 +224,7 @@ function handlePrompt(event, state, options = {}) {
     const notice = switchTask(event, state, parsed.contract);
     const reply = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
     if (notice) return promptNotice(notice, context(reply));
+    delete state.releaseHolds;
     state.lastPromptContext = reply;
     return promptNotice('Started a new task.', context(reply));
   }
@@ -238,12 +241,14 @@ function handlePrompt(event, state, options = {}) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
     state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
+  const holdReply = holds.prompt(event, state);
   const reply = applyPromptReply(state, event.prompt, options.approvalGate);
   if (parsed.directive || parsed.correction) state.directiveError = null;
   if (parsed.directive || parsed.correction) state.directiveWarning = parsed.directive ? parsed.warning : null;
   const promptContext = contractContext(state.contract, state.delegation, 'active', parsed.warning || state.directiveWarning, state.storageError);
   const repeatedContext = state.lastPromptContext === promptContext;
   state.lastPromptContext = promptContext;
+  if (holdReply) return context(holdReply);
   if (reply) return context(`${promptContext}\n${reply}`);
   if (parsed.warning) return { ...context(promptContext), warning: parsed.warning };
   return repeatedContext ? none() : context(promptContext);
@@ -342,7 +347,8 @@ function handleBeforeAction(event, options) {
     };
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
-    const result = decide({ contract: state.contract, action, delegation: summary, state });
+    const ordinary = decide({ contract: state.contract, action, delegation: summary, state });
+    const result = ordinary.outcome === 'allow' ? holds.enforced(event, state) || ordinary : ordinary;
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
       state.delegation = applyDelegationFact(state.delegation, {
         kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,

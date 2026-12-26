@@ -160,6 +160,24 @@ another review because Codex records trust against the Hook definition hash. Do
 not bypass Hook trust for ordinary installation. See the official
 [Codex Hook trust documentation](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
 
+### Deferring a release in Codex
+
+With Guard or Lock active, send one exact instruction in a main-session user
+message. The two holds are independent. A successful new-task switch clears
+them. Resuming a step leaves the ordinary contract in effect.
+
+| Defer | Resume | Recognized operations |
+| --- | --- | --- |
+| `Hold merge and push` | `Resume merge and push` | Direct `git push`, `gh pr merge`, and supported GitHub merge and push tools |
+| `Hold publication` | `Resume publication` | `gh release create` without draft and `gh release edit --draft=false` |
+
+The corresponding Chinese commands are `暂缓合并或推送上游 PR` /
+`恢复合并或推送上游 PR` and `暂缓发布 GitHub Release` /
+`恢复发布 GitHub Release`. The holds apply to recognized commands regardless of
+remote. A dry run, cancelling an automatic merge and preparing a draft remain
+available. Aliases, arbitrary scripts, HTTP calls and other release tools
+can be opaque. Use repository permissions for mandatory enforcement.
+
 ## Directive entry
 
 Set task limits in the host chat. In a fresh session, Guard starts at

@@ -327,4 +327,4 @@ function analyzeShellInput(toolInput) {
   return { ...analysis, mutability: 'unknown', analysisReason: 'shell_syntax_unproven' };
 }
 
-module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments };
+module.exports = { analyzeShell, analyzeShellInput, classifyShell, isDirectDependencyCommand, directDependencyArguments, staticShellCommands };
