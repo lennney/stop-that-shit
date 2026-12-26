@@ -332,6 +332,7 @@ function handleBeforeAction(event, options) {
       legacyDelegationProtocol,
       delegationCount,
       hashIntent: Boolean(event.action.hashIntent),
+      hashComparison: event.host?.family === 'codex' && event.action.hashComparison === true,
       reachability: event.action.reachability,
       authorization: event.action.authorization,
       affectedPaths: event.action.affectedPaths,

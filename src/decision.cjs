@@ -133,7 +133,9 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     );
   }
 
-  if (action.hashIntent && contract.hashPolicy !== 'allow') {
+  const comparison = contract.hashPolicy === 'compare' && action.hashComparison === true
+    && mode === 'change' && level === 'guard';
+  if (action.hashIntent && contract.hashPolicy !== 'allow' && !comparison) {
     const requiresApproval = contract.hashPolicy === 'ask';
     return decision(
       controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),

@@ -160,6 +160,14 @@ another review because Codex records trust against the Hook definition hash. Do
 not bypass Hook trust for ordinary installation. See the official
 [Codex Hook trust documentation](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
 
+## Comparing local artifacts with Codex
+
+Use `$stop-that-shit guard change hash=compare` to compare two literal relative paths
+with PowerShell, for example `(Get-FileHash a.zip).Hash -eq (Get-FileHash b.zip).Hash`.
+Only the standalone equality or inequality expression qualifies. A digest output,
+command tail, dynamic path or script still needs separate authority. Other hosts
+keep denying hashes under this setting. The default stays `hash=deny`.
+
 ## Directive entry
 
 Set task limits in the host chat. In a fresh session, Guard starts at

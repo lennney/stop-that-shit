@@ -591,7 +591,7 @@ module.exports = { contractTransition, hostFamily, readTransition };
 const { posix } = require('node:path');
 const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
 const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
-const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
+const HASH_POLICIES = new Set(['deny', 'ask', 'allow', 'compare']);
 const SCOPE_POLICIES = new Set(['deny', 'ask', 'allow']);
 const DEFAULT_AGENT_LIMIT = Number.MAX_SAFE_INTEGER;
 
@@ -675,6 +675,10 @@ function parseDirective(prompt) {
         message: 'Use agents=N to set the maximum number of concurrently active subagents.'
       };
       break;
+    }
+    if (token === 'hash=compare') {
+      setField('hashPolicy', 'compare', rawToken);
+      continue;
     }
     const policy = /^(hash|deps)=(deny|ask|allow)$/.exec(token);
     if (policy) {
@@ -904,7 +908,10 @@ function intersectPolicy(parent, child) {
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
     agentBudget: Math.min(parent.agentBudget, child.agentBudget),
-    hashPolicy: narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
+    // Asking first and outputting only a boolean are incomparable permissions.
+    hashPolicy: [parent.hashPolicy, child.hashPolicy].includes('compare')
+      ? [parent.hashPolicy, child.hashPolicy].every(value => ['allow', 'compare'].includes(value)) ? 'compare' : 'deny'
+      : narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };
@@ -1695,6 +1702,7 @@ function handleBeforeAction(event, options) {
       legacyDelegationProtocol,
       delegationCount,
       hashIntent: Boolean(event.action.hashIntent),
+      hashComparison: event.host?.family === 'codex' && event.action.hashComparison === true,
       reachability: event.action.reachability,
       authorization: event.action.authorization,
       affectedPaths: event.action.affectedPaths,
@@ -2005,7 +2013,9 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     );
   }
 
-  if (action.hashIntent && contract.hashPolicy !== 'allow') {
+  const comparison = contract.hashPolicy === 'compare' && action.hashComparison === true
+    && mode === 'change' && level === 'guard';
+  if (action.hashIntent && contract.hashPolicy !== 'allow' && !comparison) {
     const requiresApproval = contract.hashPolicy === 'ask';
     return decision(
       controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
@@ -2429,11 +2439,14 @@ module.exports = {
 
 const { analyzeShell } = __require("src/shell-analysis.cjs");
 
-const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
-const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
+const CODE_PATH = /\.(?:[cm]?[jt]sx?|pyw?|ps1|psm1|bash|sh|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
+const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:file_digest|new|md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
 
 function containsHashApi(text) {
-  return HASH_API.test(String(text || ''));
+  const source = String(text || '');
+  return HASH_API.test(source) || /\b(?:Get-FileHash|sha(?:1|224|256|384|512)sum|md5sum|shasum|b2sum)\b|\b(?:certutil\s+-hashfile|openssl\s+dgst)\b/i.test(source)
+    || /\b(?:file_digest|md5|sha(?:1|224|256|384|512)|blake2[bs])\s*\(/i.test(source)
+    || /\bfrom\s+hashlib\s+import\s+\w+\s+as\s+(\w+)\b[\s\S]*?\b\1\s*\(/.test(source);
 }
 
 function fileHashIntent(filePath, content) {
@@ -2443,7 +2456,13 @@ function fileHashIntent(filePath, content) {
 function patchHashIntent(patch) {
   const added = String(patch || '').split(/\r?\n/)
     .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
-  return containsHashApi(added);
+  const code = String(patch || '').split(/^\*\*\* (?:Add|Update|Delete) File: /m);
+  if (code.length === 1) return containsHashApi(added);
+  return code.slice(1).some(part => {
+    const [file,...lines]=part.split(/\r?\n/);
+    const additions=lines.filter(line=>/^\+(?!\+\+)/.test(line)).join('\n');
+    return HASH_API.test(additions) || fileHashIntent(file, additions);
+  });
 }
 
 // Preserve the original tool-input API for callers using these common shapes.
@@ -3453,12 +3472,28 @@ function isDirectDependencyCommand(command) {
   return directDependencyArguments(command) !== null;
 }
 
+// When the static parser cannot resolve a PowerShell pipeline, a literal
+// search pattern is still data. Remove only that argument from the intent
+// scan. Never use the result as a command, path or read classification.
+function hashOutsideSearch(text) {
+  if (!HASH_COMMAND.test(text)) return false;
+  if (text.length > 32768 || /[\x60&<>^%!]|[$]\(|\b(?:iex|invoke-expression|eval|cmd|powershell|pwsh|bash|sh|node|python|start-process)\b/i.test(text)) return true;
+  const search = /(^|[;\n])([ \t]*(?:(?:rg|grep)(?:[ \t]+-(?:[inFwe]+|-ignore-case|-fixed-strings))*|Select-String[ \t]+-Pattern)[ \t]+)('[\w .|*?\\^$()[\]+:/-]+'|"[\w .|*?\\()[\]+:/-]+")(?=[ \t;|\r\n]|$)/gi;
+  const masked = text.replace(search, (_, boundary, prefix, literal) => {
+    // A single quote does not quote a pipe in cmd.exe.
+    if (literal[0] === "'" && literal.includes('|') &&
+        !/\b(?:Get-Content|ForEach-Object|Select-Object|Select-String)\b/i.test(text)) return _;
+    return boundary + prefix + 'pattern';
+  });
+  return HASH_COMMAND.test(masked);
+}
+
 function analyzeShell(command) {
   const text = String(command || '');
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
-    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
+    hashIntent: hashOutsideSearch(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
   };
   // Only a static two-stage echo -> named Node script pipe treats stdin as
   // data. CMD ignores single quotes, so reject execution/expansion characters
