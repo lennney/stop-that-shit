@@ -7,13 +7,13 @@ names from the CLI's host directory so a new checkout can document its own
 installation before its tag exists. The Korean README also reuses the
 reviewed questions from `stable.json`.
 
-The current baseline describes release `0.2.6`, published on November 19, 2026.
+The current baseline describes release `0.3.1`, published on December 23, 2026. The 0.2.6 baseline below is historical.
 Its annotated tag resolves to commit
-`8d50e944fde93b7f59e2620a36ccdcaaddb964cd`. The `evidence` paths are relative to
+`ad878aba51b228db8d5053d2c8616448d50ec1b2`. The `evidence` paths are relative to
 that commit. Reviewed content is maintained after publication without changing
 the release tag.
 
-In that published baseline, six host integrations were separate from the
+In the historical 0.2.6 baseline, six host integrations were separate from the
 DeepSeek Harness preview. That preview targeted DSH `0.2.2-rc.3`,
 the `web` profile and Standard preset,
 required Node.js 24.9.0+, and used a separate TGZ release asset. Its Windows
