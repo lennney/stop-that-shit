@@ -160,6 +160,29 @@ another review because Codex records trust against the Hook definition hash. Do
 not bypass Hook trust for ordinary installation. See the official
 [Codex Hook trust documentation](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
 
+### Optional Codex child task checks
+
+A local operator can set `STS_CODEX_ROUTER_STATE` to an absolute directory
+of trusted task metadata. Leave it unset to skip the lease and desktop checks.
+Independent of lease metadata, Codex classifies board reads and known board
+changes, common compound shell writes, and explicit edit instructions in
+delegated work. Short status-only messages to the parent are control traffic.
+These checks cover known tool shapes and direct imperatives, not arbitrary prose. The hook
+does not discover a router, contact a service, modify a lease or assign work.
+
+The reader matches a v1 `native-tasks.json` entry to the parent session digest
+and the child ID supplied by Codex. For a registered worker, recognized edits
+require a running task and an active v2 `native-leases/<workspace digest>.json`
+matching the canonical workspace, owner, child and task nonce. For a desktop
+assignment, one matching working record in the v1 `swarm/` board can restrict
+explicitly named steps. See `test/router-boundaries.test.cjs` for example
+records built in a temporary directory.
+
+These checks can only narrow an allowed Guard or Lock decision. Without a
+matching registration the ordinary decision stands. They do not authenticate
+the files, infer the meaning of coordinates, inspect every shell command or
+replace workspace isolation. Keep the metadata outside untrusted checkouts.
+
 ## Directive entry
 
 Set task limits in the host chat. In a fresh session, Guard starts at
