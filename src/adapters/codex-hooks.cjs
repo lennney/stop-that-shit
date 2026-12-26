@@ -174,6 +174,11 @@ function fromControlResult(hookEventName, result) {
 function handleCodexHook(input, options = {}) {
   const event = toControlEvent(input);
   if (!event) return null;
+  if (event.kind === 'session.start' && input.source === 'startup'
+      && !event.agent && !input.agent_type && !input.agent_id && !input.agentId
+      && (options.startupGuard ?? process.env.STS_CODEX_STARTUP_GUARD === '1')) {
+    event.host.source = 'startup';
+  }
   const result = handleControlEvent(event, { ...options, approvalGate });
   return fromControlResult(input.hook_event_name, result);
 }

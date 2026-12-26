@@ -34,7 +34,7 @@ test('Codex plugin manifest discovers both Skills and preserves its hook paths',
   assert.ok(fs.existsSync(path.join(root, 'skills', 'stss', 'SKILL.md')));
   assert.ok(manifest.interface.defaultPrompt.some((prompt) => prompt.startsWith('$stss rewrite --')));
   assert.deepEqual(Object.keys(hooks.hooks).sort(), [
-    'PostToolUse', 'PreToolUse', 'SessionEnd', 'UserPromptSubmit'
+    'PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'UserPromptSubmit'
   ]);
 });
 
