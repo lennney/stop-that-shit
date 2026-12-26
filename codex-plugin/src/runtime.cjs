@@ -513,6 +513,9 @@ function toControlEvent(input) {
     }
   };
   if (agent) event.agent = agent;
+  else if (kind === 'action.before' && typeof input.transcript_path === 'string') {
+    event.host.transcriptPath = input.transcript_path;
+  }
 
   if (kind === 'prompt.submit') {
     event.prompt = String(input.prompt || '');
@@ -532,6 +535,37 @@ function toControlEvent(input) {
       ? optionalIdentifier(input.tool_use_id)
       : optionalIdentifier(input.tool_use_id, input.tool_call_id);
     if (!actionId) return null;
+    const root = !agent && input.agent_type == null && input.agent_id == null && input.agentId == null;
+    if (root && toolName === 'update_plan' && event.turnId && Array.isArray(input.tool_input?.plan)) {
+      const response = parsedResponse(input.tool_response);
+      const ok = typeof input.tool_response === 'string' && /^plan updated\.?$/i.test(input.tool_response.trim());
+      if (response?.error || response?.isError || (!ok && response?.success !== true)) return null;
+      const plan = input.tool_input.plan;
+      if (!plan.length || !plan.every(p => ['pending', 'in_progress', 'completed'].includes(p?.status))) return null;
+      event.action = { id: actionId, openPlan: plan.some(p => p.status !== 'completed') };
+      return event;
+    }
+    const source = input.tool_input?.cmd ?? input.tool_input?.command;
+    if (['Bash', 'shell_command', 'exec_command'].includes(toolName) && event.turnId &&
+        typeof source === 'string' && source.length <= 32768 && /\b(?:rg|Get-Content|gc|cat|grep|Select-String|sls)\b/i.test(source) &&
+        !__require("src/serial-check.cjs").checkId(toolName, input.tool_input, actionId)) {
+      const response = parsedResponse(input.tool_response);
+      const exit = response?.exit_code ?? response?.exitCode ?? /^(?:Exit code:|Process exited with code)\s*(-?\d+)/im.exec(String(input.tool_response))?.[1];
+      if ((exit === 0 || exit === '0') && response?.session_id == null && !response?.isError && !response?.error) {
+        const context = { turn: event.turnId, cwd: input.cwd };
+        __require("src/serial-source.cjs").sourceSurvey(toolName, input.tool_input, new Set(), context);
+        if (context.key) {
+          event.action = { id: actionId, serialRead: context.key };
+          return event;
+        }
+      }
+    }
+    if (root && ['Bash', 'shell_command', 'exec_command', 'write_stdin'].includes(toolName)) {
+      const check = __require("src/serial-check.cjs").finished(toolName, input.tool_input, actionId, input.tool_response);
+      if (!check) return null;
+      event.action = { id: actionId, check };
+      return event;
+    }
     if (toolName === 'request_user_input') {
       event.action = approvalGate.nativeResult(actionId, input, parsedResponse(input.tool_response));
       return event.action ? event : null;
@@ -1567,6 +1601,7 @@ const MUTABILITIES = new Set(['read', 'write', 'delegate', 'control', 'unknown']
 // The live decision can mention private paths or a command. History uses
 // only these descriptions, derived from the code retained in the log.
 const DECISION_REASONS = Object.freeze({
+  SERIAL_DELIVERY_REQUIRED: 'A check on the current item is still outstanding.',
   SESSION_STATE_UNAVAILABLE: 'The Guard could not confirm or save the session state.',
   APPROVED_LAUNCHER_UNAVAILABLE: 'The Guard could not verify the launcher for the approved operation.',
   APPROVAL_QUESTION_INVALID: 'The approval question could not be matched to a pending operation.',
@@ -1742,6 +1777,9 @@ module.exports = {
 },
 "src/controller.cjs": function(module, exports, __require) {
 'use strict';
+
+const phase = __require("src/serial-policy.cjs");
+const serialCheck = __require("src/serial-check.cjs");
 
 const { defaultContract, intersectPolicy, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = __require("src/contracts.cjs");
 const { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask } = __require("src/task-switch.cjs");
@@ -1965,6 +2003,8 @@ function handlePrompt(event, state, options = {}) {
     const notice = switchTask(event, state, parsed.contract);
     const reply = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
     if (notice) return promptNotice(notice, context(reply));
+    delete state.phaseWatch;
+    delete state.serialRead;
     state.lastPromptContext = reply;
     return promptNotice('Started a new task.', context(reply));
   }
@@ -1981,12 +2021,14 @@ function handlePrompt(event, state, options = {}) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
     state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
+  const phaseReply = phase.prompt(event, state);
   const reply = applyPromptReply(state, event.prompt, options.approvalGate);
   if (parsed.directive || parsed.correction) state.directiveError = null;
   if (parsed.directive || parsed.correction) state.directiveWarning = parsed.directive ? parsed.warning : null;
   const promptContext = contractContext(state.contract, state.delegation, 'active', parsed.warning || state.directiveWarning, state.storageError);
   const repeatedContext = state.lastPromptContext === promptContext;
   state.lastPromptContext = promptContext;
+  if (phaseReply) return context(phaseReply);
   if (reply) return context(`${promptContext}\n${reply}`);
   if (parsed.warning) return { ...context(promptContext), warning: parsed.warning };
   return repeatedContext ? none() : context(promptContext);
@@ -2059,12 +2101,16 @@ function handleBeforeAction(event, options) {
   }
   const legacyDelegationProtocol = !supportsLifecycleFacts(event)
     && ['delegate', 'control', 'unknown'].includes(event.action.mutability);
+  const checkId = !event.agent && event.host?.family === 'codex' && event.turnId
+    && serialCheck.checkId(event.action.name, event.action.input, event.action.id);
   const changesDelegation = event.action.mutability === 'delegate'
     || event.action.delegationLifecycleUnproven || legacyDelegationProtocol;
   const delegationCount = event.action.mutability === 'delegate'
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
+  let receipts = [];
   const evaluate = (state) => {
+    for (const receipt of receipts) serialCheck.finish(state.phaseWatch, receipt);
     const delegationLifecycleUnproven = Boolean(event.action.delegationLifecycleUnproven)
       && !(event.action.delegationTargetId && targetIsActive(state.delegation, event.action.delegationTargetId));
     const actionChangesDelegation = event.action.mutability === 'delegate'
@@ -2085,7 +2131,11 @@ function handleBeforeAction(event, options) {
     };
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
-    const result = decide({ contract: state.contract, action, delegation: summary, state });
+    const ordinary = decide({ contract: state.contract, action, delegation: summary, state });
+    const result = ordinary.outcome === 'allow' ? phase.enforced(event, state) || ordinary : ordinary;
+    if (checkId && result.outcome === 'allow' && ['guard','lock'].includes(state.contract.level)) {
+      serialCheck.begin(state.phaseWatch, event.turnId, checkId, event.action.input);
+    }
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
       state.delegation = applyDelegationFact(state.delegation, {
         kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
@@ -2109,14 +2159,22 @@ function handleBeforeAction(event, options) {
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
     else {
-      const state = scopedState.read(target, options);
-      if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
-      evaluated = evaluate(state);
+      const reconcile = !event.agent && event.host?.family === 'codex' && event.host.transcriptPath;
+      const state = !changesDelegation || reconcile ? scopedState.read(target, options) : null;
+      if (reconcile && state.phaseWatch?.checks) {
+        receipts = __require("src/serial-receipts.cjs").completions(event, state.phaseWatch);
+      }
+      if (receipts.length || checkId && state?.phaseWatch?.items?.[serialCheck.SERIAL]) {
+        evaluated = scopedState.update(target, options, evaluate);
+      } else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
+      else {
+        if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
+        evaluated = evaluate(state);
+      }
     }
   } catch (error) {
-    if (!changesDelegation || !isStateStorageError(error)) throw error;
+    if ((!changesDelegation && !checkId && !receipts.length) || !isStateStorageError(error)) throw error;
     let state;
     try {
       state = scopedState.read(target, options);
@@ -2157,6 +2215,30 @@ function handleBeforeAction(event, options) {
 }
 
 function handleAfterAction(event, options) {
+  if (event.action?.serialRead || typeof event.action?.openPlan==='boolean') {
+    const watchFor=state=>event.agent?state.parentPhaseWatch:state.phaseWatch;
+    const relevant=state=>{
+      const watch=watchFor(state);
+      if (!watch?.items?.[serialCheck.SERIAL] || state.storageError) return false;
+      return event.action.serialRead ? !watch.checks && state.serialRead!==event.action.serialRead : !event.agent;
+    };
+    if (!relevant(scopedState.read(event,options))) return none();
+    return scopedState.update(event,options,state=>{
+      if (!relevant(state)) return none();
+      if (event.action.serialRead) state.serialRead=event.action.serialRead;
+      else if (event.action.openPlan) state.phaseWatch.openPlan=event.turnId;
+      else delete state.phaseWatch.openPlan;
+      return none();
+    });
+  }
+  if (event.action?.check && !event.agent && event.host?.family === 'codex') {
+    const watch = scopedState.read(event, options).phaseWatch;
+    if (!watch?.checks?.[event.action.check.key]) return none();
+    return scopedState.update(event, options, state => {
+      serialCheck.finish(state.phaseWatch, event.action.check);
+      return none();
+    });
+  }
   if (isNativeReply(event.action)) {
     const gate = options.approvalGate;
     if (!gate) return none();
@@ -4111,7 +4193,7 @@ function view(scope, state, parent) {
   if (storageError) return { ...state, scope, storageError };
   try {
     return currentTask({
-      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      ...state, scope, parentPhaseWatch: parent.phaseWatch, parentContract: parent.contract, childContract: state.contract,
       delegation: stateStore.childDelegation(parent, state, scope),
       contract: effectiveChildContract(parent.contract, state.contract)
     });
@@ -4174,6 +4256,8 @@ function update(event, options, callback, delegationOnly = false) {
       }
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
+      if (!scope.child && current.phaseWatch) state.phaseWatch = current.phaseWatch;
+      if (current.serialRead) state.serialRead = current.serialRead;
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
       if (current.promptTurnKey) state.promptTurnKey = current.promptTurnKey;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
@@ -4187,6 +4271,525 @@ function update(event, options, callback, delegationOnly = false) {
 }
 
 module.exports = { ScopedStateUnavailableError, resolve, read, update, updateDelegation, effectiveChildContract };
+
+},
+"src/serial-check.cjs": function(module, exports, __require) {
+'use strict';
+
+const {createHash} = require('node:crypto');
+const digest = text => createHash('sha256').update(text).digest('hex');
+const SERIAL = digest('rule\0serial');
+const DIGEST = /^[a-f0-9]{64}$/;
+const direct = /(?:^|[;\n]|&&|\|\|)\s*(?:&\s+)?(?:(?:["']?[^'";\r\n|&]*[\\/])?(?:[a-z0-9_-]+[-_])?(?:regression|verify|test|tests|acceptance)(?:[-_][\w-]+)?\.(?:ps1|cmd|sh)["']?|(?:node(?:\.exe)?\s+--test|(?:npm|pnpm|yarn|cargo|go|dotnet)\s+(?:run\s+)?test|(?:python(?:3)?(?:\.exe)?\s+-m\s+)?(?:pytest|unittest)|(?:python(?:3)?|\$py)\s+(?:\S+[\\/])?manage\.py\s+test))(?=\s|;|$)/i;
+const handoff = /^(?:(?:collaboration|multi_agent_v1)\.?)?(?:spawn_agent|send_message|followup_task|send_input|resume_agent|Agent)$/;
+const NEXT = /^(?:(?:please|now|also)\s+)*(?:(?:start|begin|work on|implement|investigate|research|look into|review|tackle|move on to|proceed to|take on)\s+(?:the\s+)?(?:next|another|second|later|subsequent|unrelated)\s+(?:independent\s+)?(?:item|outcome|phase|deliverable|feature|task|ticket|issue)\b|(?:in parallel|while .{1,80}?(?:runs?|pending|testing))[,: ]+.{0,35}\b(?:next|another|separate) (?:item|task|feature|issue)\b)|^(?:(?:请|现在|你|同时|先|顺便|并行|直接|提前|开始|去|处理|调查|查一下|研究|开发|实现|做|推进|进入|切到|看看|核对|接手|负责|解决)\s*)+(?:下一(?:个|项|阶段)|另一个(?:问题|任务|需求)|第二项|后面的任务)/i;
+
+function checkId(tool, args, id) {
+  if (!id || !['Bash','exec_command','shell_command'].includes(tool)) return null;
+  const cmd = args?.command ?? args?.cmd;
+  return typeof cmd === 'string' && direct.test(cmd) ? digest('call\0'+id) : null;
+}
+
+function finished(tool, input, id, response) {
+  const check = checkId(tool, input, id);
+  const wait = tool === 'write_stdin' && input?.session_id != null;
+  if (!check && !wait) return null;
+  if (!response || typeof response !== 'object' || response.error || response.isError) return null;
+  const pending = response.session_id;
+  const exit = response.exit_code ?? response.exitCode;
+  const key = wait ? digest('process\0'+input.session_id) : check;
+  if (pending != null && !/^[0-9]+$/.test(String(pending))) return null;
+  if (pending != null) return {key, pending:digest('process\0'+pending)};
+  // A reply to a write may be just a progress sample.
+  if (exit == null || !/^-?\d+$/.test(String(exit))) return null;
+  return { key, failed: Number(exit) !== 0 };
+}
+
+function validate(checks) {
+  if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return {};
+  return Object.fromEntries(Object.entries(checks).filter(([k,v]) => DIGEST.test(k)
+    && typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v)));
+}
+
+// Retain only an unambiguous item number from a test invocation or its
+// redirected QA log. It expires with the check, including after a process handoff.
+function checkItem(input) {
+  const cmd = input?.command ?? input?.cmd;
+  if (typeof cmd !== 'string') return undefined;
+  const matches = cmd.matchAll(/(?:\b(?:item|task|issue|ticket|step)[-_\s]+#?(\d{1,9})\b|第\s*(\d{1,9})\s*项|>\s*["']?(?:[^;"'\r\n|<>]*[\\/])?(?:(\d{1,9})[-_][\w-]+|cross[-_]?(\d{1,9})[a-z]?)\.log\b)/gi);
+  const ids = new Set(Array.from(matches, m => m[1] || m[2] || m[3] || m[4]));
+  return ids.size === 1 ? [...ids][0] : undefined;
+}
+
+function checkItems(watch, checks) {
+  const entries = Object.keys(checks).flatMap(k => {
+    const item = watch?.checkItems?.[k];
+    return typeof item === 'string' && /^\d{1,9}$/.test(item) ? [[k,item]] : [];
+  });
+  return entries.length ? {checkItems:Object.fromEntries(entries)} : {};
+}
+
+function commandTag(input) {
+  return digest('command\0' + (input.command ?? input.cmd).trim());
+}
+
+function begin(watch, turn, key, input) {
+  if (!watch?.items?.[SERIAL] || !turn || !key) return;
+  watch.checks = {...validate(watch.checks), [key]: turn};
+  watch.checkTags = {...watch.checkTags, [key]:commandTag(input)};
+  const item = checkItem(input);
+  if (item) watch.checkItems = {...watch.checkItems, [key]: item};
+}
+
+function finish(watch, receipt) {
+  const checks = validate(watch?.checks);
+  if (!receipt || !checks[receipt.key]) return;
+  const turn = checks[receipt.key], item = watch.checkItems?.[receipt.key];
+  const tag = watch.checkTags?.[receipt.key];
+  if (receipt.turn && (receipt.turn !== turn || receipt.tag !== tag)) return;
+  delete checks[receipt.key];
+  if (watch.checkTags) delete watch.checkTags[receipt.key];
+  if (receipt.pending) {
+    checks[receipt.pending] = turn;
+    if (item) watch.checkItems[receipt.pending] = item;
+    if (tag) watch.checkTags[receipt.pending] = tag;
+  } else if (receipt.failed) {
+    watch.failedCheck = turn;
+    if (tag) watch.failedItems = {...watch.failedItems, [tag]:item || '-'};
+  } else if (tag && watch.failedItems?.[tag]) {
+    delete watch.failedItems[tag];
+    if (!Object.keys(watch.failedItems).length) {
+      delete watch.failedItems;
+      delete watch.failedCheck;
+    }
+  }
+  if (Object.keys(checks).length) watch.checks = checks;
+  else {
+    delete watch.checks;
+    delete watch.checkTags;
+  }
+  const retained = checkItems(watch, checks);
+  if (retained.checkItems) watch.checkItems = retained.checkItems;
+  else delete watch.checkItems;
+}
+
+const numbered = /\b(?:item|issue|task|ticket|step|feature|phase)\s*[-_#]?\s*(\d+)\b|第?\s*(\d+)\s*(?:项|步|阶段|号任务)/ig;
+const order = /\b(?:while|meanwhile|concurrently|in parallel|before|simultaneously|in the meantime)\b|并行|同时|期间|之前|趁着|提前|还没|未完成/i;
+const nextSubject = /\b(?:next|another|subsequent|unrelated|later|second|separate)\s+(?:independent\s+)?(?:task|item|issue|phase|feature|ticket|deliverable|outcome)\b|下一(?:个|项|阶段)|另一个(?:问题|任务|需求)|第二项|后面的任务/i;
+const work = /\b(?:start|begin|prepare|inspect|implement|work on|tackle|investigate|research|develop|move on to|proceed to|take on|build|fix|review|implementing)\b|开始|推进|开发|进入|调查|实现|处理|修复|接手|去做|提前做|解决|并行做|准备|预研|预查/i;
+const current = /\b(?:current|same|this) (?:item|task|issue|test|failure|check|verification|regression)\b|当前(?:项|任务|测试|问题|回归)|本项|这项|同一项/i;
+
+const diagnostic = /\b(?:inspect|investigate|diagnose|debug|triage|trace|reproduce|analy[sz]e|locate|identify|review|verify|check|test|retest)\b|排查|定位|复现|诊断|检查|复核|验证|复测|自查|核对/i;
+const failure = /\b(?:fail(?:ure|ing|ed|ures)?|regression|error|exception|traceback|fault|timeout)\b|失败|报错|故障|异常|回归|超时/i;
+const change = /\b(?:implement(?:ing)?|build|develop|create|start|begin|work on|move on to|proceed to|take on|add|edit|change|modify|ship|deploy)\b|并行做|先做|去做|开发|实现|新增|开始|推进|启动|进入|接手|改动|修改|提交|发布/i;
+const negative = /^(?:(?:please|and)\s+)*(?:do not|don't|never|avoid|without|must not|should not|hold off|not yet|defer|skip|until)\b|^(?:请)?(?:不要|禁止|别去|先别|不许|暂缓|不得|暂停|不能|等到|不改|无需)/i;
+
+function requests(text) {
+  if (typeof text !== 'string') return [];
+  // A request for help remains a request when worded as a question.
+  return text.split(/[\n。；;，,?？]|[.!]\s+|\b(?:but|instead|and then)\b|但是/i)
+    .map(x=>x.trim()).filter(x=>x && !negative.test(x));
+}
+
+function itemNumbers(text) {
+  return new Set(Array.from(text.matchAll(numbered), m=>m[1] || m[2]));
+}
+
+// A mention of the current *test* can be timing information rather than the
+// target of an assignment. Check the requested item before granting support.
+function scopedHelp(text, active) {
+  const clauses = requests(text);
+  const request = clauses.join(' ');
+  const numbers = itemNumbers(request);
+  if (!request || nextSubject.test(request) || numbers.size > 1) return false;
+  if (numbers.size) {
+    const id = [...numbers][0];
+    if (active.size && !active.has(id)) return false;
+    if (!active.has(id) && order.test(request)) return false;
+    if (active.has(id) && (work.test(request) || diagnostic.test(request))) return true;
+    if (change.test(request)) return false;
+  }
+  return current.test(request) || (diagnostic.test(request) && failure.test(request) && !change.test(request));
+}
+
+function laterWork(text, pending, active = new Set()) {
+  const clauses = requests(text);
+  const request = clauses.join(' ');
+  const numbers = itemNumbers(request);
+  const simultaneous = order.test(request);
+  if (numbers.size > 1 && simultaneous && (work.test(request) || change.test(request))) return true;
+  const inScope = pending && numbers.size > 0 && scopedHelp(request,active);
+  return clauses.some(clause => {
+    if (NEXT.test(clause)) return true;
+    if (!work.test(clause) && !change.test(clause) && !diagnostic.test(clause)) return false;
+    if (nextSubject.test(clause)) return true;
+    if (!itemNumbers(clause).size) return false;
+    if (simultaneous && !active.has([...numbers][0])) return true;
+    return pending && !inScope;
+  });
+}
+
+// Every query must independently identify a failure or a current reference.
+// Explicit future subjects override diagnostic vocabulary.
+function diagnosticSearch(name, input, targets) {
+  if (input?.image_query?.length || input?.literature_search_query?.length) return false;
+  const queries = name === 'web_search' ? [{q:input?.query}] : input?.search_query;
+  return Array.isArray(queries) && queries.length && queries.every(item => {
+    const q = item?.q;
+    if (typeof q !== 'string' || nextSubject.test(q) || laterWork(q,true,targets)) return false;
+    const error = /\b(?:[A-Z][\w.]{2,}(?:Error|Exception)|E[A-Z]{3,}|TS\d{4}|E\d{4})\b/;
+    const numbers = itemNumbers(q);
+    if ([...numbers].some(n=>!targets.has(n))) return false;
+    const reference = /\b(?:documentation|reference|docs?|specification|manual|API|guide)\b|文档|资料|规范|手册|参考/i.test(q);
+    if (reference && !change.test(q) && (current.test(q) || numbers.size===1)) return true;
+    return error.test(q) || (current.test(q) && /fail(?:ure|ing|ed)?|error|exception|traceback|timeout|diagnos|失败|错误|报错|异常|超时|排查/i.test(q));
+  });
+}
+
+// A message to a running thread can launch work just like a new turn. Allow
+// status, pauses and narrowly scoped continuations, never a mixed assignment.
+function pendingRequest(text,targets) {
+  // A timing clause such as "while the current test runs" is not the subject.
+  const request=text.replace(/\b(?:while|until|during|before)\s+(?:the\s+)?(?:current|this|same)\s+(?:verification|check|regression|test|task|item)(?:\s+(?:is\s+)?(?:running|runs|finishes|completes|ends|pending))?\b/ig,' ')
+    .replace(/(?:在|趁)?当前(?:项|回归|测试|检查|验证)(?:运行|执行|结束|完成)?(?:期间|时|前|之前|中)/g,' ');
+  // Split coordinated imperatives before evaluating the target. Keep noun
+  // lists and diagnostic steps (inspect a trace and review its logs) together.
+  const separated=request
+    .replace(/\b(?:and|then|also|plus|meanwhile|as well as)\s+(?=(?:(?:please|also|then|separately)\s+)*(?:implement|build|develop|create|start|begin|prepare|work on|add|edit|change|modify|ship|deploy|fix|diagnose|check|inspect|review|investigate|tackle|take on|move on to|proceed to|do not|don't)\b)/gi,';')
+    .replace(/(?:然后|同时|以及|另外|顺便|再去|并且|并|再)(?=(?:请|先|顺便|另外|独立|再|去)*(?:开发|实现|启动|新增|开始|推进|创建|修改|修复|提交|发布|处理|解决|接手|排查|核对|检查|复核|不要|禁止))/g,';');
+  if (coordination(separated)) return {help:true,extra:false};
+  const clauses=requests(separated);
+  const help=scopedHelp(separated,targets);
+  const extra=clauses.some(part=>{
+    if (!change.test(part) && !work.test(part) && !/创建/.test(part)) return false;
+    if (/\b(?:unrelated|independent|separate|another)\b|另一个|独立(?:的)?(?:开发|实现|.{0,16}(?:模块|功能|项目|需求))|无关/i.test(part) &&
+        (change.test(part)||/\bfix\b|创建|修复/i.test(part))) return true;
+    if (scopedHelp(part,targets)) return false;
+    // A supporting read can refer back to the failure in a previous clause.
+    if (help && diagnostic.test(part) && !change.test(part) &&
+        !nextSubject.test(part) && !itemNumbers(part).size &&
+        /\b(?:logs?|traces?|stack|output|results?|errors?|cause|symptoms?|diagnostics?|failure|tests?)\b|日志|堆栈|报错|失败|原因|结果|测试|复现/i.test(part)) return false;
+    return true;
+  });
+  return {help:help&&!extra,extra};
+}
+function coordination(text) {
+  const parts = text.split(/[\n。；;，,]|[.!]\s+|\b(?:but|instead|and then|then)\b|但是|然后/i)
+    .map(s=>s.trim()).filter(Boolean);
+  return parts.length>0 && parts.every(s=>{
+    if (negative.test(s) && !/\b(?:and|also)\s+(?:start|implement|build|investigate|prepare|review)\b|并(?:开始|实施|处理)/i.test(s)) return true;
+    if (/^(?:(?:请问?|目前|现在|当前|的|任务|工作|这项|本项|还|整体|最新|是|有){0,6})(?:进度|进展|状态)(?:如何|怎样|怎么样|呢|到哪了|到哪里了|是什么|了吗|吗|了)?[?？!！。.]?$/.test(s)) return true;
+    if (change.test(s) || work.test(s) || diagnostic.test(s)) return false;
+    return /^(?:(?:please|and|just|only)\s+)*(?:stop|pause|hold|stand by|wait|acknowledged|thanks|status\b|(?:report|send|share|give|what is|what's|any)\b.*\b(?:progress|status|updates?|results?)\b|continue (?:the )?(?:authorized|assigned|existing|ongoing)\b)|^(?:请|仅|只|先)*(?:停止|暂停|待命|等候|收到|谢谢|汇报|报告|同步|进度|状态|继续原(?:任务|核查))/i.test(s);
+  });
+}
+
+function decision(event, watch, prior) {
+  if (!watch?.items?.[SERIAL] || watch.items[SERIAL] === '~') return null;
+  const {name,input} = event.action;
+  const checks = validate(watch.checks);
+  const pending = Object.keys(checks).length > 0 || Boolean(watch.failedCheck);
+  const targets = new Set(Object.values(checkItems(watch, checks).checkItems || {}));
+  for (const item of Object.values(watch.failedItems || {})) if (item !== '-') targets.add(item);
+  const survey = pending && __require("src/serial-source.cjs").sourceSurvey(name, input, targets, {turn:event.turnId,cwd:event.action.cwd,prior});
+  const board = name === 'mcp__codex_multimodel_subagent_router__router_swarm_board' && input?.action === 'assign';
+  const thread = /^mcp__codex_app__(?:create_thread|send_message_to_thread)$/.test(name);
+  const message = thread ? input?.prompt ?? input?.message ?? input?.text : board
+    ? [input.brief, input.scope, input.acceptance].flat().filter(s=>typeof s === 'string').join('\n')
+    : input?.message ?? input?.prompt ?? input?.task;
+  const completing = /^(?:goals(?:__|\.)?)?update_goal$/.test(name) && input?.status==='complete';
+  if (completing && (pending || watch.openPlan===event.turnId && !!event.turnId)) {
+    return {outcome:'deny_and_explain',family:'S',reasonCode:'SERIAL_DELIVERY_REQUIRED',
+      explanation:'Current verification or planned acceptance is still open.',
+      nextStep:'Check the outstanding result, finish or explicitly reconcile the remaining plan, then complete the goal.'};
+  }
+  const dispatch = (board || thread || handoff.test(name)) && typeof message === 'string';
+  const launch = board || thread || handoff.test(name) && !name.endsWith('send_message');
+  const support = pending && dispatch ? pendingRequest(message,targets) : null;
+  const currentHelp = support?.help;
+  const active = name === 'update_plan' && Array.isArray(input?.plan)
+    ? input.plan.filter(x=>x?.status==='in_progress') : [];
+  // A bare readiness question to a running sibling neither starts a turn
+  // nor assigns work. Never apply this exception to spawn, follow-up or chat.
+  const readiness = dispatch && name.endsWith('send_message') &&
+    /^(?:can|could|would) you (?:begin|start) (?:the )?next (?:item|phase|task)\s*\?$/i.test(message.trim());
+  const requestsNext = dispatch && !readiness && (laterWork(message,pending,targets) ||
+    support?.extra && (launch || board || /^(?:please |could you |can you )?(?:check|diagnose|review|report|start|implement|build|while|inspect|investigate|fix|wait|pause|hold)\b|^(?:请|先|排查|复核|核对|检查|当前|在当前|暂停|开发|实现)/i.test(message.trim())))
+    || active.some(s=>laterWork(s.step,pending,targets));
+  // A search is deferrable while the current verification is still running.
+  // Direct references, local reads, corrections and status checks stay available.
+  const search = /^(?:webrun|web__run|web\.run|web_search)$/.test(name)
+    && (name === 'web_search' || input?.search_query?.length || input?.image_query?.length || input?.literature_search_query?.length);
+  // The host may redact a launch message. Do not infer that an unidentified
+  // new assignment belongs to this item while a test is still outstanding.
+  if (!survey && !requestsNext && !(pending && ((search && !diagnosticSearch(name,input,targets)) || launch && !currentHelp)) && active.length <= 1) return null;
+  return {outcome:'deny_and_explain',family:'S',reasonCode:'SERIAL_DELIVERY_REQUIRED',
+    explanation:'Serial delivery requested in turn '+watch.items[SERIAL]+'. '+
+      (pending?'The current verification is still running.':'This action explicitly starts another outcome.'),
+    nextStep:survey ? 'Defer the separate source survey until verification finishes. For a multi-file investigation of this check, name the relevant file in a diagnostic comment, e.g. # diagnose current failure in parser.py. Keep unrelated reads separate.' : 'Finish and verify the current item. After verification, send the specific released item by name. Current-item tests, corrections and status checks can continue.'};
+}
+module.exports = {checkId, commandTag, finished, validate, checkItems, begin, finish, decision, SERIAL};
+
+},
+"src/serial-policy.cjs": function(module, exports, __require) {
+'use strict';
+
+const serial = __require("src/serial-check.cjs");
+const TURN = /^[a-zA-Z0-9_-]{1,128}$/;
+// Keep these as exact, standalone user messages. A mention in a code fence,
+// a question, or quoted instructions from a worker cannot lift a hold.
+const instructions = new Map([
+  ['one item at a time', [serial.SERIAL, true]],
+  ['一项一项解决，修好一项自查一项', [serial.SERIAL, true]],
+  ['end serial verification', [serial.SERIAL, false]],
+  ['解除逐项验收', [serial.SERIAL, false]]
+]);
+
+function decode(raw) {
+  if (!raw?.items || typeof raw.items !== 'object') return;
+  const items = {};
+  for (const key of [serial.SERIAL]) {
+    if (typeof raw.items[key] === 'string' && TURN.test(raw.items[key])) items[key] = raw.items[key];
+  }
+  if (!Object.keys(items).length) return;
+  const watch = {items};
+  if (items[serial.SERIAL]) {
+    const checks = serial.validate(raw.checks);
+    if (Object.keys(checks).length) Object.assign(watch, {checks}, serial.checkItems(raw, checks));
+    for (const [key,tag] of Object.entries(serial.validate(raw.checkTags))) {
+      if (checks[key] && /^[a-f0-9]{64}$/.test(tag)) (watch.checkTags ||= {})[key] = tag;
+    }
+    for (const [tag,item] of Object.entries(serial.validate(raw.failedItems))) {
+      if (/^(?:-|[0-9]{1,9})$/.test(item)) (watch.failedItems ||= {})[tag] = item;
+    }
+    for (const field of ['failedCheck', 'openPlan']) {
+      if (typeof raw[field] === 'string' && TURN.test(raw[field])) watch[field] = raw[field];
+    }
+  }
+  return watch;
+}
+
+function prompt(event, state) {
+  if (!event.userMessageId || event.agent || state.scope?.child || event.host?.family !== 'codex' || !event.turnId
+      || !TURN.test(event.turnId) || !['guard','lock'].includes(state.contract.level)) return;
+  const rule = instructions.get(event.prompt.trim().toLowerCase().replace(/[.。]$/, ''));
+  if (!rule) return;
+  const [key, hold] = rule;
+  const watch = state.phaseWatch || {items:{}};
+  if (hold) watch.items[key] = event.turnId;
+  else delete watch.items[key];
+  state.phaseWatch = decode(watch);
+  const target = 'serial verification';
+  return 'Codex ' + target + (hold ? ' enabled.' : ' cleared.') + ' Other limits still apply.';
+}
+
+function enforced(event, state) {
+  if (event.host?.family !== 'codex' || state.storageError ||
+      !['guard','lock'].includes(state.contract.level) || state.contract.mode === 'unconfirmed') return;
+  const child = Boolean(event.agent || state.scope?.child);
+  if (child && (!event.agent || !state.scope?.available)) return;
+  const watch = child ? state.parentPhaseWatch : state.phaseWatch;
+  if (!watch) return;
+  return serial.decision(event, watch, state.serialRead);
+}
+
+module.exports = { decode, prompt, enforced };
+
+},
+"src/serial-receipts.cjs": function(module, exports, __require) {
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { checkId, commandTag } = __require("src/serial-check.cjs");
+
+// Some Codex builds send stdout to PostToolUse even for asynchronous
+// commands. Only a structured command completion can stand in for an exit.
+// Never parse stdout, follow a path supplied by a tool or persist log text.
+function completions(event, watch) {
+  const session = event.sessionId;
+  const file = event.host?.transcriptPath;
+  if (!watch?.checks || !watch.checkTags || typeof file !== 'string' ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(session) ||
+      !path.isAbsolute(file) || /^[\\/]{2}/.test(file) ||
+      !path.basename(file).endsWith('-'+session+'.jsonl')) return [];
+  let fd;
+  try {
+    const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    if (!path.isAbsolute(home) || /^[\\/]{2}/.test(home)) return [];
+    const root = fs.realpathSync(path.join(home, 'sessions'));
+    const real = fs.realpathSync(file);
+    const relative = path.relative(root, real);
+    if (path.isAbsolute(relative) || relative.startsWith('..') ||
+        path.basename(real) !== path.basename(file) || fs.lstatSync(file).isSymbolicLink() ||
+        !fs.statSync(real).isFile()) return [];
+    fd = fs.openSync(real, 'r');
+    const size = fs.fstatSync(fd).size;
+    const buffer = Buffer.alloc(Math.min(size, 512 * 1024));
+    const offset = size - buffer.length;
+    const count = fs.readSync(fd, buffer, 0, buffer.length, offset);
+    const lines = buffer.toString('utf8', 0, count).split('\n');
+    if (offset) lines.shift();
+    lines.pop(); // A writer may still be appending the last line.
+    const receipts = [];
+    for (const line of lines) {
+      if (!line.includes('CommandExecution')) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      const record = entry?.payload, item = record?.item;
+      if (entry?.type !== 'event_msg' || record?.type !== 'item_completed' ||
+          record.thread_id !== session || item?.type !== 'CommandExecution' ||
+          !Array.isArray(item.command) || typeof item.id !== 'string' ||
+          !Number.isSafeInteger(item.exit_code) ||
+          item.status !== (item.exit_code === 0 ? 'completed' : 'failed')) continue;
+      const input = {command:item.command.at(-1)};
+      const key = checkId('Bash', input, item.id);
+      if (key && watch.checks[key] && watch.checks[key] === record.turn_id &&
+          watch.checkTags[key] === commandTag(input)) {
+        receipts.push({key, turn:record.turn_id, tag:watch.checkTags[key], failed:item.exit_code !== 0});
+      }
+    }
+    return receipts;
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+module.exports = { completions };
+
+},
+"src/serial-source.cjs": function(module, exports, __require) {
+'use strict';
+
+// Look only at read commands. Avoid treating log text, search patterns, or a
+// quoted command printed as data as a request to open the files they mention.
+const SHELL = new Set(['Bash', 'exec_command', 'shell_command']);
+const READ = /^(?:Get-Content|gc|cat|type|head|tail|less|more|bat|sed|awk|rg|grep|grep\.exe|findstr|Select-String|sls|git\s+grep)\b/i;
+const SEARCH = /^(?:rg|grep|findstr|Select-String|sls|git\s+grep)\b/i;
+const SOURCE = /\.(?:[cm]?[jt]sx?|pyi?|rb|php|rs|go|cs|[ch](?:pp)?|java|kt|swift|vue|svelte|html?|css|sql|ps1|sh|lua|dart|fs|scala)$/i;
+const TEST = /(?:^|[\\/_.-])(?:tests?|specs?|fixtures?|check|regression|verify|acceptance|diagnostics?)(?:[\\/_.-]|$)/i;
+const ERROR = /\b(?:[A-Z]\w*(?:Error|Exception)|E[A-Z]{3,}|TS\d{4})\b/;
+const FAILURE = /\b(?:traceback|assertion|stacktrace|failed|failures?|errors?|exceptions?|timeout|regression|test_\w+)\b|异常|失败|报错|堆栈|回归/i;
+const TAG = /(?:^|[\\/_.-])(?:item|step|task|ticket|issue)[-_](\d{1,9})(?=$|[\\/_.-])|第\s*(\d{1,9})\s*项/ig;
+const DIAG = /diagnos|inspect|debug|trace|verify|triage|investigat|reproduc|排查|诊断|复现|定位|核对|调试|检查|验证/i;
+const SAME = /\b(?:this|current|same)\s+(?:test|check|verification|item|issue|failure|regression|task)\b|当前(?:项|任务|验证|检查|测试|回归|问题)|本项|这项/i;
+
+function split(text) {
+  const parts = [], notes = [];
+  let words = [];
+  for (const m of text.matchAll(/"(?:[^\x22\x60\\]|[\x60\\][\s\S])*"|'(?:[^']|'')*'|(?:^|(?<=\s))#[^\n]*|[;\n|&]|[^\s'";|&]+/g)) {
+    const token = m[0];
+    if (/^[;\n|&]$/.test(token)) {
+      if (words.length) parts.push(words);
+      words = [];
+    } else if (token.startsWith('#')) notes.push(token);
+    else words.push(token.replace(/^(['"])([\s\S]*)\1$/,'$2'));
+  }
+  if (words.length) parts.push(words);
+  return {parts, notes};
+}
+
+function readWords(tokens) {
+  // PowerShell permits both attached and detached assignment/group tokens.
+  if (!/^\$(?:[\w]+:)?\w+(?:=|$)/.test(tokens[0])) return tokens;
+  const prefix=tokens.slice(0,4).join(' ');
+  if (!/^\$[\w:]+\s*=/.test(prefix)) return tokens;
+  const words=tokens.slice();
+  const packed=words.shift().replace(/^\$[\w:]+/, '');
+  if (packed) words.unshift(packed);
+  if (!words[0]?.startsWith('=')) return tokens;
+  words[0]=words[0].slice(1);
+  while (words.length && /^(?:@?\()*$/.test(words[0])) words.shift();
+  if (words.length) words[0]=words[0].replace(/^(?:@?\()+/,'');
+  return words;
+}
+
+function sourceSurvey(name, input, active, context = {}) {
+  if (!SHELL.has(name)) return false;
+  const cmd = input?.command ?? input?.cmd;
+  if (typeof cmd !== 'string' || !cmd) return false;
+  const {parts, notes} = split(cmd);
+  // An assertion of purpose alone cannot turn a survey into diagnostics.
+  // Match a concrete source file in the request, including explicitly named tests, excluding logs.
+  const anchors = new Set();
+  let foreign = false;
+  for (const note of notes) {
+    if (!DIAG.test(note)) continue;
+    const ids = Array.from(note.matchAll(/\b(?:item|issue|step|task)\s*[-_#]?\s*(\d+)|第\s*(\d+)\s*项/ig), m=>m[1]||m[2]);
+    if (ids.some(n=>active.size && !active.has(n))) foreign=true;
+    if (/\bnext (?:item|task|feature)\b|下一项|下一个任务/i.test(note)) foreign=true;
+    if (!SAME.test(note) && !ids.some(n=>active.has(n))) continue;
+    for(const match of note.matchAll(/[\w.-]+\.[a-z]{1,6}\b/ig)){
+      if (SOURCE.test(match[0])) anchors.add(match[0].toLowerCase());
+    }
+  }
+  const files = new Set(), searches = new Set();
+  let discovery = false, inventory = false, wide = false, anyRead = false;
+  const actual=new Set(), scope=new Set();
+  let finite=true;
+  for (const tokens of parts) {
+    const words=readWords(tokens);
+    if (!words.length) continue;
+    const tool = words[0].toLowerCase()==='git' ? words.slice(0,2).join(' ').toLowerCase() : words[0];
+    if (!READ.test(tool)) {
+      if (!/^(?:Select-Object|Select|Get-ChildItem|Format-Table|Out-String)$/i.test(tool)) finite=false;
+      continue;
+    }
+    anyRead = true;
+    const search = SEARCH.test(tool);
+    const args = words.slice(tool==='git grep'?2:1);
+    let pattern = '', paths = [], glob = false;
+    for (let i=0; i<args.length; i++) {
+      const w=args[i];
+      if (search && /^(-g|--glob|--type|-t|--iglob)$/i.test(w)) {glob=true; scope.add('glob:' + args[++i]); continue;}
+      if (/^(?:-First|-Skip|-Last|-Tail|-Head|-TotalCount|-Encoding|-Context|-A|-B|-C|--max-count|-m)$/.test(w)) {i++; continue;}
+      if (/^-Pattern$/i.test(w)) {pattern=args[++i]||''; continue;}
+      if (/^-/.test(w)) continue;
+      if (search && !pattern && !args.includes('--files') && !/^(Select-String|sls)$/i.test(tool)) {pattern=w; continue;}
+      paths.push(...w.split(','));
+    }
+    const local = new Set();
+    if (!paths.length) finite=false;
+    for (const raw of paths) {
+      const p=raw.replace(/\)+$/,'');
+      if (!p) continue;
+      if (/[$*?]/.test(p) || !/\.[\w-]+$/.test(p)) finite=false;
+      else if (!/\.(?:log|out|err|trace|trx|tap)$/i.test(p)) scope.add(p.replace(/\\/g,'/'));
+      if (/\.(log|out|err|trace|trx|tap)$/i.test(p)) continue;
+      const ids=Array.from(p.matchAll(TAG),m=>m[1]||m[2]);
+      if (active.size && ids.some(n=>!active.has(n))) return true;
+      if (SOURCE.test(p)) actual.add(p.toLowerCase().replace(/\\/g,'/'));
+      if (ids.length || TEST.test(p) || !SOURCE.test(p)) continue;
+      local.add(p.toLowerCase().replace(/\\/g,'/'));
+    }
+    if (search && (ERROR.test(pattern) || FAILURE.test(pattern))) continue;
+    for (const p of local) files.add(p);
+    if (!search || (!local.size && paths.length && paths.every(p=>TEST.test(p)||/\.(?:log|out|err)$/i.test(p)))) continue;
+    if (pattern) searches.add(pattern);
+    if (glob && pattern.includes('|') || /^(?:\^)?(?:def|class|function|interface|struct)(?:\s*\||\s*$)/.test(pattern)) inventory=true;
+    if (glob || /\b(?:def|class|function|interface|struct)\b/.test(pattern)) discovery=true;
+    if (local.size>=3 && pattern.split('|').length>=4) wide=true;
+  }
+  // Keep only a bounded fingerprint. A different child, turn, directory, file
+  // set, numbered item, or glob cannot borrow the prior successful read.
+  if (finite && !foreign && actual.size>=2 && scope.size<=12 && context.turn && context.cwd) {
+    const key=require('node:crypto').createHash('sha256').update(JSON.stringify(
+      [context.turn,context.cwd,input.workdir||'',...Array.from(scope).sort()])).digest('hex');
+    if (context.prior===key) return false;
+    context.key=key;
+  }
+  const focused = [...actual].some(p=>anchors.has(p.split('/').pop()));
+  if (!anyRead || focused && !foreign) return false;
+  // Several independent lookups or a broad inventory of definitions. A
+  // single file, a symbol lookup, and checking test/log output stay usable.
+  return foreign || wide || (files.size>=3 && (inventory || searches.size>=2)) ||
+    (searches.size>=2 && discovery && (files.size>=2 || searches.size>=3));
+}
+
+module.exports = {sourceSurvey};
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {
@@ -4651,6 +5254,8 @@ function normalizeState(parsed, facts) {
     || directiveError === null && source.directiveError !== null;
   const live = isLiveApproval(source.actionApproval, facts);
   return {
+    ...(source.phaseWatch ? { phaseWatch: __require("src/serial-policy.cjs").decode(source.phaseWatch) } : {}),
+    ...(typeof source.serialRead === 'string' && /^[a-f0-9]{64}$/.test(source.serialRead) ? { serialRead: source.serialRead } : {}),
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
     ...(source.delegationByAgent ? {
       delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)

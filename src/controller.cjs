@@ -1,5 +1,8 @@
 'use strict';
 
+const phase = require('./serial-policy.cjs');
+const serialCheck = require('./serial-check.cjs');
+
 const { defaultContract, intersectPolicy, parseContractPrompt, requestsTaskSwitch, widensFileBoundary } = require('./contracts.cjs');
 const { canTightenRepeatedSwitch, deliveryKey, isUserMessage, switchTask } = require('./task-switch.cjs');
 const { contractContext, decisionMessage, decisionResponse, runtimeCommand, runtimeResultText, statusText, timelineText, latestText } = require('./control-format.cjs');
@@ -222,6 +225,8 @@ function handlePrompt(event, state, options = {}) {
     const notice = switchTask(event, state, parsed.contract);
     const reply = contractContext(state.contract, state.delegation, 'active', state.directiveWarning);
     if (notice) return promptNotice(notice, context(reply));
+    delete state.phaseWatch;
+    delete state.serialRead;
     state.lastPromptContext = reply;
     return promptNotice('Started a new task.', context(reply));
   }
@@ -238,12 +243,14 @@ function handlePrompt(event, state, options = {}) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
     state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
+  const phaseReply = phase.prompt(event, state);
   const reply = applyPromptReply(state, event.prompt, options.approvalGate);
   if (parsed.directive || parsed.correction) state.directiveError = null;
   if (parsed.directive || parsed.correction) state.directiveWarning = parsed.directive ? parsed.warning : null;
   const promptContext = contractContext(state.contract, state.delegation, 'active', parsed.warning || state.directiveWarning, state.storageError);
   const repeatedContext = state.lastPromptContext === promptContext;
   state.lastPromptContext = promptContext;
+  if (phaseReply) return context(phaseReply);
   if (reply) return context(`${promptContext}\n${reply}`);
   if (parsed.warning) return { ...context(promptContext), warning: parsed.warning };
   return repeatedContext ? none() : context(promptContext);
@@ -316,12 +323,16 @@ function handleBeforeAction(event, options) {
   }
   const legacyDelegationProtocol = !supportsLifecycleFacts(event)
     && ['delegate', 'control', 'unknown'].includes(event.action.mutability);
+  const checkId = !event.agent && event.host?.family === 'codex' && event.turnId
+    && serialCheck.checkId(event.action.name, event.action.input, event.action.id);
   const changesDelegation = event.action.mutability === 'delegate'
     || event.action.delegationLifecycleUnproven || legacyDelegationProtocol;
   const delegationCount = event.action.mutability === 'delegate'
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
+  let receipts = [];
   const evaluate = (state) => {
+    for (const receipt of receipts) serialCheck.finish(state.phaseWatch, receipt);
     const delegationLifecycleUnproven = Boolean(event.action.delegationLifecycleUnproven)
       && !(event.action.delegationTargetId && targetIsActive(state.delegation, event.action.delegationTargetId));
     const actionChangesDelegation = event.action.mutability === 'delegate'
@@ -342,7 +353,11 @@ function handleBeforeAction(event, options) {
     };
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
-    const result = decide({ contract: state.contract, action, delegation: summary, state });
+    const ordinary = decide({ contract: state.contract, action, delegation: summary, state });
+    const result = ordinary.outcome === 'allow' ? phase.enforced(event, state) || ordinary : ordinary;
+    if (checkId && result.outcome === 'allow' && ['guard','lock'].includes(state.contract.level)) {
+      serialCheck.begin(state.phaseWatch, event.turnId, checkId, event.action.input);
+    }
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
       state.delegation = applyDelegationFact(state.delegation, {
         kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
@@ -366,14 +381,22 @@ function handleBeforeAction(event, options) {
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
     else {
-      const state = scopedState.read(target, options);
-      if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
-      evaluated = evaluate(state);
+      const reconcile = !event.agent && event.host?.family === 'codex' && event.host.transcriptPath;
+      const state = !changesDelegation || reconcile ? scopedState.read(target, options) : null;
+      if (reconcile && state.phaseWatch?.checks) {
+        receipts = require('./serial-receipts.cjs').completions(event, state.phaseWatch);
+      }
+      if (receipts.length || checkId && state?.phaseWatch?.items?.[serialCheck.SERIAL]) {
+        evaluated = scopedState.update(target, options, evaluate);
+      } else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
+      else {
+        if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
+        evaluated = evaluate(state);
+      }
     }
   } catch (error) {
-    if (!changesDelegation || !isStateStorageError(error)) throw error;
+    if ((!changesDelegation && !checkId && !receipts.length) || !isStateStorageError(error)) throw error;
     let state;
     try {
       state = scopedState.read(target, options);
@@ -414,6 +437,30 @@ function handleBeforeAction(event, options) {
 }
 
 function handleAfterAction(event, options) {
+  if (event.action?.serialRead || typeof event.action?.openPlan==='boolean') {
+    const watchFor=state=>event.agent?state.parentPhaseWatch:state.phaseWatch;
+    const relevant=state=>{
+      const watch=watchFor(state);
+      if (!watch?.items?.[serialCheck.SERIAL] || state.storageError) return false;
+      return event.action.serialRead ? !watch.checks && state.serialRead!==event.action.serialRead : !event.agent;
+    };
+    if (!relevant(scopedState.read(event,options))) return none();
+    return scopedState.update(event,options,state=>{
+      if (!relevant(state)) return none();
+      if (event.action.serialRead) state.serialRead=event.action.serialRead;
+      else if (event.action.openPlan) state.phaseWatch.openPlan=event.turnId;
+      else delete state.phaseWatch.openPlan;
+      return none();
+    });
+  }
+  if (event.action?.check && !event.agent && event.host?.family === 'codex') {
+    const watch = scopedState.read(event, options).phaseWatch;
+    if (!watch?.checks?.[event.action.check.key]) return none();
+    return scopedState.update(event, options, state => {
+      serialCheck.finish(state.phaseWatch, event.action.check);
+      return none();
+    });
+  }
   if (isNativeReply(event.action)) {
     const gate = options.approvalGate;
     if (!gate) return none();

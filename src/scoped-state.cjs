@@ -62,7 +62,7 @@ function view(scope, state, parent) {
   if (storageError) return { ...state, scope, storageError };
   try {
     return currentTask({
-      ...state, scope, parentContract: parent.contract, childContract: state.contract,
+      ...state, scope, parentPhaseWatch: parent.phaseWatch, parentContract: parent.contract, childContract: state.contract,
       delegation: stateStore.childDelegation(parent, state, scope),
       contract: effectiveChildContract(parent.contract, state.contract)
     });
@@ -125,6 +125,8 @@ function update(event, options, callback, delegationOnly = false) {
       }
       // New receipts can appear on the first identified delivery. Only the
       // root can record an attempted switch, including a refusal on v4.
+      if (!scope.child && current.phaseWatch) state.phaseWatch = current.phaseWatch;
+      if (current.serialRead) state.serialRead = current.serialRead;
       if (current.promptReceipts) state.promptReceipts = current.promptReceipts;
       if (current.promptTurnKey) state.promptTurnKey = current.promptTurnKey;
       if (!scope.child && current.switchReceipts) state.switchReceipts = current.switchReceipts;
