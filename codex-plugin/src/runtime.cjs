@@ -705,7 +705,22 @@ function analyzeCodexTool(toolName, toolInput, cwd) {
     return analyzeFile({ filePath, content: inputText(toolInput), affectedPath: normalizeNativePath(filePath, cwd) });
   }
   if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return { ...analyzeShellInput(toolInput), affectedPaths: [] };
+    const command = toolInput?.command ?? (name === 'Bash' ? undefined : toolInput?.cmd);
+    const analysis = analyzeShellInput(toolInput);
+    if (typeof command === 'string' && command.length <= 262144) {
+      // A native cmd field supplies intent, never proof of a read or an approved argv.
+      if (toolInput.command === undefined) {
+        const other = analyzeShell(command);
+        analysis.hashIntent ||= other.hashIntent;
+        analysis.dependencyIntent ||= other.dependencyIntent;
+      }
+      const scripts = __require("src/script-intent.cjs");
+      analysis.hashIntent ||= scripts.scriptHashIntent(command) || scripts.invokedScript(command, cwd, toolInput.workdir);
+      if (analysis.hashIntent && __require("src/hash-comparison.cjs").isHashComparison(command, toolInput.shell)) {
+        analysis.hashComparison = true;
+      }
+    }
+    return { ...analysis, affectedPaths: [] };
   }
   return {
     mutability: classifyCodexTool(name, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: []
@@ -971,7 +986,7 @@ module.exports = { contractTransition, hostFamily, readTransition };
 const { posix } = require('node:path');
 const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
 const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
-const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
+const HASH_POLICIES = new Set(['deny', 'ask', 'allow', 'compare']);
 const SCOPE_POLICIES = new Set(['deny', 'ask', 'allow']);
 const DEFAULT_AGENT_LIMIT = Number.MAX_SAFE_INTEGER;
 
@@ -1055,6 +1070,10 @@ function parseDirective(prompt) {
         message: 'Use agents=N to set the maximum number of concurrently active subagents.'
       };
       break;
+    }
+    if (token === 'hash=compare') {
+      setField('hashPolicy', 'compare', rawToken);
+      continue;
     }
     const policy = /^(hash|deps)=(deny|ask|allow)$/.exec(token);
     if (policy) {
@@ -1284,7 +1303,10 @@ function intersectPolicy(parent, child) {
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
     agentBudget: Math.min(parent.agentBudget, child.agentBudget),
-    hashPolicy: narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
+    // Asking first and outputting only a boolean are incomparable permissions.
+    hashPolicy: [parent.hashPolicy, child.hashPolicy].includes('compare')
+      ? [parent.hashPolicy, child.hashPolicy].every(value => ['allow', 'compare'].includes(value)) ? 'compare' : 'deny'
+      : narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };
@@ -2075,6 +2097,7 @@ function handleBeforeAction(event, options) {
       legacyDelegationProtocol,
       delegationCount,
       hashIntent: Boolean(event.action.hashIntent),
+      hashComparison: event.host?.family === 'codex' && event.action.hashComparison === true,
       reachability: event.action.reachability,
       authorization: event.action.authorization,
       affectedPaths: event.action.affectedPaths,
@@ -2385,7 +2408,9 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
     );
   }
 
-  if (action.hashIntent && contract.hashPolicy !== 'allow') {
+  const comparison = contract.hashPolicy === 'compare' && action.hashComparison === true
+    && mode === 'change' && level === 'guard';
+  if (action.hashIntent && contract.hashPolicy !== 'allow' && !comparison) {
     const requiresApproval = contract.hashPolicy === 'ask';
     return decision(
       controlledOutcome(level, requiresApproval ? 'require_user_approval' : 'deny_and_explain'),
@@ -3214,16 +3239,42 @@ function unchanged(expected) {
 module.exports = { fingerprint, resolveManager, unchanged };
 
 },
+"src/hash-comparison.cjs": function(module, exports, __require) {
+'use strict';
+
+const FILE = String.raw`(?:'[A-Za-z0-9_\p{L}./\\: +@-]+'|"[A-Za-z0-9_\p{L}./\\: +@-]+"|[A-Za-z0-9_./\\:][A-Za-z0-9_\p{L}./\\:+@-]*)`;
+const HASH = String.raw`Get-FileHash\s+(?:-Algorithm\s+SHA256\s+)?(?:(?:-LiteralPath|-Path)\s+)?(${FILE})(?:\s+-Algorithm\s+SHA256)?`;
+const OPERAND = String.raw`\(\s*${HASH}\s*\)\.Hash`;
+const COMPARE = new RegExp('^' + OPERAND + '\\s*-(?:eq|ne)\\s*' + OPERAND + '$', 'iu');
+
+function isHashComparison(text, shell) {
+  if (typeof text !== 'string' || text.length > 4096 || /[\r\n]/.test(text)) return false;
+  if (shell && !/(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/i.test(shell)) return false;
+  const match = COMPARE.exec(text.trim());
+  if (!match) return false;
+  return match.slice(1).every(value => {
+    const file = value.replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+    return !file.startsWith('/') && !file.includes(':') && !file.startsWith('-')
+      && !file.split('/').some(part => part === '..' || !part || /[. ]$/.test(part) && part !== '.');
+  });
+}
+
+module.exports = { isHashComparison };
+
+},
 "src/hash-intent.cjs": function(module, exports, __require) {
 'use strict';
 
 const { analyzeShell } = __require("src/shell-analysis.cjs");
 
-const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
-const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
+const CODE_PATH = /\.(?:[cm]?[jt]sx?|pyw?|ps1|psm1|bash|sh|go|rs|java|kt|cs|php|rb|c|cc|cpp|h|hpp)$/i;
+const HASH_API = /\b(?:createHash|createHmac)\s*\(|\bcrypto\.subtle\.digest\s*\(|\bhashlib\.(?:file_digest|new|md5|sha1|sha224|sha256|sha384|sha512|blake2[bs])\s*\(|\bMessageDigest\.getInstance\s*\(|\bDigestUtils\.[A-Za-z0-9_]+\s*\(|\bsha(?:1|256|512)\.(?:New|Sum\w*)\s*\(|\b(?:bcrypt|argon2)\.hash\s*\(|\bpassword_hash\s*\(|\bPasswordHasher\s*\(/i;
 
 function containsHashApi(text) {
-  return HASH_API.test(String(text || ''));
+  const source = String(text || '');
+  return HASH_API.test(source) || /\b(?:Get-FileHash|sha(?:1|224|256|384|512)sum|md5sum|shasum|b2sum)\b|\b(?:certutil\s+-hashfile|openssl\s+dgst)\b/i.test(source)
+    || /\b(?:file_digest|md5|sha(?:1|224|256|384|512)|blake2[bs])\s*\(/i.test(source)
+    || /\bfrom\s+hashlib\s+import\s+\w+\s+as\s+(\w+)\b[\s\S]*?\b\1\s*\(/.test(source);
 }
 
 function fileHashIntent(filePath, content) {
@@ -3233,7 +3284,13 @@ function fileHashIntent(filePath, content) {
 function patchHashIntent(patch) {
   const added = String(patch || '').split(/\r?\n/)
     .filter((line) => /^\+(?!\+\+)/.test(line)).join('\n');
-  return containsHashApi(added);
+  const code = String(patch || '').split(/^\*\*\* (?:Add|Update|Delete) File: /m);
+  if (code.length === 1) return containsHashApi(added);
+  return code.slice(1).some(part => {
+    const [file,...lines]=part.split(/\r?\n/);
+    const additions=lines.filter(line=>/^\+(?!\+\+)/.test(line)).join('\n');
+    return HASH_API.test(additions) || fileHashIntent(file, additions);
+  });
 }
 
 // Preserve the original tool-input API for callers using these common shapes.
@@ -4187,6 +4244,151 @@ function update(event, options, callback, delegationOnly = false) {
 }
 
 module.exports = { ScopedStateUnavailableError, resolve, read, update, updateDelegation, effectiveChildContract };
+
+},
+"src/script-intent.cjs": function(module, exports, __require) {
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const SCRIPT = /\.(?:[cm]?js|pyw?|ps1|psm1|sh|bash)$/i;
+const DRIVER = /^(?:node|python(?:3(?:\.\d+)?)?|py|pwsh|powershell|bash|sh)(?:\.exe)?$/i;
+const WORDS = /"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|'"<>]+|[;\n|&]/g;
+const directApi = text => __require("src/hash-intent.cjs").containsHashApi(text);
+function codeOnly(text, file) {
+  const quoted = /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+  const python = /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|#[^\n]*/g;
+  if (/\.pyw?$/i.test(file)) return text.replace(python,' ');
+  if (/\.[cm]?js$/i.test(file)) return text.replace(quoted,' ');
+  return text.replace(/^\s*#[^\n]*/gm,'');
+}
+
+// The cwd supplied by the host is the outer boundary. Never follow a
+// junction/symlink, read a device, traverse a UNC path, or evaluate a script.
+function localSource(root, file) {
+  if (typeof root !== 'string' || !path.isAbsolute(root) || [root,file].some(s=>/^(?:[\\/]{2}|[\\/]\?\?)/.test(s))) return '';
+  if (file.length>1024 || /[:*?"<>|\0]/.test(file.replace(/^[a-z]:[\\/]/i,''))) return '';
+  try {
+    const target=path.resolve(root,file);
+    const rel=path.relative(root,target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return '';
+    const parts=rel.split(path.sep);
+    if (parts.length>24 || parts.some(s=>/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(s))) return '';
+    if (fs.lstatSync(root).isSymbolicLink()) return '';
+    let cursor=root;
+    for (const part of parts) {
+      cursor=path.join(cursor,part);
+      if (fs.lstatSync(cursor).isSymbolicLink()) return '';
+    }
+    const info=fs.statSync(target);
+    if (!info.isFile() || info.size>262144 || !info.size) return '';
+    const fd=fs.openSync(target,'r');
+    try {
+      const data=Buffer.alloc(info.size);
+      const n=fs.readSync(fd,data,0,data.length,0);
+      return data.toString(data[0]===255 && data[1]===254?'utf16le':'utf8',0,n);
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+}
+
+// Include an explicitly named local source when a new script is made by
+// transforming an existing one. Never evaluate shell expressions or JS.
+function derivedSources(text) {
+  if (!/\b(?:writeFile(?:Sync)?|Set-Content|Out-File|WriteAllText|Copy-Item)\b/i.test(text) ||
+      !/\b(?:node|python3?|py|pwsh|powershell|Copy-Item|Set-Content|Out-File)\b/i.test(text)) return [];
+  // Copying notes from source into a text report is not creating a script.
+  if (!/(?:Set-Content|Out-File|Copy-Item|writeFile(?:Sync)?|WriteAllText)\b[^;\n]{0,300}?(?:\.(?:[cm]?js|pyw?|ps1|sh|bash)\b|\$[\w:]+)/i.test(text)) return [];
+  // Trace script sinks backwards through PowerShell assignments and pipes.
+  // Quoted inline programs stay together. A later, separate read is not input.
+  const commands=[];
+  let start=0,quote='',depth=0;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(c==='\x60' && quote!=="'"){ i++;continue; }
+    if(quote){ if(c===quote){ if(text[i+1]===c)i++;else quote=''; } continue; }
+    if(c==='"'||c==="'"){ quote=c;continue; }
+    if('({['.includes(c))depth++;
+    if(')}]'.includes(c)&&depth)depth--;
+    if(depth || !';\n'.includes(c))continue;
+    if(c==='\n' && (text.slice(start,i).trimEnd().endsWith('|') || /^\s*\|/.test(text.slice(i+1))))continue;
+    commands.push(text.slice(start,i)); start=i+1;
+  }
+  commands.push(text.slice(start));
+  const needed=new Set(), sources=[];
+  const write=/\b(?:Set-Content|Out-File|Copy-Item|writeFile(?:Sync)?|WriteAllText)\b[^;\n]{0,300}?(?:\.(?:[cm]?js|pyw?|ps1|psm1|sh|bash)\b|\$[\w:]+)/i;
+  for(let i=commands.length-1;i>=0;i--){
+    const cmd=commands[i];
+    const bind=/^\s*(\$[\w:]+)\s*(\+?=)/.exec(cmd);
+    if(!write.test(cmd) && !(bind && needed.has(bind[1].toLowerCase())))continue;
+    if(bind && bind[2]==='=')needed.delete(bind[1].toLowerCase());
+    const rhs=bind?cmd.slice(bind[0].length):cmd;
+    for(const name of rhs.match(/\$[\w:]+/g)||[])needed.add(name.toLowerCase());
+    for (const m of rhs.matchAll(/(?:\breadFile(?:Sync)?\s*\(\s*|\b(?:Get-Content|Copy-Item)\s+(?:-(?:LiteralPath|Path|Raw)\s+)*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\w$./\\:-]+))/gi)) {
+      sources.push(m[1]||m[2]||m[3]);
+      if (sources.length===6) return sources;
+    }
+  }
+  return sources;
+}
+
+function invokedScript(text, cwd, workdir) {
+  if (!cwd || text.length>262144 || !/\.(?:[cm]?js|pyw?|ps1|psm1|sh|bash)\b/i.test(text)) return false;
+  if (typeof cwd!=='string' || typeof workdir==='string' && /^[\\/]{2}/.test(workdir)) return false;
+  let base=typeof workdir==='string'?path.resolve(cwd,workdir):cwd;
+  const vars=new Map([['$pwd',base]]);
+  const resolve=s=>{
+    if (s.length>2048) return s;
+    let remaining=2048;
+    return s.replace(/\$[\w:]+/g,k=>{
+      const value=vars.get(k.toLowerCase())??k;
+      remaining-=value.length;
+      return remaining>=0?value:k;
+    });
+  };
+  let inspected=0;
+  function contains(file) {
+    if (!file || !SCRIPT.test(file) || file.includes('$') || ++inspected>6) return false;
+    const src=localSource(cwd,path.resolve(base,file));
+    return Boolean(src && directApi(codeOnly(src,file)));
+  }
+  for (const line of text.match(/(?:'[^'\r\n]*'|"[^"\r\n]*"|[^;|&'"\r\n])+/g)||[]) {
+    const input=line.trim();
+    const bind=/^(\$[\w:]+)\s*=\s*(.+)$/.exec(input);
+    const tokens=((bind?.[2]||input).match(WORDS)||[]).map(w=>resolve(w.replace(/^(['"])(.*)\1$/,'$2')));
+    if (!tokens.length) continue;
+    if (bind) {
+      const v=tokens.length===1?tokens[0]:/^join-path$/i.test(tokens[0]) && tokens.length===3?path.join(tokens[1],tokens[2]):'';
+      if (v && v.length<=1024 && vars.size<48) vars.set(bind[1].toLowerCase(),v);
+      else vars.delete(bind[1].toLowerCase());
+    }
+    const tool=path.basename(tokens[0]);
+    if (/^(?:cd|Set-Location)$/i.test(tool)) { base=path.resolve(base,tokens.at(-1)); continue; }
+    let file=tokens[0];
+    if (DRIVER.test(tool)) {
+      let i=1;
+      for (;i<tokens.length && tokens[i].startsWith('-');i++) {
+        if (/^-(?:e|c|command|m|p|eval|-eval|-test)$/i.test(tokens[i])) break;
+        if (/^-(?:X|W|ExecutionPolicy)$/i.test(tokens[i])) i++;
+      }
+      file=tokens[i];
+    }
+    if ((DRIVER.test(tool) || /\.ps1$/i.test(file)) && contains(file)) return true;
+  }
+  return derivedSources(text).some(file=>contains(resolve(file)));
+}
+
+function scriptHashIntent(text) {
+  if (!directApi(text)) return false;
+  // Data piped to a named script is not its source. Check the named file in
+  // invokedScript and scan inline source only for an actual evaluation flag.
+  const runner=/(?:^|[;|&\n])\s*(?:["']?[^;"'\n|&]*[\\/])?(?:node|py|python(?:3(?:\.\d+)?)?|pwsh|powershell|sh|bash)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*-(?:e|c|p|command|eval|-eval)\s|\b(?:Invoke-Expression|iex)\b/i;
+  const writer=/\b(?:Set-Content|Add-Content|Out-File|WriteAll(?:Lines|Text)|writeFile(?:Sync)?|write_text)\b|>>?/i;
+  return runner.test(text) || writer.test(text) && (/\.(?:[cm]?[jt]s|pyw?|ps1|psm1|sh|bash)\b/i.test(text) ||
+    /(?:-LiteralPath|-Path|Set-Content|Out-File|>|Add-Content)\s+["']?\$/i.test(text));
+}
+
+module.exports={scriptHashIntent,invokedScript};
 
 },
 "src/shell-analysis.cjs": function(module, exports, __require) {

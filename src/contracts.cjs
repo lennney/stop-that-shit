@@ -3,7 +3,7 @@
 const { posix } = require('node:path');
 const MODES = new Set(['answer', 'review', 'change', 'monitor', 'open']);
 const LEVELS = new Set(['watch', 'guard', 'lock', 'off']);
-const HASH_POLICIES = new Set(['deny', 'ask', 'allow']);
+const HASH_POLICIES = new Set(['deny', 'ask', 'allow', 'compare']);
 const SCOPE_POLICIES = new Set(['deny', 'ask', 'allow']);
 const DEFAULT_AGENT_LIMIT = Number.MAX_SAFE_INTEGER;
 
@@ -87,6 +87,10 @@ function parseDirective(prompt) {
         message: 'Use agents=N to set the maximum number of concurrently active subagents.'
       };
       break;
+    }
+    if (token === 'hash=compare') {
+      setField('hashPolicy', 'compare', rawToken);
+      continue;
     }
     const policy = /^(hash|deps)=(deny|ask|allow)$/.exec(token);
     if (policy) {
@@ -316,7 +320,10 @@ function intersectPolicy(parent, child) {
     mode: narrowerScalar(parent.mode, child.mode, MODE_AUTHORITY),
     level: narrowerScalar(parent.level, child.level, LEVEL_AUTHORITY),
     agentBudget: Math.min(parent.agentBudget, child.agentBudget),
-    hashPolicy: narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
+    // Asking first and outputting only a boolean are incomparable permissions.
+    hashPolicy: [parent.hashPolicy, child.hashPolicy].includes('compare')
+      ? [parent.hashPolicy, child.hashPolicy].every(value => ['allow', 'compare'].includes(value)) ? 'compare' : 'deny'
+      : narrowerScalar(parent.hashPolicy, child.hashPolicy, POLICY_AUTHORITY),
     allowedPaths: narrowerPaths(parent.allowedPaths, child.allowedPaths),
     dependencyPolicy: narrowerScalar(parent.dependencyPolicy, child.dependencyPolicy, POLICY_AUTHORITY)
   };

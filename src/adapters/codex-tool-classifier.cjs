@@ -63,7 +63,22 @@ function analyzeCodexTool(toolName, toolInput, cwd) {
     return analyzeFile({ filePath, content: inputText(toolInput), affectedPath: normalizeNativePath(filePath, cwd) });
   }
   if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return { ...analyzeShellInput(toolInput), affectedPaths: [] };
+    const command = toolInput?.command ?? (name === 'Bash' ? undefined : toolInput?.cmd);
+    const analysis = analyzeShellInput(toolInput);
+    if (typeof command === 'string' && command.length <= 262144) {
+      // A native cmd field supplies intent, never proof of a read or an approved argv.
+      if (toolInput.command === undefined) {
+        const other = analyzeShell(command);
+        analysis.hashIntent ||= other.hashIntent;
+        analysis.dependencyIntent ||= other.dependencyIntent;
+      }
+      const scripts = require('../script-intent.cjs');
+      analysis.hashIntent ||= scripts.scriptHashIntent(command) || scripts.invokedScript(command, cwd, toolInput.workdir);
+      if (analysis.hashIntent && require('../hash-comparison.cjs').isHashComparison(command, toolInput.shell)) {
+        analysis.hashComparison = true;
+      }
+    }
+    return { ...analysis, affectedPaths: [] };
   }
   return {
     mutability: classifyCodexTool(name, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: []
