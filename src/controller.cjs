@@ -342,7 +342,11 @@ function handleBeforeAction(event, options) {
     };
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
-    const result = decide({ contract: state.contract, action, delegation: summary, state });
+    const ordinary = decide({ contract: state.contract, action, delegation: summary, state });
+    const restricted = event.host?.family === 'codex' && event.agent && state.scope?.available
+      && !state.storageError && ['guard', 'lock'].includes(state.contract.level)
+      && state.contract.mode !== 'unconfirmed' && ordinary.outcome === 'allow';
+    const result = restricted ? require('./router-boundary.cjs').routerBoundary(event) || ordinary : ordinary;
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
       state.delegation = applyDelegationFact(state.delegation, {
         kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
