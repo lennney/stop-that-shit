@@ -3281,6 +3281,38 @@ module.exports = { ScopedStateUnavailableError, resolve, read, update, updateDel
 const HASH_COMMAND = /\b(?:Get-FileHash|md5sum|sha(?:1|224|256|384|512)sum|shasum|b2sum)\b|\bcertutil\b[^\r\n]*\s-hashfile\b|\bopenssl\s+dgst\b/i;
 const DEPENDENCY_COMMAND = /\b(?:npm|pnpm|yarn)\s+(?:add|install)\b|\bpip(?:3)?\s+install\b|\bcargo\s+add\b|\bdotnet\s+add\b[^\r\n]*\bpackage\b|\bgo\s+get\b|\bcomposer\s+require\b|\bbundle\s+add\b/i;
 
+// Recognize the subcommand, not just two adjacent words. Options such as
+// --log consume a value even when that value happens to be "install".
+const PIP_VALUE_OPTION = /^--(?:python|log|keyring-provider|proxy|retries|timeout|exists-action|trusted-host|cert|client-cert|cache-dir|use-feature|use-deprecated|resume-retries)$/i;
+const PIP_PROGRAM = /^(?:.*[\\/])?pip(?:3(?:\.\d+)?)?(?:\.exe)?$/i;
+function pipInstall(args, start = 0) {
+  for (let i = start; i < args.length; i++) {
+    const arg = args[i];
+    if (PIP_VALUE_OPTION.test(arg)) { i++; continue; }
+    if (arg === '-V' || arg === '-h' || arg === '--version' || arg === '--help') return false;
+    if (arg === '--') return /^install$/i.test(args[i + 1] || '');
+    if (!arg.startsWith('-')) return /^install$/i.test(arg);
+  }
+  return false;
+}
+
+function dependencyCommand(text, argv, nested = false) {
+  if (DEPENDENCY_COMMAND.test(text)) return true;
+  if (!/pip/i.test(text)) return false;
+  // Use parsed arguments when available. Fallback scanning also covers the
+  // PowerShell call operator, variables and compound lines. Never authorize
+  // a direct execution from fallback parsing.
+  const words = argv || (text.match(/"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|"'<>]+|[;&|<>\r\n]/g) || [])
+    .map(s => s.replace(/^(['"])(.*)\1$/, '$2'));
+  for (let i = 0; i < words.length; i++) {
+    if (!nested && /^(?:-command|-c|-lc|\/c)$/i.test(words[i]) && words[i + 1]
+        && dependencyCommand(words[i + 1], null, true)) return true;
+    const executable = i === 0 || words[i - 1] === '-m' || /^[;&|]$/.test(words[i - 1]);
+    if (executable && PIP_PROGRAM.test(words[i]) && pipInstall(words, i + 1)) return true;
+  }
+  return false;
+}
+
 function classifyGitBranchArguments(args) {
   let listing = false, positional = false;
   for (let i = 0; i < args.length; i++) {
@@ -3458,7 +3490,7 @@ function analyzeShell(command) {
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
-    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
+    hashIntent: HASH_COMMAND.test(text), dependencyIntent: dependencyCommand(text)
   };
   // Only a static two-stage echo -> named Node script pipe treats stdin as
   // data. CMD ignores single quotes, so reject execution/expansion characters
@@ -3478,7 +3510,7 @@ function analyzeShell(command) {
         && !(analysis.commands.length === 1 && !analysis.hasPipe && /^(?:set|add)-content$/i.test(command.args[0]))) {
       const text = command.args.join(' ');
       hashIntent ||= HASH_COMMAND.test(text);
-      dependencyIntent ||= DEPENDENCY_COMMAND.test(text);
+      dependencyIntent ||= dependencyCommand(text, command.args);
     }
     return result;
   });
@@ -3581,7 +3613,7 @@ function classifyCommandArguments(name, args) {
     return shellClassification('unknown', 'git_arguments_unproven');
   }
   if (['npm', 'pnpm', 'yarn'].includes(name) && ['add', 'install', 'remove', 'uninstall', 'publish'].includes(args[0])) return shellClassification('write');
-  if (['pip', 'pip3'].includes(name) && args[0] === 'install') return shellClassification('write');
+  if (PIP_PROGRAM.test(name) && pipInstall(args)) return shellClassification('write');
   if (name === 'gh' && /^(?:pr (?:create|merge|close)|issue (?:create|close)|release create)$/.test(args.slice(0, 2).join(' '))) return shellClassification('write');
   if (name === 'rg') return classifyRipgrepArguments(args);
   if (READ_SHELL_COMMANDS.has(name)) return shellClassification('read');
