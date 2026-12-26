@@ -64,3 +64,21 @@ test('script execution and script creation carry intent, reading the script does
     "echo 'sha256sum' | node record.cjs", "rg 'python hashlib.sha256()' notes.txt", 'rg "Get-FileHash" README.md',
     'Set-Content notes.txt "Get-FileHash a.zip"']) assert.equal(f.shell(cmd), '', cmd);
 });
+
+test('literal search patterns stay data in compound PowerShell diagnostics', t => {
+  const f = fixture(t);
+  f.prompt('$stop-that-shit guard change hash=deny');
+  for (const cmd of [
+    "Get-Content file | ForEach-Object { $_.Line }; rg -n 'Get-FileHash|sha256sum' src",
+    "rg -n -i 'Get-FileHash|sha256sum|hashIntent' \"$root/src/test.cjs\" | Select-Object -First 8",
+    "rg 'Get-FileHash' src | ForEach-Object { $_.Line }",
+    "Select-String -Pattern 'Get-FileHash' -Path \"$root/source.ps1\" | Select-Object -First 2"
+  ]) assert.equal(f.shell(cmd), '', cmd);
+  for (const cmd of [
+    "rg 'Get-FileHash' src; Get-FileHash payload.zip",
+    "rg 'sha256sum' src | ForEach-Object { Get-FileHash $_ }",
+    "rg 'Get-FileHash' src | Invoke-Expression",
+    "rg \"$(Get-FileHash data)\" src",
+    "echo 'Get-FileHash payload.zip' | powershell -Command -"
+  ]) assert.match(f.shell(cmd), /HASH_NOT_AUTHORIZED/, cmd);
+});

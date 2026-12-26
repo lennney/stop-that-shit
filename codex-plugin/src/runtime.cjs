@@ -4569,12 +4569,28 @@ function isDirectDependencyCommand(command) {
   return directDependencyArguments(command) !== null;
 }
 
+// When the static parser cannot resolve a PowerShell pipeline, a literal
+// search pattern is still data. Remove only that argument from the intent
+// scan. Never use the result as a command, path or read classification.
+function hashOutsideSearch(text) {
+  if (!HASH_COMMAND.test(text)) return false;
+  if (text.length > 32768 || /[\x60&<>^%!]|[$]\(|\b(?:iex|invoke-expression|eval|cmd|powershell|pwsh|bash|sh|node|python|start-process)\b/i.test(text)) return true;
+  const search = /(^|[;\n])([ \t]*(?:(?:rg|grep)(?:[ \t]+-(?:[inFwe]+|-ignore-case|-fixed-strings))*|Select-String[ \t]+-Pattern)[ \t]+)('[\w .|*?\\^$()[\]+:/-]+'|"[\w .|*?\\()[\]+:/-]+")(?=[ \t;|\r\n]|$)/gi;
+  const masked = text.replace(search, (_, boundary, prefix, literal) => {
+    // A single quote does not quote a pipe in cmd.exe.
+    if (literal[0] === "'" && literal.includes('|') &&
+        !/\b(?:Get-Content|ForEach-Object|Select-Object|Select-String)\b/i.test(text)) return _;
+    return boundary + prefix + 'pattern';
+  });
+  return HASH_COMMAND.test(masked);
+}
+
 function analyzeShell(command) {
   const text = String(command || '');
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
-    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
+    hashIntent: hashOutsideSearch(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
   };
   // Only a static two-stage echo -> named Node script pipe treats stdin as
   // data. CMD ignores single quotes, so reject execution/expansion characters
