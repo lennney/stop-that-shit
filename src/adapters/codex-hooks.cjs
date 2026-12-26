@@ -174,6 +174,13 @@ function fromControlResult(hookEventName, result) {
 function handleCodexHook(input, options = {}) {
   const event = toControlEvent(input);
   if (!event) return null;
+  const main = !event.agent && input.agent_type == null && input.agent_id == null && input.agentId == null;
+  const lifecycle = event.kind === 'session.start' && ['startup', 'resume', 'compact'].includes(input.source);
+  const submission = event.kind === 'prompt.submit' && event.userMessageId;
+  if (main && !input.synthetic && (lifecycle || submission)
+      && (options.startupGuard ?? process.env.STS_CODEX_STARTUP_GUARD === '1')) {
+    event.host.startupGuard = true;
+  }
   const result = handleControlEvent(event, { ...options, approvalGate });
   return fromControlResult(input.hook_event_name, result);
 }

@@ -128,7 +128,7 @@ test('Codex manifest registers the handled lifecycle hook surface', () => {
   const hooks = readJson('hooks', 'codex-hooks.json');
   assert.equal(manifest.hooks, './hooks/codex-hooks.json');
   assert.deepEqual(Object.keys(hooks.hooks).sort(), [
-    'PostToolUse', 'PreToolUse', 'SessionEnd', 'UserPromptSubmit'
+    'PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'UserPromptSubmit'
   ]);
 });
 

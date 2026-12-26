@@ -160,6 +160,19 @@ another review because Codex records trust against the Hook definition hash. Do
 not bypass Hook trust for ordinary installation. See the official
 [Codex Hook trust documentation](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
 
+### Optional Guard for new Codex sessions
+
+Set `STS_CODEX_STARTUP_GUARD=1` in the environment inherited by the Codex hooks
+to start unconfigured main sessions in `guard change`. This permits edits.
+Use an explicit review directive for read-only work. A startup event never
+replaces an explicit contract or arms a child. Resume, compaction and the next
+identified user prompt can arm an existing session still at factory defaults.
+Keep the session data directory when upgrading. A fresh data directory cannot
+recover previous limits, approvals or a stricter task. Reissue those limits
+before continuing. Without this setting the default remains observation. Check
+`$stop-that-shit status` to confirm the active mode. Remove the variable
+to opt out for future sessions. Existing sessions keep their contracts.
+
 ## Directive entry
 
 Set task limits in the host chat. In a fresh session, Guard starts at

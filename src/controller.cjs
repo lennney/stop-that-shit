@@ -238,6 +238,9 @@ function handlePrompt(event, state, options = {}) {
     if (parsed.directive || parsed.correction) state.childContract = parsed.contract;
     state.contract = scopedState.effectiveChildContract(state.parentContract, state.childContract);
   } else state.contract = parsed.contract;
+  // Already-open sessions do not always receive another SessionStart.
+  // An explicit contract on this submission takes precedence.
+  if (!parsed.directive && !parsed.correction && event.userMessageId) applyCodexDefault(event, state);
   const reply = applyPromptReply(state, event.prompt, options.approvalGate);
   if (parsed.directive || parsed.correction) state.directiveError = null;
   if (parsed.directive || parsed.correction) state.directiveWarning = parsed.directive ? parsed.warning : null;
@@ -467,6 +470,34 @@ function handleLifecycleContext(event, options) {
   return readOnly ? update(scopedState.read(target, options)) : scopedState.updateDelegation(target, options, update);
 }
 
+function applyCodexDefault(event, state) {
+  const previous = state.contract;
+  if (event.host?.family !== 'codex' || event.host.startupGuard !== true || event.agent
+      || state.scope?.child || state.storageError || state.directiveError
+      || previous.mode !== 'unconfirmed' || previous.level !== 'watch' || previous.source !== 'default') return false;
+  state.contract = { ...previous, mode: 'change', level: 'guard', source: 'host' };
+  return true;
+}
+
+function handleCodexStartup(event, options) {
+  if (event.host?.family !== 'codex' || event.host.startupGuard !== true || event.agent) {
+    return handleLifecycleContext(event, options);
+  }
+  let transition;
+  const response = scopedState.update(event, options, state => {
+    const previous = state.contract;
+    if (applyCodexDefault(event, state)) {
+      transition = contractTransition(previous, state.contract, options);
+    }
+    return context(contractContext(state.contract, state.delegation, 'active', state.directiveWarning, state.storageError));
+  });
+  if (transition) {
+    try { recordTransition(event, transition, options); }
+    catch { return promptNotice('MODE_AUDIT_UNAVAILABLE: startup transition not recorded.', response); }
+  }
+  return response;
+}
+
 function handleControlEvent(rawEvent, options = {}) {
   let event = assertControlEvent(rawEvent);
   if (event.action && event.action.id && event.sourceSessionId && event.sourceSessionId !== event.sessionId) {
@@ -494,6 +525,7 @@ function handleControlEvent(rawEvent, options = {}) {
     case 'action.after':
       return handleAfterAction(event, options);
     case 'session.start':
+      return handleCodexStartup(event, options);
     case 'subagent.start':
     case 'subagent.stop':
     case 'session.end':
