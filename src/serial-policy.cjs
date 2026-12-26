@@ -22,6 +22,12 @@ function decode(raw) {
   if (items[serial.SERIAL]) {
     const checks = serial.validate(raw.checks);
     if (Object.keys(checks).length) Object.assign(watch, {checks}, serial.checkItems(raw, checks));
+    for (const [key,tag] of Object.entries(serial.validate(raw.checkTags))) {
+      if (checks[key] && /^[a-f0-9]{64}$/.test(tag)) (watch.checkTags ||= {})[key] = tag;
+    }
+    for (const [tag,item] of Object.entries(serial.validate(raw.failedItems))) {
+      if (/^(?:-|[0-9]{1,9})$/.test(item)) (watch.failedItems ||= {})[tag] = item;
+    }
     for (const field of ['failedCheck', 'openPlan']) {
       if (typeof raw[field] === 'string' && TURN.test(raw[field])) watch[field] = raw[field];
     }

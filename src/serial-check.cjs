@@ -18,14 +18,9 @@ function finished(tool, input, id, response) {
   const check = checkId(tool, input, id);
   const wait = tool === 'write_stdin' && input?.session_id != null;
   if (!check && !wait) return null;
-  let result = response;
-  if (typeof result === 'string') {
-    try { result = JSON.parse(result); } catch { /* plain shell output */ }
-  }
-  if (result?.error || result?.isError) return null;
-  const body = typeof result === 'string' ? result.split(/^Output:\s*$/im, 1)[0] : '';
-  const pending = result?.session_id ?? /Process running with session ID (\d+)/i.exec(body)?.[1];
-  const exit = result?.exit_code ?? result?.exitCode ?? /(?:Exit code:|Process exited with code)\s*(-?\d+)/i.exec(body)?.[1];
+  if (!response || typeof response !== 'object' || response.error || response.isError) return null;
+  const pending = response.session_id;
+  const exit = response.exit_code ?? response.exitCode;
   const key = wait ? digest('process\0'+input.session_id) : check;
   if (pending != null && !/^[0-9]+$/.test(String(pending))) return null;
   if (pending != null) return {key, pending:digest('process\0'+pending)};
@@ -58,9 +53,14 @@ function checkItems(watch, checks) {
   return entries.length ? {checkItems:Object.fromEntries(entries)} : {};
 }
 
+function commandTag(input) {
+  return digest('command\0' + (input.command ?? input.cmd).trim());
+}
+
 function begin(watch, turn, key, input) {
   if (!watch?.items?.[SERIAL] || !turn || !key) return;
   watch.checks = {...validate(watch.checks), [key]: turn};
+  watch.checkTags = {...watch.checkTags, [key]:commandTag(input)};
   const item = checkItem(input);
   if (item) watch.checkItems = {...watch.checkItems, [key]: item};
 }
@@ -69,14 +69,29 @@ function finish(watch, receipt) {
   const checks = validate(watch?.checks);
   if (!receipt || !checks[receipt.key]) return;
   const turn = checks[receipt.key], item = watch.checkItems?.[receipt.key];
+  const tag = watch.checkTags?.[receipt.key];
+  if (receipt.turn && (receipt.turn !== turn || receipt.tag !== tag)) return;
   delete checks[receipt.key];
+  if (watch.checkTags) delete watch.checkTags[receipt.key];
   if (receipt.pending) {
     checks[receipt.pending] = turn;
     if (item) watch.checkItems[receipt.pending] = item;
-  } else if (receipt.failed) watch.failedCheck = turn;
-  else delete watch.failedCheck;
+    if (tag) watch.checkTags[receipt.pending] = tag;
+  } else if (receipt.failed) {
+    watch.failedCheck = turn;
+    if (tag) watch.failedItems = {...watch.failedItems, [tag]:item || '-'};
+  } else if (tag && watch.failedItems?.[tag]) {
+    delete watch.failedItems[tag];
+    if (!Object.keys(watch.failedItems).length) {
+      delete watch.failedItems;
+      delete watch.failedCheck;
+    }
+  }
   if (Object.keys(checks).length) watch.checks = checks;
-  else delete watch.checks;
+  else {
+    delete watch.checks;
+    delete watch.checkTags;
+  }
   const retained = checkItems(watch, checks);
   if (retained.checkItems) watch.checkItems = retained.checkItems;
   else delete watch.checkItems;
@@ -197,20 +212,23 @@ function decision(event, watch, prior) {
   if (!watch?.items?.[SERIAL] || watch.items[SERIAL] === '~') return null;
   const {name,input} = event.action;
   const checks = validate(watch.checks);
-  const pending = Object.keys(checks).length > 0;
+  const pending = Object.keys(checks).length > 0 || Boolean(watch.failedCheck);
   const targets = new Set(Object.values(checkItems(watch, checks).checkItems || {}));
+  for (const item of Object.values(watch.failedItems || {})) if (item !== '-') targets.add(item);
   const survey = pending && require('./serial-source.cjs').sourceSurvey(name, input, targets, {turn:event.turnId,cwd:event.action.cwd,prior});
   const board = name === 'mcp__codex_multimodel_subagent_router__router_swarm_board' && input?.action === 'assign';
   const thread = /^mcp__codex_app__(?:create_thread|send_message_to_thread)$/.test(name);
-  const message = thread ? input?.prompt ?? input?.message ?? input?.text : board ? input.brief : input?.message ?? input?.prompt ?? input?.task;
+  const message = thread ? input?.prompt ?? input?.message ?? input?.text : board
+    ? [input.brief, input.scope, input.acceptance].flat().filter(s=>typeof s === 'string').join('\n')
+    : input?.message ?? input?.prompt ?? input?.task;
   const completing = /^(?:goals(?:__|\.)?)?update_goal$/.test(name) && input?.status==='complete';
-  if (completing && (pending || watch.openPlan===event.turnId && !!event.turnId || watch.failedCheck===event.turnId && !!event.turnId)) {
+  if (completing && (pending || watch.openPlan===event.turnId && !!event.turnId)) {
     return {outcome:'deny_and_explain',family:'S',reasonCode:'SERIAL_DELIVERY_REQUIRED',
       explanation:'Current verification or planned acceptance is still open.',
       nextStep:'Check the outstanding result, finish or explicitly reconcile the remaining plan, then complete the goal.'};
   }
   const dispatch = (board || thread || handoff.test(name)) && typeof message === 'string';
-  const launch = thread || handoff.test(name) && !name.endsWith('send_message');
+  const launch = board || thread || handoff.test(name) && !name.endsWith('send_message');
   const support = pending && dispatch ? pendingRequest(message,targets) : null;
   const currentHelp = support?.help;
   const active = name === 'update_plan' && Array.isArray(input?.plan)
@@ -234,4 +252,4 @@ function decision(event, watch, prior) {
       (pending?'The current verification is still running.':'This action explicitly starts another outcome.'),
     nextStep:survey ? 'Defer the separate source survey until verification finishes. For a multi-file investigation of this check, name the relevant file in a diagnostic comment, e.g. # diagnose current failure in parser.py. Keep unrelated reads separate.' : 'Finish and verify the current item. After verification, send the specific released item by name. Current-item tests, corrections and status checks can continue.'};
 }
-module.exports = {checkId, finished, validate, checkItems, begin, finish, decision, SERIAL};
+module.exports = {checkId, commandTag, finished, validate, checkItems, begin, finish, decision, SERIAL};

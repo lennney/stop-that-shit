@@ -330,7 +330,9 @@ function handleBeforeAction(event, options) {
   const delegationCount = event.action.mutability === 'delegate'
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
+  let receipts = [];
   const evaluate = (state) => {
+    for (const receipt of receipts) serialCheck.finish(state.phaseWatch, receipt);
     const delegationLifecycleUnproven = Boolean(event.action.delegationLifecycleUnproven)
       && !(event.action.delegationTargetId && targetIsActive(state.delegation, event.action.delegationTargetId));
     const actionChangesDelegation = event.action.mutability === 'delegate'
@@ -379,17 +381,22 @@ function handleBeforeAction(event, options) {
   let evaluated;
   try {
     if (options.recoveryError) evaluated = evaluate(recoveryState(options.recoveryError));
-    else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
-    else if (checkId && scopedState.read(target, options).phaseWatch?.items?.[serialCheck.SERIAL]) {
-      evaluated = scopedState.update(target, options, evaluate);
-    }
     else {
-      const state = scopedState.read(target, options);
-      if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
-      evaluated = evaluate(state);
+      const reconcile = !event.agent && event.host?.family === 'codex' && event.host.transcriptPath;
+      const state = !changesDelegation || reconcile ? scopedState.read(target, options) : null;
+      if (reconcile && state.phaseWatch?.checks) {
+        receipts = require('./serial-receipts.cjs').completions(event, state.phaseWatch);
+      }
+      if (receipts.length || checkId && state?.phaseWatch?.items?.[serialCheck.SERIAL]) {
+        evaluated = scopedState.update(target, options, evaluate);
+      } else if (changesDelegation) evaluated = scopedState.updateDelegation(target, options, evaluate);
+      else {
+        if (state.scope.child && state.storageError) return { kind: 'deny', message: 'Stop That Shit: child-scoped policy state is unavailable; action denied.' };
+        evaluated = evaluate(state);
+      }
     }
   } catch (error) {
-    if ((!changesDelegation && !checkId) || !isStateStorageError(error)) throw error;
+    if ((!changesDelegation && !checkId && !receipts.length) || !isStateStorageError(error)) throw error;
     let state;
     try {
       state = scopedState.read(target, options);

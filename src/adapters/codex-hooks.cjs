@@ -59,6 +59,9 @@ function toControlEvent(input) {
     }
   };
   if (agent) event.agent = agent;
+  else if (kind === 'action.before' && typeof input.transcript_path === 'string') {
+    event.host.transcriptPath = input.transcript_path;
+  }
 
   if (kind === 'prompt.submit') {
     event.prompt = String(input.prompt || '');

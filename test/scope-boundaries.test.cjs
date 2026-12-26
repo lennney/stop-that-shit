@@ -116,3 +116,61 @@ test('the directive is opt-in and can be lifted only by an identified user', t =
   fresh.prompt('One item at a time');
   assert.equal(fresh.pre('mcp__codex_app__send_message_to_thread', {prompt:'Start the next item'}), '');
 });
+
+test('all fields of one board assignment share the serial boundary', t => {
+  const f = started(t);
+  const assign = fields => f.pre('mcp__codex_multimodel_subagent_router__router_swarm_board',
+    {action:'assign', brief:'Check the current failure.', ...fields});
+  assert.equal(assign({scope:'Read only.', acceptance:'Report status.'}), '');
+  assert.match(assign({scope:'Implement checkout.'}), reason);
+  assert.match(assign({acceptance:'新增一个支付模块。'}), reason);
+});
+
+test('failed checks keep the item open until a matching retry passes', t => {
+  const f = started(t);
+  const assign = message => f.pre('collaborationfollowup_task',{message});
+  f.hook('PostToolUse', {tool_name:'write_stdin', tool_use_id:'wait',
+    tool_input:{session_id:41}, tool_response:{exit_code:1}});
+  const retry = (file, id) => {
+    const tool_input = {command:'node --test '+file+'.test.cjs'};
+    assert.equal(f.pre('Bash', tool_input, id), '');
+    f.hook('PostToolUse', {tool_name:'Bash', tool_input, tool_use_id:id, tool_response:{exit_code:0}});
+  };
+  assert.match(assign('Implement checkout.'), reason);
+  assert.equal(assign('核对第63项测试结果？'), '');
+  retry('other','other');
+  assert.match(assign('Implement checkout.'), reason);
+  retry('item-63','retry');
+  assert.equal(assign('Implement checkout.'), '');
+});
+
+test('only the host completion of this session, turn, call and command can close a stdout-only check', t => {
+  const {hook, dataDir} = fixture(t);
+  const id = require('node:crypto').randomUUID();
+  const home = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = dataDir;
+  t.after(() => { if (home === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = home; });
+  const file = path.join(dataDir, 'sessions', 'rollout-fixture-'+id+'.jsonl');
+  fs.mkdirSync(path.dirname(file));
+  const call = (kind, args) => hook(kind, {session_id:id, transcript_path:file, ...args});
+  call('UserPromptSubmit',{prompt:'$stop-that-shit guard change'});
+  call('UserPromptSubmit',{prompt:'One item at a time.'});
+  const command = 'node --test item-63.test.cjs';
+  const check = {tool_use_id:'check', tool_name:'Bash', tool_input:{command}};
+  call('PreToolUse', check);
+  call('PostToolUse',{...check, tool_response:'Process exited with code 0'});
+  const next = () => call('PreToolUse', {tool_use_id:'handoff', tool_name:'collaborationfollowup_task',
+    tool_input:{message:'Implement checkout.'}})?.permissionDecisionReason || '';
+  const item = {type:'CommandExecution', id:'check', status:'completed', exit_code:0, command:['sh','-c',command]};
+  const append = (extra, fields) => fs.appendFileSync(file, JSON.stringify({type:'event_msg',
+    payload:{type:'item_completed',thread_id:id,turn_id:'turn',item:{...item,...extra},...fields}})+'\n');
+  assert.match(next(), reason);
+  append({id:'other'});
+  append({exit_code:null});
+  append({command:['sh','-c','echo OK']});
+  append({}, {turn_id:'other'});
+  append({}, {thread_id:'other'});
+  assert.match(next(), reason);
+  append({});
+  assert.equal(next(), '');
+});
