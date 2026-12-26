@@ -33,6 +33,28 @@ function agentIdentity(input) {
   return { agentId, agentType: typeof input.agent_type === 'string' ? input.agent_type : null };
 }
 
+function rootTask(value) {
+  if (typeof value !== 'string' || !/^(?:\/root\/)?[a-z0-9_]{1,128}$/.test(value)) return null;
+  return value.startsWith('/') ? value : '/root/' + value;
+}
+
+function completedTasks(response) {
+  if (!Array.isArray(response?.agents)) return [];
+  const names = new Set();
+  const ended = [];
+  for (const item of response.agents) {
+    const name = item?.agent_name;
+    if (!name || rootTask(name) !== name) continue;
+    if (names.has(name)) return [];
+    names.add(name);
+    const status = item.agent_status;
+    if (status && typeof status === 'object' && !Array.isArray(status)
+        && Object.keys(status).length === 1 && Object.hasOwn(status, 'completed')
+        && (status.completed === null || typeof status.completed === 'string')) ended.push(name);
+  }
+  return ended;
+}
+
 function delegationTargetId(toolName, toolInput) {
   if (toolName !== 'send_input' || !toolInput || typeof toolInput !== 'object') return null;
   return optionalIdentifier(toolInput.target, toolInput.id, toolInput.agent_id, toolInput.agentId);
@@ -82,12 +104,26 @@ function toControlEvent(input) {
       event.action = approvalGate.nativeResult(actionId, input, parsedResponse(input.tool_response));
       return event.action ? event : null;
     }
-    if (!['spawn_agent', 'Agent', 'wait_agent'].includes(toolName)) return null;
+    if (!['spawn_agent', 'Agent', 'wait_agent', 'list_agents', 'followup_task'].includes(toolName)) return null;
     event.action = { id: actionId, lifecycle: 'unknown' };
     const response = parsedResponse(input.tool_response);
+    if (toolName === 'list_agents') {
+      if (agent) return null;
+      event.action.completedTasks = completedTasks(response);
+      return event.action.completedTasks.length ? event : null;
+    }
+    if (toolName === 'followup_task') {
+      const target = !agent && rootTask(input.tool_input?.target);
+      if (!target || input.tool_response !== '') return null;
+      event.action.reportedTask = target;
+    }
     if (toolName === 'spawn_agent' && response && uuid(response.agent_id)) {
       event.action.lifecycle = 'running';
       event.action.agentId = response.agent_id;
+    } else if (!agent && toolName === 'spawn_agent' && response && Object.keys(response).length === 1
+        && response.task_name && rootTask(input.tool_input?.task_name) === response.task_name) {
+      event.action.lifecycle = 'running';
+      event.action.reportedTask = response.task_name;
     }
     // wait results name requested targets, which may also be path aliases.
     // Only UUID targets can be correlated without an authoritative alias map.
@@ -121,6 +157,7 @@ function toControlEvent(input) {
       cwd: input.cwd
     };
     if (delegationTarget) event.action.delegationTargetId = delegationTarget;
+    if (!agent && toolName === 'list_agents' && actionId) event.action.listProbe = true;
     if (['send_input', 'resume_agent', 'followup_task'].includes(toolName)) {
       event.action.delegationLifecycleUnproven = true;
     }

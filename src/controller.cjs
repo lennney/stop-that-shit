@@ -317,7 +317,7 @@ function handleBeforeAction(event, options) {
   const legacyDelegationProtocol = !supportsLifecycleFacts(event)
     && ['delegate', 'control', 'unknown'].includes(event.action.mutability);
   const changesDelegation = event.action.mutability === 'delegate'
-    || event.action.delegationLifecycleUnproven || legacyDelegationProtocol;
+    || event.action.delegationLifecycleUnproven || legacyDelegationProtocol || event.action.listProbe;
   const delegationCount = event.action.mutability === 'delegate'
     ? (Number.isInteger(event.action.delegationCount) ? event.action.delegationCount : 1)
     : 0;
@@ -343,6 +343,9 @@ function handleBeforeAction(event, options) {
     const summary = inspectDelegation(state.delegation, { id: event.action.id });
     action.duplicateActionId = summary.duplicateActionId;
     const result = decide({ contract: state.contract, action, delegation: summary, state });
+    if (event.action.listProbe && result.outcome === 'allow') {
+      state.delegation = applyDelegationFact(state.delegation, { kind: 'list_probe', id: event.action.id });
+    }
     if (actionChangesDelegation && ['allow', 'report_and_defer'].includes(result.outcome)) {
       state.delegation = applyDelegationFact(state.delegation, {
         kind: 'accepted', id: event.action.id || 'legacy:unidentified', count: delegationCount,
@@ -433,7 +436,9 @@ function handleAfterAction(event, options) {
     const kind = event.action.lifecycle || (event.action.completed === true ? 'joined'
       : event.action.asyncLaunched === true ? 'running' : 'unknown');
     state.delegation = applyDelegationFact(state.delegation, {
-      kind, id: event.action.id, agentId: event.action.agentId, agentAliases: event.action.agentAliases,
+      kind: event.action.completedTasks ? 'list_completed' : kind, id: event.action.id,
+      completedTasks: event.action.completedTasks, reportedTask: event.action.reportedTask,
+      agentId: event.action.agentId, agentAliases: event.action.agentAliases,
       runKey: event.runKey
     });
     for (const agentId of event.action.endedAgentIds || []) {

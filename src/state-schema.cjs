@@ -48,6 +48,9 @@ function normalizeDelegation(value) {
     for (const [reservationId, reservation] of Object.entries(source.reservations)) {
       if (!reservation || typeof reservation !== 'object') continue;
       reservations[reservationId] = {
+        ...(typeof reservation.listProbe === 'string' ? { listProbe: reservation.listProbe } : {}),
+        ...(typeof reservation.reportedTask === 'string' && /^\/root\/[a-z0-9_]{1,128}$/.test(reservation.reportedTask)
+          ? { reportedTask: reservation.reportedTask } : {}),
         reportedAliases: Array.isArray(reservation.reportedAliases) ? reservation.reportedAliases.filter(value => typeof value === 'string' && value) : [],
         completionScope: reservation.completionScope === 'call' ? 'call' : 'children',
         observedRunning: reservation.observedRunning === true || reservation.asyncLaunched === true,

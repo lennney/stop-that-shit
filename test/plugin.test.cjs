@@ -114,10 +114,10 @@ test('Codex native PostToolUse matcher subscribes only to delegation results and
   const config = JSON.parse(fs.readFileSync(path.join(root, 'hooks', 'codex-hooks.json'), 'utf8'));
   const pattern = config.hooks.PostToolUse[0].matcher;
   const matches = name => !pattern || pattern === '*' || new RegExp(pattern).test(name);
-  for (const name of ['spawn_agent', 'Agent', 'wait_agent', 'collaborationspawn_agent', 'collaborationwait_agent', 'multi_agent_v1wait_agent', 'request_user_input']) {
+  for (const name of ['spawn_agent', 'Agent', 'wait_agent', 'collaborationspawn_agent', 'collaborationwait_agent', 'list_agents', 'collaborationlist_agents', 'followup_task', 'collaborationfollowup_task', 'multi_agent_v1wait_agent', 'request_user_input']) {
     assert.ok(matches(name), name);
   }
-  for (const name of ['Bash', 'apply_patch', 'request_user_input_async', 'collaborationlist_agents', 'collaborationinterrupt_agent', 'mcp__example__spawn_agent']) {
+  for (const name of ['Bash', 'apply_patch', 'request_user_input_async', 'collaborationinterrupt_agent', 'mcp__example__spawn_agent']) {
     assert.equal(matches(name), false, name);
   }
   assert.equal(config.hooks.PreToolUse[0].matcher, '*');
