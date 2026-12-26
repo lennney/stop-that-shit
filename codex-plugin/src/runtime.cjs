@@ -520,6 +520,8 @@ function toControlEvent(input) {
   if (!kind) return null;
   const toolName = canonicalCodexToolName(input.tool_name);
   const agent = agentIdentity(input);
+  // Incomplete child metadata cannot establish a main-session receipt.
+  const root = !agent && input.agent_type == null && input.agent_id == null && input.agentId == null;
   const delegationTarget = delegationTargetId(toolName, input.tool_input);
 
   const event = {
@@ -562,19 +564,19 @@ function toControlEvent(input) {
     event.action = { id: actionId, lifecycle: 'unknown' };
     const response = parsedResponse(input.tool_response);
     if (toolName === 'list_agents') {
-      if (agent) return null;
+      if (!root) return null;
       event.action.completedTasks = completedTasks(response);
       return event.action.completedTasks.length ? event : null;
     }
     if (toolName === 'followup_task') {
-      const target = !agent && rootTask(input.tool_input?.target);
+      const target = root && rootTask(input.tool_input?.target);
       if (!target || input.tool_response !== '') return null;
       event.action.reportedTask = target;
     }
     if (toolName === 'spawn_agent' && response && uuid(response.agent_id)) {
       event.action.lifecycle = 'running';
       event.action.agentId = response.agent_id;
-    } else if (!agent && toolName === 'spawn_agent' && response && Object.keys(response).length === 1
+    } else if (root && toolName === 'spawn_agent' && response && Object.keys(response).length === 1
         && response.task_name && rootTask(input.tool_input?.task_name) === response.task_name) {
       event.action.lifecycle = 'running';
       event.action.reportedTask = response.task_name;
@@ -611,7 +613,7 @@ function toControlEvent(input) {
       cwd: input.cwd
     };
     if (delegationTarget) event.action.delegationTargetId = delegationTarget;
-    if (!agent && toolName === 'list_agents' && actionId) event.action.listProbe = true;
+    if (root && toolName === 'list_agents' && actionId) event.action.listProbe = true;
     if (['send_input', 'resume_agent', 'followup_task'].includes(toolName)) {
       event.action.delegationLifecycleUnproven = true;
     }

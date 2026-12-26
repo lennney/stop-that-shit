@@ -22,7 +22,7 @@ function fixture(t) {
     read: () => readState(session_id, dataDir),
     prompt: (prompt, turn_id='t1') => send('UserPromptSubmit', {prompt, turn_id})?.additionalContext,
     pre: (tool_name, tool_use_id, tool_input, props) => send('PreToolUse', {tool_name, tool_use_id, tool_input, ...props}),
-    post: (tool_name, tool_use_id, tool_input, tool_response) => send('PostToolUse', {tool_name, tool_use_id, tool_input, tool_response}),
+    post: (tool_name, tool_use_id, tool_input, tool_response, props) => send('PostToolUse', {tool_name, tool_use_id, tool_input, tool_response, ...props}),
     denied: (command, props) => send('PreToolUse', {tool_name:'Bash', tool_input:{command}, ...props})?.permissionDecision === 'deny'
   };
 }
@@ -92,4 +92,23 @@ test('duplicate task paths do not let a single list result retire two calls', t 
   f.pre(list, 'list', {});
   f.post(list, 'list', {}, { agents: [{ agent_name: '/root/worker', agent_status: { completed: null } }] });
   assert.equal(inspectDelegation(f.read().delegation).reservedUpperBound, 2);
+});
+
+test('a child marker without an ID cannot turn a list reply into root evidence', t => {
+  const f = fixture(t);
+  const spawn = 'collaborationspawn_agent', list = 'collaborationlist_agents';
+  const task = { task_name: 'worker' };
+  const result = { agents: [{ agent_name: '/root/worker', agent_status: { completed: null } }] };
+  const reserved = () => inspectDelegation(f.read().delegation).reservedUpperBound;
+  f.pre(spawn, 'spawn', task);
+  f.post(spawn, 'spawn', task, { task_name: '/root/worker' });
+  f.pre(list, 'probe', {});
+  for (const marker of [{ agent_type: 'worker' }, { agent_id: '' }, { agentId: 'child' }]) {
+    f.post(list, 'probe', {}, result, marker);
+    assert.equal(reserved(), 1);
+  }
+  f.post(list, 'probe', {}, { agents: [...result.agents, ...result.agents] });
+  assert.equal(reserved(), 1);
+  f.post(list, 'probe', {}, result);
+  assert.equal(reserved(), 0);
 });
