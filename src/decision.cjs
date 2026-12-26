@@ -113,7 +113,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
   }
 
   const nonMutatingMode = ['answer', 'review', 'monitor'].includes(mode);
-  if (nonMutatingMode && action.mutability === 'write') {
+  if (nonMutatingMode && (action.mutability === 'write' || action.delegatedMutation)) {
     return decision(
       controlledOutcome(level),
       'I',

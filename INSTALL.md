@@ -163,7 +163,11 @@ not bypass Hook trust for ordinary installation. See the official
 ### Optional Codex child task checks
 
 A local operator can set `STS_CODEX_ROUTER_STATE` to an absolute directory
-of trusted task metadata. Leave it unset to skip this integration. The hook
+of trusted task metadata. Leave it unset to skip the lease and desktop checks.
+Independent of lease metadata, Codex classifies board reads and known board
+changes, common compound shell writes, and explicit edit instructions in
+delegated work. Short status-only messages to the parent are control traffic.
+These checks cover known tool shapes and direct imperatives, not arbitrary prose. The hook
 does not discover a router, contact a service, modify a lease or assign work.
 
 The reader matches a v1 `native-tasks.json` entry to the parent session digest

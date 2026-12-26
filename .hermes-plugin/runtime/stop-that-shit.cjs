@@ -1693,6 +1693,7 @@ function handleBeforeAction(event, options) {
       || delegationLifecycleUnproven || legacyDelegationProtocol;
     const action = {
       mutability: event.action.mutability,
+      delegatedMutation: event.action.delegatedMutation,
       analysisReason: event.action.analysisReason,
       legacyDelegationProtocol,
       delegationCount,
@@ -1991,7 +1992,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
   }
 
   const nonMutatingMode = ['answer', 'review', 'monitor'].includes(mode);
-  if (nonMutatingMode && action.mutability === 'write') {
+  if (nonMutatingMode && (action.mutability === 'write' || action.delegatedMutation)) {
     return decision(
       controlledOutcome(level),
       'I',
@@ -2760,7 +2761,7 @@ function routerBoundary(event,env=process.env) {
     explanation:'The registered worker has no matching active workspace lease.',
     nextStep:'Ask the parent to reserve and bind the original task and child for this workspace. Reads and status reports can continue.'};
 }
-module.exports={routerBoundary};
+module.exports={routerBoundary, edit};
 
 },
 "src/runtime-annotations.cjs": function(module, exports, __require) {

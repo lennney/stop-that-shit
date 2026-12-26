@@ -328,6 +328,7 @@ function handleBeforeAction(event, options) {
       || delegationLifecycleUnproven || legacyDelegationProtocol;
     const action = {
       mutability: event.action.mutability,
+      delegatedMutation: event.action.delegatedMutation,
       analysisReason: event.action.analysisReason,
       legacyDelegationProtocol,
       delegationCount,

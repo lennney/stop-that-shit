@@ -92,4 +92,4 @@ function routerBoundary(event,env=process.env) {
     explanation:'The registered worker has no matching active workspace lease.',
     nextStep:'Ask the parent to reserve and bind the original task and child for this workspace. Reads and status reports can continue.'};
 }
-module.exports={routerBoundary};
+module.exports={routerBoundary, edit};

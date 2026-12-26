@@ -69,3 +69,34 @@ test('local-only board scope gates explicit sends and preserves normal UI action
  assert(!denied([{click:{name:'Help', delivery_mode:'background'}}]));
  save('verified');assert(!denied([{click:{name:'Send'}}]));
 });
+
+test('review sees explicit delegated writes, including follow-ups and board changes', t => {
+  const { pre, hook } = fixture(t);
+  const board = 'mcp__codex_multimodel_subagent_router__router_swarm_board';
+  hook('UserPromptSubmit', {prompt:'$stop-that-shit guard review'});
+  assert(!pre(board, {action:'read'}));
+  assert(pre(board, {action:'assign', brief:'Inspect', writes:['src/a.js']}));
+  for (const name of ['spawn_agent', 'collaborationspawn_agent', 'collaborationfollowup_task', 'followup_task', 'send_input']) {
+    const call = message => pre(name, {message, target:'child', task_name:'reviewer'});
+    for (const msg of ['Implement a new payment module.', 'Check the failure and implement checkout.', '请新增支付模块', 'Check logs. Then edit file.txt.']) assert(call(msg), msg);
+    for (const msg of ['Check the current failure.', 'Do not edit files. Check the error.', 'Inspect how to implement this.', '检查当前问题，不要修改文件']) assert(!call(msg), msg);
+  }
+  hook('UserPromptSubmit', {prompt:'$stop-that-shit guard change agents=0'});
+  assert(pre('spawn_agent',{message:'Implement checkout.'}));
+  assert(pre('collaborationfollowup_task',{message:'Check the current failure.'}));
+});
+
+test('parent progress and shell diagnostics remain usable without allowing edits', t => {
+  const { pre, hook } = fixture(t);
+  hook('UserPromptSubmit', {prompt:'$stop-that-shit guard review'});
+  const send = (message,target='/root') => pre('collaborationsend_message',{target,message});
+  assert(!send('The requested verification passed.'));
+  assert(!send('Tests passed.', '..'));
+  assert(send('Tests passed. Push the changes.'));
+  assert(send('Tests passed.', 'peer'));
+  const shell = command => pre('Bash',{command});
+  assert(shell("$p='a'; Set-Content -Path $p -Value 1"));
+  assert(shell("$p='a'; [IO.File]::WriteAllText($p, 'x')"));
+  assert(!shell("$p='a'; Get-Content -Path $p"));
+  assert(!shell("rg 'Set-Content|Remove-Item' src"));
+});

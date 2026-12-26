@@ -682,12 +682,35 @@ function canonicalCodexToolName(toolName) {
   return CODEX_TOOL_NAMES.get(name) || name;
 }
 
+const BOARD = 'mcp__codex_multimodel_subagent_router__router_swarm_board';
+const BOARD_WRITES = new Set(['assign', 'start', 'block', 'submit', 'verify', 'note', 'request_changes', 'cancel']);
+
+function parentProgress(input) {
+  if (!['/root', '..'].includes(input?.target) || typeof input.message !== 'string') return false;
+  return /^(?:status:\s*)?(?:(?:the requested )?(?:verification|tests?|checks?|build) (?:passed|failed|completed|running)|(?:测试|检查|验证)(?:已)?(?:通过|失败|完成))[.!。]?$/i.test(input.message.trim());
+}
+
+// Keep delegation accounting independent of what the worker was asked to do.
+// Recognize imperatives at clause boundaries, not mere mentions of a verb.
+function delegatedMutation(name, input) {
+  if (!['Agent', 'spawn_agent', 'followup_task', 'send_input'].includes(name)) return false;
+  const message = input?.message ?? input?.prompt;
+  if (typeof message !== 'string') return false;
+  return /(?:^|[.。;；!?！？，,\n]|\band\b|\bthen\b)\s*(?:(?:then|please|can you|could you)\s+)*(?:implement|create|edit|modify|delete|rewrite|patch|deploy|publish|commit|push|merge|install|rename|refactor|fix|add|remove)\b/i.test(message) ||
+    /(?:^|[.。;；!?！？，,\n]|然后|并且|并)\s*(?:请|帮我)?(?:新增|实现|创建|修改|删除|重写|部署|发布|提交|推送|合并|安装|重命名|重构|修复)/.test(message);
+}
+
 function classifyCodexTool(toolName, toolInput) {
   const name = canonicalCodexToolName(toolName);
   if (name === 'apply_patch' || name === 'Edit' || name === 'Write') return 'write';
   if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
     return classifyShell(toolInput && toolInput.command);
   }
+  if (name === BOARD) {
+    if (toolInput?.action === 'read') return 'read';
+    if (BOARD_WRITES.has(toolInput?.action)) return 'write';
+  }
+  if (name === 'send_message') return parentProgress(toolInput) ? 'control' : 'write';
   if (name === 'Agent' || name === 'spawn_agent') return 'delegate';
   if (name === 'mcp__codex_app__wait_threads') return 'read';
   if (CONTROL_TOOLS.has(name)) return 'control';
@@ -705,10 +728,16 @@ function analyzeCodexTool(toolName, toolInput, cwd) {
     return analyzeFile({ filePath, content: inputText(toolInput), affectedPath: normalizeNativePath(filePath, cwd) });
   }
   if (name === 'Bash' || name === 'exec_command' || name === 'shell_command') {
-    return { ...analyzeShellInput(toolInput), affectedPaths: [] };
+    const shell = analyzeShellInput(toolInput);
+    if (shell.mutability === 'unknown' &&
+        __require("src/router-boundary.cjs").edit({ name, input: toolInput, mutability: shell.mutability })) {
+      return { ...shell, mutability: 'write', affectedPaths: [] };
+    }
+    return { ...shell, affectedPaths: [] };
   }
   return {
-    mutability: classifyCodexTool(name, toolInput), hashIntent: false, dependencyIntent: false, affectedPaths: []
+    mutability: classifyCodexTool(name, toolInput), ...(delegatedMutation(name, toolInput) ? { delegatedMutation: true } : {}),
+    hashIntent: false, dependencyIntent: false, affectedPaths: []
   };
 }
 
@@ -2073,6 +2102,7 @@ function handleBeforeAction(event, options) {
       || delegationLifecycleUnproven || legacyDelegationProtocol;
     const action = {
       mutability: event.action.mutability,
+      delegatedMutation: event.action.delegatedMutation,
       analysisReason: event.action.analysisReason,
       legacyDelegationProtocol,
       delegationCount,
@@ -2371,7 +2401,7 @@ function decide({ contract, action, state = {}, delegation = inspectDelegation(s
   }
 
   const nonMutatingMode = ['answer', 'review', 'monitor'].includes(mode);
-  if (nonMutatingMode && action.mutability === 'write') {
+  if (nonMutatingMode && (action.mutability === 'write' || action.delegatedMutation)) {
     return decision(
       controlledOutcome(level),
       'I',
@@ -3599,7 +3629,7 @@ function routerBoundary(event,env=process.env) {
     explanation:'The registered worker has no matching active workspace lease.',
     nextStep:'Ask the parent to reserve and bind the original task and child for this workspace. Reads and status reports can continue.'};
 }
-module.exports={routerBoundary};
+module.exports={routerBoundary, edit};
 
 },
 "src/runner-command.cjs": function(module, exports, __require) {
