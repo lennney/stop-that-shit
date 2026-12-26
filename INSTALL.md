@@ -160,6 +160,25 @@ another review because Codex records trust against the Hook definition hash. Do
 not bypass Hook trust for ordinary installation. See the official
 [Codex Hook trust documentation](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
 
+### Serial verification in Codex
+
+In an active Guard or Lock task, send `One item at a time` or
+`一项一项解决，修好一项自查一项` as a standalone user message.
+Use `End serial verification` or `解除逐项验收` to clear the rule.
+A successful new-task switch clears it too.
+
+While a recognized check such as `node --test item-7.test.cjs` is outstanding,
+keep handoffs focused on its results. A request to diagnose item 7 can proceed.
+Adding a separate deliverable to that same request cannot. A successful
+process receipt must match the check. A progress sample or another process
+finishing does not count. Failed checks and open plans prevent a completion
+claim in the same turn. A missing receipt may require an explicit reset.
+
+This adds PostToolUse invocations for shell, process and plan results.
+The rule uses tool names, static command patterns and short English or Chinese
+requests. It cannot identify every runner or determine the meaning of arbitrary
+instructions. A handoff restriction never grants a tool permission.
+
 ## Directive entry
 
 Set task limits in the host chat. In a fresh session, Guard starts at

@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(?:spawn_agent|Agent|wait_agent|multi_agent_v1wait_agent|collaborationspawn_agent|collaborationwait_agent|request_user_input)$",
+        "matcher": "^(?:spawn_agent|Agent|wait_agent|multi_agent_v1wait_agent|collaborationspawn_agent|collaborationwait_agent|request_user_input|Bash|exec_command|shell_command|write_stdin|update_plan)$",
         "hooks": [
           {
             "type": "command",

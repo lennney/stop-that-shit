@@ -126,6 +126,8 @@ function normalizeState(parsed, facts) {
     || directiveError === null && source.directiveError !== null;
   const live = isLiveApproval(source.actionApproval, facts);
   return {
+    ...(source.phaseWatch ? { phaseWatch: require('./serial-policy.cjs').decode(source.phaseWatch) } : {}),
+    ...(typeof source.serialRead === 'string' && /^[a-f0-9]{64}$/.test(source.serialRead) ? { serialRead: source.serialRead } : {}),
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
     ...(source.delegationByAgent ? {
       delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)

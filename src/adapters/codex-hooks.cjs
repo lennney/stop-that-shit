@@ -78,6 +78,37 @@ function toControlEvent(input) {
       ? optionalIdentifier(input.tool_use_id)
       : optionalIdentifier(input.tool_use_id, input.tool_call_id);
     if (!actionId) return null;
+    const root = !agent && input.agent_type == null && input.agent_id == null && input.agentId == null;
+    if (root && toolName === 'update_plan' && event.turnId && Array.isArray(input.tool_input?.plan)) {
+      const response = parsedResponse(input.tool_response);
+      const ok = typeof input.tool_response === 'string' && /^plan updated\.?$/i.test(input.tool_response.trim());
+      if (response?.error || response?.isError || (!ok && response?.success !== true)) return null;
+      const plan = input.tool_input.plan;
+      if (!plan.length || !plan.every(p => ['pending', 'in_progress', 'completed'].includes(p?.status))) return null;
+      event.action = { id: actionId, openPlan: plan.some(p => p.status !== 'completed') };
+      return event;
+    }
+    const source = input.tool_input?.cmd ?? input.tool_input?.command;
+    if (['Bash', 'shell_command', 'exec_command'].includes(toolName) && event.turnId &&
+        typeof source === 'string' && source.length <= 32768 && /\b(?:rg|Get-Content|gc|cat|grep|Select-String|sls)\b/i.test(source) &&
+        !require('../serial-check.cjs').checkId(toolName, input.tool_input, actionId)) {
+      const response = parsedResponse(input.tool_response);
+      const exit = response?.exit_code ?? response?.exitCode ?? /^(?:Exit code:|Process exited with code)\s*(-?\d+)/im.exec(String(input.tool_response))?.[1];
+      if ((exit === 0 || exit === '0') && response?.session_id == null && !response?.isError && !response?.error) {
+        const context = { turn: event.turnId, cwd: input.cwd };
+        require('../serial-source.cjs').sourceSurvey(toolName, input.tool_input, new Set(), context);
+        if (context.key) {
+          event.action = { id: actionId, serialRead: context.key };
+          return event;
+        }
+      }
+    }
+    if (root && ['Bash', 'shell_command', 'exec_command', 'write_stdin'].includes(toolName)) {
+      const check = require('../serial-check.cjs').finished(toolName, input.tool_input, actionId, input.tool_response);
+      if (!check) return null;
+      event.action = { id: actionId, check };
+      return event;
+    }
     if (toolName === 'request_user_input') {
       event.action = approvalGate.nativeResult(actionId, input, parsedResponse(input.tool_response));
       return event.action ? event : null;
