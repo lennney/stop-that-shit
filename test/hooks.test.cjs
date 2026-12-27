@@ -433,6 +433,21 @@ test('Codex review rejects branch mutation and restore while keeping branch quer
   assert.equal(handleHook(pre(session, 'Bash', { command: 'git branch scratch' }), options), null);
 });
 
+test('Codex guard review distinguishes a Git config assignment from a lookup', (t) => {
+  const options = workspace(t);
+  const session = 'config-review';
+  const lookup = 'git status --short; git config --local sts.probe';
+  const assignment = lookup + ' value';
+  const check = command => handleHook(pre(session, 'Bash', { command }), options);
+  handleHook(prompt(session, '$stop-that-shit review -- inspect repository state'), options);
+  assert.equal(check(lookup), null);
+  const blocked = check(assignment)?.hookSpecificOutput;
+  assert.equal(blocked?.permissionDecision, 'deny');
+  assert.match(blocked.permissionDecisionReason, /MODE_FORBIDS_MUTATION/);
+  handleHook(prompt(session, '$stop-that-shit change -- set the requested local Git setting'), options);
+  assert.equal(check(assignment), null);
+});
+
 test('Codex lock review checks every command instead of allowing a partial read match', (t) => {
   const options = workspace(t);
   const session = 'compound-review';
