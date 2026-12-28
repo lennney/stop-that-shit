@@ -126,7 +126,6 @@ function normalizeState(parsed, facts) {
     || directiveError === null && source.directiveError !== null;
   const live = isLiveApproval(source.actionApproval, facts);
   return {
-    ...(source.releaseHolds ? { releaseHolds: require('./release-holds.cjs').decode(source.releaseHolds) } : {}),
     schemaVersion: legacy ? LEDGER_VERSION : source.schemaVersion,
     ...(source.delegationByAgent ? {
       delegationByAgent: Object.fromEntries(Object.entries(source.delegationByAgent)
