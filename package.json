@@ -93,7 +93,7 @@
     "ajv": "^8.20.0"
   },
   "dependencies": {
-    "@opencode/schema": "2.6.3",
+    "@opencode/schema": "2.6.7",
     "effect": "4.0.0-rc.112"
   }
 }
