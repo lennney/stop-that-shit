@@ -51,3 +51,35 @@ test('guarded dependency denial survives a global flag and preserves inspection'
   assert.equal(shell('pip --isolated list'), '');
   assert.equal(shell('git status'), '');
 });
+
+test('a module flag or a command-shaped option value is not a launcher', () => {
+  for (const text of [
+    'echo -m pip --isolated install example',
+    'pip --isolated install*',
+    'pip --log install list > report.txt',
+    'echo -c "pip --isolated install example"',
+    'python report.py -m pip --isolated install example',
+    'python -c "print(1)" -m pip --isolated install example',
+    'rg -n "pip --isolated install" src > report.txt',
+    'echo -m pip --isolated install example > report.txt',
+    'Set-Content -Path $report -Value "pip --isolated install example"'
+  ]) assert.equal(analyzeShell(text).dependencyIntent, false, text);
+
+  for (const text of [
+    'python3.12 -B -m pip --isolated install example',
+    'pip --isolated install example > report.txt',
+    'pip --isolated install example --log $log',
+    'pip --isolated install example[extra]',
+    'pip --isolated install pkg==1.*',
+    'pip --isolated install .\\local.whl',
+    'echo data > report.txt && pip --isolated install example',
+    'rg pattern README && python -m pip --isolated install example'
+  ]) {
+    assert.equal(analyzeShell(text).dependencyIntent, true, text);
+    assert.equal(directDependencyArguments(text), null);
+  }
+  for (const text of ["'pip' --isolated install demo", 'pip --isolated install $package']) {
+    assert.equal(analyzeShell(text).mutability, 'unknown', text);
+    assert.equal(directDependencyArguments(text), null, text);
+  }
+});
