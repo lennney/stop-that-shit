@@ -23,6 +23,14 @@ const hosts = {
 
 // Paired reads and operations must retain the same policy facts on every host.
 const cases = [
+  ["$p='note.txt'; Set-Content -Path $p -Value 'fixed'", 'write', false, false],
+  ['Add-Content -LiteralPath "$path" -Value $message', 'write', false, false],
+  ['Get-Content $src | Set-Content -Path $dst', 'write', false, false],
+  ["$p='note.txt'; Get-Content -Path $p", 'unknown', false, false, 'shell_syntax_unproven'],
+  ["rg 'Set-Content -Path $p' src", 'read', false, false],
+  ["rg 'x; Set-Content -Path $p' $src", 'unknown', false, false, 'shell_syntax_unproven'],
+  ['Get-Content $src | Select-String "Set-Content $dst"', 'unknown', false, false, 'shell_syntax_unproven'],
+  ['$command -Path $p', 'unknown', false, false, 'shell_syntax_unproven'],
   ['git branch --list -- -D', 'read', false, false],
   ['git branch -D scratch', 'write', false, false],
   ['git --no-optional-locks status --short', 'read', false, false],
@@ -138,4 +146,14 @@ test('shell spans keep quoted data, empty arguments and command separators disti
   assert.equal(analyzeShell("git '' status").analysisReason, 'native_empty_arguments');
   assert.equal(analyzeShell('rg "abc\\"').analysisReason, 'shell_syntax_unproven');
   assert.equal(analyzeShell('rg "abc""def"').analysisReason, 'native_quotes_unproven');
+});
+
+test('review blocks a variable-path write but permits the paired diagnostic', () => {
+  const contract = { mode: 'review', level: 'guard' };
+  for (const [host, analyze] of Object.entries(hosts)) {
+    const write = analyze("$p='note.txt'; Set-Content -Path $p -Value 1");
+    const read = analyze("$p='note.txt'; Get-Content -Path $p");
+    assert.equal(decide({ contract, action: write }).reasonCode, 'MODE_FORBIDS_MUTATION', host);
+    assert.equal(decide({ contract, action: read }).outcome, 'allow', host);
+  }
 });
