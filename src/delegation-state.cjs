@@ -212,6 +212,32 @@ function applyObservedRun(state, fact) {
 function applyDelegationFact(state, fact) {
   if (fact.runKey) return applyObservedRun(state, fact);
   const actionId = fact.id;
+  // Bind the exact list invocation to calls already acknowledged at its
+  // start. Late lists cannot clear a newer run, even on a reused task path.
+  if (fact.kind === 'list_probe' || fact.kind === 'list_completed') {
+    const reservations = { ...reservationsOf(state) };
+    const unresolved = { ...state.unresolved };
+    // A finite follow-up needs evidence of an earlier, completed root task.
+    // Keep bounded task identities only, never list output or messages.
+    const ready = new Set(state.readyTasks || []);
+    const names = new Set();
+    const ambiguous = new Set();
+    for (const { reportedTask } of Object.values(reservations)) {
+      if (names.has(reportedTask)) ambiguous.add(reportedTask);
+      names.add(reportedTask);
+    }
+    for (const [id, r] of Object.entries(reservations)) {
+      if (!r.reportedTask || ambiguous.has(r.reportedTask) || r.notStartedAmbiguous || r.agentIds.length || r.completionScope !== 'children'
+          || r.pendingCount > 1 || unresolved[r.actionId] && unresolved[r.actionId] !== 'unversioned_resume') continue;
+      if (fact.kind === 'list_probe') reservations[id] = { ...r, listProbe: actionId };
+      else if (actionId && r.listProbe === actionId && fact.completedTasks.includes(r.reportedTask)) {
+        ready.add(r.reportedTask);
+        delete reservations[id];
+        delete unresolved[r.actionId];
+      }
+    }
+    return { ...state, reservations, unresolved, readyTasks: [...ready].slice(-128) };
+  }
   const reservationId = reservationForAction(state, actionId);
   if (fact.kind === 'accepted') {
     // Watch/off may permit another execution with the same host identity.
@@ -222,7 +248,8 @@ function applyDelegationFact(state, fact) {
     const id = `reservation:${actionId}`;
     let next = reserveDelegation(state, id, actionId, fact.count);
     next = { ...next, reservations: { ...next.reservations,
-      [id]: { ...next.reservations[id], completionScope: fact.completionScope || 'children' } } };
+      [id]: { ...next.reservations[id], ...(fact.expectedTask ? { expectedTask: fact.expectedTask } : {}),
+        completionScope: fact.completionScope || 'children' } } };
     if (fact.uncertainty) next = { ...next, unresolved: { ...next.unresolved, [actionId]: fact.uncertainty } };
     return next;
   }
@@ -244,6 +271,31 @@ function applyDelegationFact(state, fact) {
   }
   if (fact.kind === 'running' || fact.kind === 'unknown') {
     if (!reservationId) return state;
+    // An acknowledged followup addresses one existing task. Keep one slot
+    // for it and invalidate any list snapshot taken before this receipt.
+    const current = state.reservations[reservationId];
+    if (current.expectedTask && current.expectedTask !== fact.reportedTask) return state;
+    if (fact.kind === 'unknown' && /^\/root\/[a-z0-9_]{1,128}$/.test(fact.reportedTask || '')
+        && state.unresolved?.[actionId] === 'unversioned_resume' && !current.notStartedAmbiguous
+        && current.pendingCount === 0 && !current.agentIds.length && current.completionScope === 'children') {
+      const reservations = { ...state.reservations };
+      const unresolved = { ...state.unresolved };
+      delete unresolved[actionId];
+      const matches = Object.entries(reservations).filter(([, r]) =>
+        r.reportedTask === fact.reportedTask && r.pendingCount === 1 && !r.notStartedAmbiguous
+        && !r.agentIds.length && !unresolved[r.actionId] && r.completionScope === 'children');
+      if (matches.length > 1) return state;
+      if (matches.length === 1) {
+        const [id, slot] = matches[0];
+        // A receipt for the earlier run must not retire this newer turn.
+        delete reservations[id];
+        reservations[reservationId] = { ...slot, actionId, resultUnknown: true };
+        delete reservations[reservationId].listProbe;
+        return { ...state, reservations, unresolved, acceptedActions: { ...state.acceptedActions, [actionId]: 1 } };
+      }
+      reservations[reservationId] = { ...current, pendingCount: 1, reportedTask: fact.reportedTask, resultUnknown: true };
+      return { ...state, reservations, unresolved, acceptedActions: { ...state.acceptedActions, [actionId]: 1 } };
+    }
     let next = state;
     if (fact.agentId && state.reservations[reservationId].completionScope !== 'call') {
       next = bindSubagent(next, fact.agentId, reservationId);
@@ -257,6 +309,7 @@ function applyDelegationFact(state, fact) {
     if (!reservation) return next;
     return { ...next, reservations: { ...next.reservations,
       [reservationId]: { ...reservation,
+        ...(fact.reportedTask && !reservation.reportedTask ? { reportedTask: fact.reportedTask } : {}),
         observedRunning: reservation.observedRunning || fact.kind === 'running',
         resultUnknown: fact.kind === 'unknown' } } };
   }

@@ -164,28 +164,35 @@ names concatenate that prefix and the tool name, for example
 to their short names before classification and lifecycle handling. It does not
 strip arbitrary prefixes from third-party tools.
 
-MultiAgentV2 returns `{task_name, nickname?}` from `spawn_agent` and
-`{message, timed_out}` from `wait_agent`. The wait reports mailbox activity, not
-completion. The adapter retains these spawn reservations because it cannot bind
-them to a UUID. A path-only `list_agents` snapshot does not release them. Finite
-`agents=N` capacity can therefore remain occupied after v2 work completes.
-This is a compatibility limit; do not use path order or mailbox text to infer
-completion. See the pinned [v2 tool implementation](https://github.com/openai/codex/tree/b0af519c39766c173191fc39b341808619b51c74/codex-rs/core/src/tools/handlers/multi_agents_v2).
+MultiAgentV2 `wait_agent` reports mailbox activity, not completion. For a
+direct child of the root, STS can bind a `spawn_agent` result containing
+only `task_name` when it exactly matches the requested name as a canonical
+`/root/name` path. A root `list_agents` call marks eligible reservations
+when it starts. Only the matching call's result can release a reservation
+for a unique path with `agent_status` containing only `completed` (a string
+or null). Missing acknowledgements, duplicate paths, stale snapshots and
+ambiguous statuses do not free capacity. See the pinned [v2 tool implementation](https://github.com/openai/codex/tree/b0af519c39766c173191fc39b341808619b51c74/codex-rs/core/src/tools/handlers/multi_agents_v2).
 
 Path aliases, errored statuses, and `close_agent.previous_status` do not prove
 terminal execution. `SubagentStart` and `SubagentStop` are not registered;
 payloads from older configurations remain ignored. `SubagentStop` is a stop
 attempt that other hooks can continue.
-Finite Guard rejects `send_input`, `resume_agent`, and v2 `followup_task` because
-the host does not identify each restarted run in its completion results.
-V2 `send_message` queues a message without starting a turn and does not enter
-this restart gate. Watch mode reports restart uncertainty without denying the
-call; that uncertainty persists if a later directive sets a finite Guard limit.
+
+A finite `agents=N` limits concurrent work. With a positive finite limit,
+Guard and Lock can admit a root `followup_task` for a remembered completed
+task with no outstanding reservation for that path. It consumes a slot
+before execution and remains subject to the normal capacity checks. An
+empty-string acknowledgement for that target binds the new turn. A list
+started before the acknowledgement cannot retire it. Other unproven
+restarts remain restricted under a finite limit. V2 `send_message` queues
+a message without starting a turn. Watch reports uncertainty without
+denying the call. Unresolved uncertainty carries over to finite Guard.
 
 `interrupt_agent` and `close_agent` are control operations and remain available
 in review mode. Their previous-status responses do not release reservations.
-The native `PostToolUse` matcher selects spawn and wait results, including the
-supported namespaced names and the `Agent` alias, plus `request_user_input` for
+The native `PostToolUse` matcher selects spawn, wait, list and follow-up
+results, including the supported namespaced names and the `Agent` alias
+for spawn, plus `request_user_input` for
 one-time dependency approval. Ordinary tool results do not launch that hook.
 The adapter also ignores ordinary results from older configurations. Waits
 without supported completion facts do not enter the state writer. Spawn results
