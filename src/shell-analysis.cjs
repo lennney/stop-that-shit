@@ -3,6 +3,49 @@
 const HASH_COMMAND = /\b(?:Get-FileHash|md5sum|sha(?:1|224|256|384|512)sum|shasum|b2sum)\b|\bcertutil\b[^\r\n]*\s-hashfile\b|\bopenssl\s+dgst\b/i;
 const DEPENDENCY_COMMAND = /\b(?:npm|pnpm|yarn)\s+(?:add|install)\b|\bpip(?:3)?\s+install\b|\bcargo\s+add\b|\bdotnet\s+add\b[^\r\n]*\bpackage\b|\bgo\s+get\b|\bcomposer\s+require\b|\bbundle\s+add\b/i;
 
+// Recognize the subcommand, not just two adjacent words. Options such as
+// --log consume a value even when that value happens to be "install".
+const PIP_VALUE_OPTION = /^--(?:python|log|keyring-provider|proxy|retries|timeout|exists-action|trusted-host|cert|client-cert|cache-dir|use-feature|use-deprecated|resume-retries)$/i;
+const PIP_PROGRAM = /^(?:.*[\\/])?pip(?:3(?:\.\d+)?)?(?:\.exe)?$/i;
+function pipInstall(args, start = 0) {
+  for (let i = start; i < args.length; i++) {
+    const arg = args[i];
+    if (PIP_VALUE_OPTION.test(arg)) { i++; continue; }
+    if (arg === '-V' || arg === '-h' || arg === '--version' || arg === '--help') return false;
+    if (arg === '--') return /^install$/i.test(args[i + 1] || '');
+    if (!arg.startsWith('-')) return /^install$/i.test(arg);
+  }
+  return false;
+}
+
+// Only consider a module or command string in its launcher's command
+// position. In particular, -m and -c in report arguments are just data.
+function pipInvocation(args, nested = false, indirect = false) {
+  const [program, ...rest] = args;
+  if (PIP_PROGRAM.test(program)) return pipInstall(rest);
+  if (indirect || /^(?:.*[\\/])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(program)) {
+    let i = 0;
+    while (/^(?:-[BEIqsSu]+|-3(?:\.\d+)?)$/.test(rest[i])) i++;
+    return rest[i] === '-m' && rest[i + 1] === 'pip' && pipInstall(rest, i + 2);
+  }
+  if (nested || !/^(?:.*[\\/])?(?:pwsh|powershell|sh|bash|cmd)(?:\.exe)?$/i.test(program)) return false;
+  let i = 0;
+  while (/^-(?:nologo|noprofile|noninteractive)$/i.test(rest[i])) i++;
+  if (!/^(?:-command|-c|-lc|\/c)$/i.test(rest[i]) || !rest[i + 1]) return false;
+  return pipIntent(rest[i + 1], true);
+}
+
+// This second parse can supply intent only. It does not establish
+// mutability or the direct argv used for a one-shot approval.
+function pipIntent(text, nested = false) {
+  if (!/pip/i.test(text)) return false;
+  const indirect = /^\s*&\s+\$[a-z_]\w*\s/i.test(text);
+  const candidate = (indirect ? text.slice(text.indexOf('&') + 1) : text)
+    .replace(/\$[a-z_]\w*/gi, '__variable__');
+  const parsed = staticShellCommands(candidate, true);
+  return !!parsed?.commands?.some(({args}, i) => pipInvocation(args, nested, indirect && i === 0));
+}
+
 function classifyGitBranchArguments(args) {
   let listing = false, positional = false;
   for (let i = 0; i < args.length; i++) {
@@ -51,17 +94,25 @@ const WRITE_SHELL_COMMANDS = new Set([
 // Analyze only static words, literal quotes and simple command chains. The
 // hook does not expose a shell AST. Expansions, script blocks and ambiguous
 // escapes stay unknown instead of being interpreted as Bash or PowerShell.
-function staticShellCommands(text) {
+function staticShellCommands(text, intentOnly = false) {
   const commands = [];
   let args = [], word = '', inWord = false, separator = null;
-  let nativeQuotes = false, hasPipe = false;
+  let nativeQuotes = false, hasPipe = false, quotedProgram = false;
   const finishWord = () => {
     if (inWord) args.push(word);
     word = ''; inWord = false;
   };
   const finishCommand = () => {
-    commands.push({ args, nativeQuotes });
+    commands.push({ args, nativeQuotes, quotedProgram });
+    quotedProgram = false;
     args = []; nativeQuotes = false;
+  };
+  // For intent only, a dynamic operand following a complete subcommand
+  // cannot undo it. Do not turn a partially parsed word into a verb.
+  const uncertain = () => {
+    if (!intentOnly) return null;
+    if (args.length) finishCommand();
+    return { commands };
   };
   // Consume complete spans. Smart quotes are literal only inside the opposite
   // kind of quote. Unmatched quotes and other ambiguous syntax fall through.
@@ -71,16 +122,22 @@ function staticShellCommands(text) {
     const [token, literal, single, double] = match;
     if (literal || single !== undefined || double !== undefined) {
       // Check escapes including a backslash immediately before the closing quote.
-      if (double !== undefined && /[$`]|\\["\\\r\n]/.test(token)) return null;
+      if (double !== undefined && /[$`]|\\["\\\r\n]/.test(token)) return uncertain();
       // Legacy PowerShell can split embedded native quotes into options.
       if (single?.includes('"') || double !== undefined && text[tokens.lastIndex] === '"') nativeQuotes = true;
+      if (!args.length && literal === undefined) quotedProgram = true;
       word += literal ?? single ?? double;
       inWord = true;
       continue;
     }
     if (token[0] === ' ' || token[0] === '\t') { finishWord(); continue; }
-    if (token === '>') return { redirected: true };
-    if (!['\r', '\n', ';', '|', '||', '&&'].includes(token)) return null;
+    if (token === '>') {
+      if (!intentOnly) return { redirected: true };
+      finishWord();
+      args.push(token);
+      continue;
+    }
+    if (!['\r', '\n', ';', '|', '||', '&&'].includes(token)) return uncertain();
     finishWord();
     if (token === '|') hasPipe = true;
     if (args.length) finishCommand();
@@ -132,9 +189,10 @@ function combineClassifications(classifications) {
     || classifications.find(result => result.mutability === 'unknown') || classifications[0];
 }
 
-function classifyStaticCommand({ args: [program, ...args], nativeQuotes }) {
+function classifyStaticCommand({ args: [program, ...args], nativeQuotes, quotedProgram }) {
   const name = String(program || '').toLowerCase();
   if (WRITE_SHELL_COMMANDS.has(name)) return shellClassification('write');
+  if (quotedProgram && PIP_PROGRAM.test(name)) return shellClassification('unknown', 'shell_syntax_unproven');
   const cmdlet = READ_POWERSHELL_COMMANDS.has(name);
   if (nativeQuotes && !cmdlet) return shellClassification('unknown', 'native_quotes_unproven');
   // Legacy PowerShell drops empty native argv entries. Check both interpretations.
@@ -180,7 +238,7 @@ function analyzeShell(command) {
   const analysis = staticShellCommands(text);
   if (!analysis || analysis.redirected) return {
     ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
-    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
+    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text) || pipIntent(text)
   };
   // Only a static two-stage echo -> named Node script pipe treats stdin as
   // data. CMD ignores single quotes, so reject execution/expansion characters
@@ -200,7 +258,7 @@ function analyzeShell(command) {
         && !(analysis.commands.length === 1 && !analysis.hasPipe && /^(?:set|add)-content$/i.test(command.args[0]))) {
       const text = command.args.join(' ');
       hashIntent ||= HASH_COMMAND.test(text);
-      dependencyIntent ||= DEPENDENCY_COMMAND.test(text);
+      dependencyIntent ||= DEPENDENCY_COMMAND.test(text) || pipInvocation(command.args);
     }
     return result;
   });
@@ -303,7 +361,7 @@ function classifyCommandArguments(name, args) {
     return shellClassification('unknown', 'git_arguments_unproven');
   }
   if (['npm', 'pnpm', 'yarn'].includes(name) && ['add', 'install', 'remove', 'uninstall', 'publish'].includes(args[0])) return shellClassification('write');
-  if (['pip', 'pip3'].includes(name) && args[0] === 'install') return shellClassification('write');
+  if (PIP_PROGRAM.test(name) && pipInstall(args)) return shellClassification('write');
   if (name === 'gh' && /^(?:pr (?:create|merge|close)|issue (?:create|close)|release create)$/.test(args.slice(0, 2).join(' '))) return shellClassification('write');
   if (name === 'rg') return classifyRipgrepArguments(args);
   if (READ_SHELL_COMMANDS.has(name)) return shellClassification('read');
