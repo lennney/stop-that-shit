@@ -4480,13 +4480,26 @@ function isDirectDependencyCommand(command) {
   return directDependencyArguments(command) !== null;
 }
 
+// Reuse the static tokenizer for a single question: is a known write
+// command still in command position if simple variable references are
+// opaque words? Never use this view to prove a read or authorize argv.
+function hasVariableWrite(text) {
+  if (!text.includes('$')) return false;
+  const words = text.replace(/\$[a-zA-Z_][a-zA-Z_0-9]*/g, '__variable__');
+  if (words === text) return false;
+  const parsed = staticShellCommands(words);
+  return !!parsed?.commands?.some(({ args }) => WRITE_SHELL_COMMANDS.has(args[0].toLowerCase()));
+}
+
 function analyzeShell(command) {
   const text = String(command || '');
   const analysis = staticShellCommands(text);
-  if (!analysis || analysis.redirected) return {
-    ...shellClassification(analysis?.redirected ? 'write' : 'unknown', analysis?.redirected ? 'shell_redirection' : 'shell_syntax_unproven'),
-    hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text)
-  };
+  if (!analysis || analysis.redirected) {
+    const classification = analysis?.redirected ? shellClassification('write', 'shell_redirection')
+      : hasVariableWrite(text) ? shellClassification('write')
+      : shellClassification('unknown', 'shell_syntax_unproven');
+    return { ...classification, hashIntent: HASH_COMMAND.test(text), dependencyIntent: DEPENDENCY_COMMAND.test(text) };
+  }
   // Only a static two-stage echo -> named Node script pipe treats stdin as
   // data. CMD ignores single quotes, so reject execution/expansion characters
   // in either stage even when quoted. A named script does not establish a read
