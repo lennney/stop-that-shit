@@ -3346,6 +3346,17 @@ function classifyGitBranchArguments(args) {
   return positional && !listing ? 'write' : 'read';
 }
 
+function isGitConfigWrite(args) {
+  if (['set', 'unset', 'rename-section', 'remove-section', 'edit'].includes(args[0])) return true;
+  const i = ['--local', '--global', '--system', '--worktree'].includes(args[0]) ? 1 : 0;
+  if (['--add', '--replace-all', '--unset', '--unset-all', '--rename-section',
+    '--remove-section', '--edit', '-e'].includes(args[i])) return true;
+  // Legacy syntax: a key alone is a lookup. Only count operands after a
+  // known scope flag, since options like --get and --file take arguments.
+  return (args.length === i + 2 || args.length === i + 3)
+    && /^[a-zA-Z0-9][a-zA-Z0-9-]*\..+/.test(args[i]);
+}
+
 const READ_POWERSHELL_COMMANDS = new Set([
   'get-content', 'get-childitem', 'get-item', 'test-path', 'resolve-path',
   'select-string', 'select-object', 'measure-object', 'compare-object', 'where-object'
@@ -3599,6 +3610,7 @@ function classifyCommandArguments(name, args) {
     }
     const subcommand = args[i];
     args = args.slice(i + 1);
+    if (subcommand === 'config' && isGitConfigWrite(args)) return shellClassification('write');
     if (['add', 'commit', 'push', 'merge', 'rebase', 'checkout', 'switch', 'reset', 'restore', 'clean', 'tag'].includes(subcommand)) return shellClassification('write');
     if (subcommand === 'branch') {
       const mutability = classifyGitBranchArguments(args);
